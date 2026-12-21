@@ -40,7 +40,10 @@ syn_energy  = mᵀ · synamp[k=0] · m              // optional PSR primitive
 ```
 
 每个 work item 在 lag 循环前预计算 21 个唯一的上三角系数
-`(i == j ? 1 : 2) · m[i] · m[j]`；每个 lag 只读取对称 Gram 矩阵的上三角。
+`(i == j ? 1 : 2) · m[i] · m[j]`；`synamp` 仅存储 21 个上三角元素。lag 扫描内
+通过 `score = (scaled · |scaled|) / syn_norm²`（`scaled = cc_syn / √obs_norm²`）
+规避逐 lag `sqrt`，循环结束后仅计算 1 次 `sqrt` 得出 `cc_max`。OpenMP launcher
+采用 8-trial SIMD 分块并按 `(phase, block)` 静态并行，尾部回退 `*_work_item`。
 系数保持为线程局部数据，不新增 HDF5 数据集或 CUDA 全局显存缓冲区。
 
 The final misfit is derived in Julia assess: `misfit = 1.0 − cc_max`; AbsShift
@@ -48,25 +51,27 @@ is derived from `best_lag · dt`. The kernel does **not** output a `misfit` arra
 
 **Verification invariant:** `mᵀ·synamp·m = ‖GF·m‖²` (Gram matrix identity). Tests must verify this for random `m` vectors.
 
-**Inputs/outputs:**
+**Inputs/outputs (all row-major C-order):**
 
 ```cpp
-mt           // [N_trials × 6] ROW-major: mt[trial * 6 + comp]  (2026-08-10 fixed: was mistakenly column-major)
-cc_data      // [N_phases · cc_pp × 6] column-major
-synamp_data  // [N_phases × 36] column-major: synamp_data[phase + (i*6+j) * N_phases]
+mt           // [N_trials × 6]: mt[trial * 6 + comp]
+cc_data      // [N_phases × cc_pp × 6]: cc_data[(phase * cc_pp + lag) * 6 + comp]
+synamp_data  // [N_phases × cc_pp × 21]: synamp_data[(phase * cc_pp + lag) * 21 + coeff]
 obs_norm2    // [N_phases]
-cc_max_out   // [N_phases × N_trials] column-major: cc_max_out[phase + trial * N_phases]
-best_lag_out // [N_phases × N_trials] Int32 column-major (relative shift, samples)
+cc_max_out   // [N_phases × N_trials]: cc_max_out[phase * N_trials + trial]
+best_lag_out // [N_phases × N_trials] Int32 (relative shift, samples)
 energy_out   // optional [N_phases × N_trials] center-lag energy
 ```
 
 ## Waveform scale kernel
 
-`waveform_scale_work_item` forms `Gm` sample by sample, then returns
-`amp_scale=(maximum-minimum)/2` and `sign_scale`, the sign of whichever global
-minimum/maximum occurs first. One work item handles one `(phase, trial)` pair;
-OpenMP and CUDA call the same implementation. Both `XcorrP` and `XcorrS`
-outputs are written when waveform scaling is active.
+`waveform_scale_work_item` forms `Gm` sample by sample from row-major
+`gf[N_phases × n_samples × 6]`, then returns `amp_scale=(maximum-minimum)/2`
+and `sign_scale`, the sign of whichever global minimum/maximum occurs first.
+One work item handles one `(phase, trial)` pair; OpenMP (`launch_waveform_openmp`)
+uses 8-trial SIMD blocking matching the work item bit-for-bit, and CUDA calls
+the same work item. Both `XcorrP` and `XcorrS` outputs are written when waveform
+scaling is active.
 
 Legacy standalone Polarity (`polarity_kernel.h`) and PSR (`psr_kernel.h`) kernel
 headers have been removed from `forward/src/kernels/`; active PSR and polarity
@@ -74,15 +79,19 @@ objectives are evaluated by Julia `assess.jl` from the shared XCorr intermediate
 
 ## Launch Strategy (per combo in main.cpp)
 
-XCorr reductions are uploaded once per combo. Single-pass grouping detects
-contiguous `(freq_idx, location_idx, duration_idx)` ranges in `/trials` and
-passes a zero-copy slice of `mt_xcorr_host` directly to CPU/CUDA; shuffled
-inputs fall back to a reusable gather scratch buffer. CUDA packs trials into
-reusable batch buffers and scatters returned columns to the full host output:
+Single-pass grouping detects contiguous `(freq_idx, location_idx, duration_idx)`
+ranges in `/trials`. When every combo shares the same MT index sequence, one
+`[n_mt × 6]` buffer is converted once and reused across combos (CUDA skips
+repeated MT H2D for single-batch combos); otherwise MT is built lazily per
+combo. Row-major `[N_phases × n_sub]` outputs match HDF5 C-order directly:
+contiguous runs stream straight into `/intermediates.__tmp__` via
+`Hdf5Dataset2D` hyperslab writes, while shuffled inputs scatter into full host
+arrays. CUDA uses `cudaMemcpy2D` to write multi-batch slices with exact trial
+pitch:
 
 ```cpp
 fm::launch_xcorr_openmp(...);
-cuda_executor.evaluate(...); // handles one or more batches
+cuda_executor.evaluate(...); // handles one or more batches, optional shared MT reuse
 ```
 
 The CUDA path uses one default stream and synchronizes every batch before D2H.

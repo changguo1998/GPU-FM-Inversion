@@ -14,14 +14,14 @@
 /// Misfit (cc_misfit) is derived in Julia assess: 1.0 - cc_max.
 /// AbsShift is derived in Julia assess: best_lag * dt.
 ///
-/// Data layout uses explicit strides; the host MT buffer is row-major while
-/// the remaining flat matrices use column-major indexing:
-///   mt           [N_trials × 6]       mt[trial * 6 + comp] (row-major)
-///   cc_data      [N_phases·cc_pp × 6] cc_data[phase*cc_pp + lag + comp*N_phases*cc_pp]
-///   synamp_data  [N_phases × 36 × cc_pp] synamp_data[phase + comp_pair*N_phases + lag*N_phases*36]
-///   obs_norm2    [N_phases]           obs_norm2[phase]
-///   cc_max_out   [N_phases × N_trials] column-major
-///   best_lag_out [N_phases × N_trials] column-major
+/// Data layout (all row-major C-order):
+///   mt           [N_trials × 6]           mt[trial * 6 + comp]
+///   cc_data      [N_phases × cc_pp × 6]   cc_data[(phase * cc_pp + lag) * 6 + comp]
+///   synamp_data  [N_phases × cc_pp × 21]  synamp_data[(phase * cc_pp + lag) * 21 + coeff]
+///   obs_norm2    [N_phases]               obs_norm2[phase]
+///   cc_max_out   [N_phases × N_trials]    cc_max_out[phase * N_trials + trial]
+///   best_lag_out [N_phases × N_trials]    best_lag_out[phase * N_trials + trial]
+///   energy_out   [N_phases × N_trials]    optional center-lag synthetic energy
 ///
 /// Verification invariant: mᵀ·synamp·m = ‖GF·m‖²  (Gram matrix identity)
 
@@ -37,54 +37,47 @@
 
 namespace fm {
 
+/// Number of unique upper-triangular entries in a symmetric 6×6 Gram matrix.
+constexpr int XCORR_GRAM_SIZE = 21;
+
 /// Evaluate one (phase, trial) XCorr work item on either host or device.
 FM_XCORR_HOST_DEVICE inline void
-xcorr_work_item(const double *mt,          // N_trials × 6, row-major: mt[trial * 6 + comp]
-                const double *cc_data,     // [N_phases·cc_pp × 6] column-major
-                const double *synamp_data, // [N_phases × 36 × cc_pp] column-major (per-lag Gram)
+xcorr_work_item(const double *mt,          // [N_trials × 6] row-major
+                const double *cc_data,     // [N_phases × cc_pp × 6] row-major
+                const double *synamp_data, // [N_phases × cc_pp × 21] row-major (upper triangle)
                 const double *obs_norm2,   // [N_phases]
-                double *cc_max_out,        // [N_phases × N_trials] column-major
-                int32_t *best_lag_out,     // [N_phases × N_trials] column-major
-                double *energy_out,        // optional [N_phases × N_trials] column-major
+                double *cc_max_out,        // [N_phases × N_trials] row-major
+                int32_t *best_lag_out,     // [N_phases × N_trials] row-major
+                double *energy_out,        // optional [N_phases × N_trials] row-major
                 int N_phases, int N_trials, int cc_pp, int maxlag, int idx) {
+    (void)N_phases;
     const int phase = idx / N_trials;
     const int trial = idx % N_trials;
 
     // ── Load moment tensor (6-comp) for this trial ──
     double m[6];
-    for (int c = 0; c < 6; ++c) {
-        m[c] = mt[trial * 6 + c];
-    }
+    for (int c = 0; c < 6; ++c)
+        m[c] = mt[static_cast<size_t>(trial) * 6 + c];
 
     // Precompute the 21 unique coefficients of mᵀAm once per work item.
-    double quadratic_coeffs[21];
+    double quadratic_coeffs[XCORR_GRAM_SIZE];
     int coeff = 0;
-    for (int i = 0; i < 6; ++i) {
-        for (int j = i; j < 6; ++j) {
+    for (int i = 0; i < 6; ++i)
+        for (int j = i; j < 6; ++j)
             quadratic_coeffs[coeff++] = (i == j ? 1.0 : 2.0) * m[i] * m[j];
-        }
-    }
 
     // ── cc_syn[k] = Σᵢ m[i] · CC[phase][k][i], track max + argmax ──
-    // Per-lag normalization: syn_norm²[k] = mᵀ · synamp[:,:,k] · m
-    const size_t cc_start = static_cast<size_t>(phase) * static_cast<size_t>(cc_pp);
-    const size_t syn_stride = static_cast<size_t>(N_phases) * 36;
-    const size_t cc_stride = static_cast<size_t>(N_phases) * static_cast<size_t>(cc_pp);
+    const double *cc_phase = cc_data + static_cast<size_t>(phase) * static_cast<size_t>(cc_pp) * 6;
+    const double *syn_phase =
+        synamp_data + static_cast<size_t>(phase) * static_cast<size_t>(cc_pp) * XCORR_GRAM_SIZE;
     const size_t output_index =
-        static_cast<size_t>(phase) + static_cast<size_t>(trial) * static_cast<size_t>(N_phases);
+        static_cast<size_t>(phase) * static_cast<size_t>(N_trials) + static_cast<size_t>(trial);
 
     if (energy_out != nullptr) {
         double energy = 0.0;
-        const double *synamp_zero = synamp_data + static_cast<size_t>(maxlag) * syn_stride;
-        coeff = 0;
-        for (int i = 0; i < 6; ++i) {
-            for (int j = i; j < 6; ++j) {
-                const size_t offset =
-                    static_cast<size_t>(phase) +
-                    static_cast<size_t>(i * 6 + j) * static_cast<size_t>(N_phases);
-                energy += quadratic_coeffs[coeff++] * synamp_zero[offset];
-            }
-        }
+        const double *syn_zero = syn_phase + static_cast<size_t>(maxlag) * XCORR_GRAM_SIZE;
+        for (int c = 0; c < XCORR_GRAM_SIZE; ++c)
+            energy += quadratic_coeffs[c] * syn_zero[c];
         energy_out[output_index] = energy > 0.0 ? energy : 0.0;
     }
 
@@ -96,52 +89,153 @@ xcorr_work_item(const double *mt,          // N_trials × 6, row-major: mt[trial
         return;
     }
 
-    double best_cc = 0.0;
+    // Compare signed squared score inside lag scan to avoid per-lag sqrt.
+    const double inv_obs_norm = 1.0 / ::sqrt(obs_n2);
+    double best_score = 0.0;
+    double best_cc_syn = 0.0;
+    double best_syn_norm2 = 0.0;
     bool found_cc = false;
     int best_k = maxlag; // default zero-shift
     for (int k = 0; k < cc_pp; ++k) {
+        const double *syn_k = syn_phase + static_cast<size_t>(k) * XCORR_GRAM_SIZE;
         double syn_norm2 = 0.0;
-        const double *synamp_k = synamp_data + static_cast<size_t>(k) * syn_stride;
-        coeff = 0;
-        for (int i = 0; i < 6; ++i) {
-            for (int j = i; j < 6; ++j) {
-                const size_t offset =
-                    static_cast<size_t>(phase) +
-                    static_cast<size_t>(i * 6 + j) * static_cast<size_t>(N_phases);
-                syn_norm2 += quadratic_coeffs[coeff++] * synamp_k[offset];
-            }
-        }
-        if (syn_norm2 <= 0.0) {
+        for (int c = 0; c < XCORR_GRAM_SIZE; ++c)
+            syn_norm2 += quadratic_coeffs[c] * syn_k[c];
+        if (syn_norm2 <= 0.0)
             continue; // degenerate lag
-        }
-        const double denom = ::sqrt(obs_n2 * syn_norm2);
+
+        const double *cc_k = cc_phase + static_cast<size_t>(k) * 6;
         double cc_syn = 0.0;
-        for (int i = 0; i < 6; ++i) {
-            cc_syn +=
-                m[i] *
-                cc_data[cc_start + static_cast<size_t>(k) + static_cast<size_t>(i) * cc_stride];
-        }
-        double cc_norm = cc_syn / denom;
-        if (!found_cc || cc_norm > best_cc) {
-            best_cc = cc_norm;
+        for (int i = 0; i < 6; ++i)
+            cc_syn += m[i] * cc_k[i];
+
+        const double scaled = cc_syn * inv_obs_norm;
+        const double score = (scaled * ::fabs(scaled)) / syn_norm2;
+        if (!found_cc || score > best_score) {
+            best_score = score;
+            best_cc_syn = cc_syn;
+            best_syn_norm2 = syn_norm2;
             best_k = k;
             found_cc = true;
         }
     }
 
-    cc_max_out[output_index] = best_cc;
+    cc_max_out[output_index] = found_cc ? best_cc_syn / ::sqrt(obs_n2 * best_syn_norm2) : 0.0;
     best_lag_out[output_index] = static_cast<int32_t>(best_k - maxlag);
 }
 
-/// Launch the XCorr work items with OpenMP.
+/// Launch the XCorr work items with OpenMP using 8-trial SIMD blocking.
 inline void launch_xcorr_openmp(const double *mt, const double *cc_data, const double *synamp_data,
                                 const double *obs_norm2, double *cc_max_out, int32_t *best_lag_out,
                                 double *energy_out, int N_phases, int N_trials, int cc_pp,
                                 int maxlag) {
-#pragma omp parallel for
-    for (int idx = 0; idx < N_phases * N_trials; ++idx) {
-        xcorr_work_item(mt, cc_data, synamp_data, obs_norm2, cc_max_out, best_lag_out, energy_out,
-                        N_phases, N_trials, cc_pp, maxlag, idx);
+    if (N_phases <= 0 || N_trials <= 0)
+        return;
+
+    constexpr int BLOCK = 8;
+    const int n_blocks = (N_trials + BLOCK - 1) / BLOCK;
+    const int total_blocks = N_phases * n_blocks;
+
+#pragma omp parallel for schedule(static)
+    for (int work_block = 0; work_block < total_blocks; ++work_block) {
+        const int phase = work_block / n_blocks;
+        const int block = work_block % n_blocks;
+        const int t0 = block * BLOCK;
+
+        if (t0 + BLOCK > N_trials) {
+            for (int trial = t0; trial < N_trials; ++trial) {
+                xcorr_work_item(mt, cc_data, synamp_data, obs_norm2, cc_max_out, best_lag_out,
+                                energy_out, N_phases, N_trials, cc_pp, maxlag,
+                                phase * N_trials + trial);
+            }
+            continue;
+        }
+
+        double m[6][BLOCK];
+        double q[XCORR_GRAM_SIZE][BLOCK];
+        for (int b = 0; b < BLOCK; ++b) {
+            const double *mt_b = mt + static_cast<size_t>(t0 + b) * 6;
+            for (int c = 0; c < 6; ++c)
+                m[c][b] = mt_b[c];
+            int coeff = 0;
+            for (int i = 0; i < 6; ++i)
+                for (int j = i; j < 6; ++j)
+                    q[coeff++][b] = (i == j ? 1.0 : 2.0) * m[i][b] * m[j][b];
+        }
+
+        const double *cc_phase =
+            cc_data + static_cast<size_t>(phase) * static_cast<size_t>(cc_pp) * 6;
+        const double *syn_phase =
+            synamp_data + static_cast<size_t>(phase) * static_cast<size_t>(cc_pp) * XCORR_GRAM_SIZE;
+        const size_t row_base =
+            static_cast<size_t>(phase) * static_cast<size_t>(N_trials) + static_cast<size_t>(t0);
+
+        if (energy_out != nullptr) {
+            const double *syn_zero = syn_phase + static_cast<size_t>(maxlag) * XCORR_GRAM_SIZE;
+            double energy[BLOCK] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+            for (int c = 0; c < XCORR_GRAM_SIZE; ++c) {
+                const double s = syn_zero[c];
+                for (int b = 0; b < BLOCK; ++b)
+                    energy[b] += q[c][b] * s;
+            }
+            for (int b = 0; b < BLOCK; ++b)
+                energy_out[row_base + static_cast<size_t>(b)] = energy[b] > 0.0 ? energy[b] : 0.0;
+        }
+
+        const double obs_n2 = obs_norm2[phase];
+        if (obs_n2 <= 0.0) {
+            for (int b = 0; b < BLOCK; ++b) {
+                cc_max_out[row_base + static_cast<size_t>(b)] = 0.0;
+                best_lag_out[row_base + static_cast<size_t>(b)] = 0;
+            }
+            continue;
+        }
+
+        const double inv_obs_norm = 1.0 / ::sqrt(obs_n2);
+        double best_score[BLOCK] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        double best_cc_syn[BLOCK] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        double best_syn_norm2[BLOCK] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        bool found_cc[BLOCK] = {false, false, false, false, false, false, false, false};
+        int best_k[BLOCK] = {maxlag, maxlag, maxlag, maxlag, maxlag, maxlag, maxlag, maxlag};
+
+        for (int k = 0; k < cc_pp; ++k) {
+            const double *syn_k = syn_phase + static_cast<size_t>(k) * XCORR_GRAM_SIZE;
+            double syn_norm2[BLOCK] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+            for (int c = 0; c < XCORR_GRAM_SIZE; ++c) {
+                const double s = syn_k[c];
+                for (int b = 0; b < BLOCK; ++b)
+                    syn_norm2[b] += q[c][b] * s;
+            }
+
+            const double *cc_k = cc_phase + static_cast<size_t>(k) * 6;
+            double cc_syn[BLOCK] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+            for (int i = 0; i < 6; ++i) {
+                const double g = cc_k[i];
+                for (int b = 0; b < BLOCK; ++b)
+                    cc_syn[b] += m[i][b] * g;
+            }
+
+            for (int b = 0; b < BLOCK; ++b) {
+                if (syn_norm2[b] <= 0.0)
+                    continue;
+                const double scaled = cc_syn[b] * inv_obs_norm;
+                const double score = (scaled * ::fabs(scaled)) / syn_norm2[b];
+                if (!found_cc[b] || score > best_score[b]) {
+                    best_score[b] = score;
+                    best_cc_syn[b] = cc_syn[b];
+                    best_syn_norm2[b] = syn_norm2[b];
+                    best_k[b] = k;
+                    found_cc[b] = true;
+                }
+            }
+        }
+
+        for (int b = 0; b < BLOCK; ++b) {
+            cc_max_out[row_base + static_cast<size_t>(b)] =
+                found_cc[b] ? best_cc_syn[b] / ::sqrt(obs_n2 * best_syn_norm2[b]) : 0.0;
+            best_lag_out[row_base + static_cast<size_t>(b)] =
+                static_cast<int32_t>(best_k[b] - maxlag);
+        }
     }
 }
 

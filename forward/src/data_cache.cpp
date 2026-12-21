@@ -1,269 +1,351 @@
 #include "data_cache.h"
 #include "hdf5_io.h"
+#include "kernels/xcorr_kernel.h"
 #include "validation.h"
 
 #include <algorithm>
-#include <limits>
 #include <stdexcept>
+#include <unordered_set>
 
-// ─ DataCache construction ─
+// ─ DataCache construction / destruction ─
 
 DataCache::DataCache(int maxlag, bool retain_waveforms, std::string p_module, std::string s_module)
     : maxlag_(maxlag), retain_waveforms_(retain_waveforms), p_module_(std::move(p_module)),
       s_module_(std::move(s_module)) {
 }
 
-// ─ load_from_database ─
+DataCache::~DataCache() {
+    release_all();
+}
 
-void DataCache::load_from_database(const std::string &database_path,
-                                   const std::vector<CacheKey> &combos) {
+// ─ prepare: cache obs per freq_idx and preflight GF dataset shapes ─
+
+void DataCache::prepare(const std::string &database_path, const std::vector<CacheKey> &combos) {
+    release_all();
     if (combos.empty())
         throw std::runtime_error("DataCache: no (freq, location, duration) combos in trials");
 
-    Hdf5Handle h5;
-    h5.open(database_path.c_str(), H5F_ACC_RDONLY);
+    auto h5 = std::make_unique<Hdf5Handle>();
+    h5->open(database_path.c_str(), H5F_ACC_RDONLY);
 
     try {
         std::vector<std::string> p_ids;
         std::vector<std::string> s_ids;
         const std::string p_ids_path = "/" + p_module_ + "/channel_id";
         const std::string s_ids_path = "/" + s_module_ + "/channel_id";
-        if (!p_module_.empty() && h5.group_exists(p_ids_path.c_str()))
-            p_ids = h5.read_string_1d(p_ids_path.c_str());
-        if (!s_module_.empty() && h5.group_exists(s_ids_path.c_str()))
-            s_ids = h5.read_string_1d(s_ids_path.c_str());
+        if (!p_module_.empty() && h5->group_exists(p_ids_path.c_str()))
+            p_ids = h5->read_string_1d(p_ids_path.c_str());
+        if (!s_module_.empty() && h5->group_exists(s_ids_path.c_str()))
+            s_ids = h5->read_string_1d(s_ids_path.c_str());
 
         const int n_p = static_cast<int>(p_ids.size());
         const int n_s = static_cast<int>(s_ids.size());
         const size_t n_ph = static_cast<size_t>(n_p) + static_cast<size_t>(n_s);
+        if (n_ph == 0)
+            throw std::runtime_error("DataCache: combo has no XCorr data");
 
         size_t station_idx_count = 0;
         const std::string p_station_path = "/" + p_module_ + "/station_idx";
         const std::string s_station_path = "/" + s_module_ + "/station_idx";
-        if (!p_module_.empty() && h5.group_exists(p_station_path.c_str()))
-            station_idx_count += h5.read_int_1d(p_station_path.c_str()).size();
-        if (!s_module_.empty() && h5.group_exists(s_station_path.c_str()))
-            station_idx_count += h5.read_int_1d(s_station_path.c_str()).size();
+        if (!p_module_.empty() && h5->group_exists(p_station_path.c_str()))
+            station_idx_count += h5->read_int_1d(p_station_path.c_str()).size();
+        if (!s_module_.empty() && h5->group_exists(s_station_path.c_str()))
+            station_idx_count += h5->read_int_1d(s_station_path.c_str()).size();
         if (station_idx_count != n_ph)
             throw std::runtime_error("DataCache: station_idx length does not match phase count");
 
-        for (const auto &combo : combos) {
-            if (cache_.find(combo) != cache_.end())
+        n_p_ = n_p;
+        n_s_ = n_s;
+        n_phases_ = static_cast<int>(n_ph);
+
+        // Load and validate observed waveforms once per unique freq_idx.
+        std::unordered_set<int> seen_freqs;
+        for (const auto &[freq_idx, location_idx, duration_idx] : combos) {
+            (void)location_idx;
+            (void)duration_idx;
+            if (!seen_freqs.insert(freq_idx).second)
                 continue;
-            const auto [freq_idx, location_idx, duration_idx] = combo;
-            cache_[combo] = load_combo(h5, freq_idx, location_idx, duration_idx, n_p, n_s);
+
+            const std::string freq_str = std::to_string(freq_idx);
+            FreqObsCache obs_entry;
+            int window_length = -1;
+
+            auto load_module_obs = [&](const std::string &module_name, int n_mod,
+                                       int phase_offset) {
+                if (n_mod <= 0)
+                    return;
+                const std::string obs_path = "/" + module_name + "/obs/" + freq_str + "/obs";
+                if (!h5->group_exists(obs_path.c_str()))
+                    throw std::runtime_error("DataCache: missing " + obs_path);
+                int n_obs = 0;
+                int n_ph_obs = 0;
+                const std::vector<double> obs_mod =
+                    h5->read_double_2d(obs_path.c_str(), n_obs, n_ph_obs);
+                if (n_obs <= 0 || n_ph_obs != n_mod)
+                    throw std::runtime_error("DataCache: invalid shape for " + obs_path);
+
+                if (window_length < 0) {
+                    window_length = n_obs;
+                    obs_entry.window_length = n_obs;
+                    obs_entry.obs.resize(fm::checked_mul(n_ph, static_cast<size_t>(window_length),
+                                                         "XCorr observation cache"));
+                    obs_entry.obs_norm2.resize(n_ph, 0.0);
+                } else if (n_obs != window_length) {
+                    throw std::runtime_error("DataCache: P/S XCorr window lengths differ");
+                }
+
+                // Transpose HDF5 [n_obs, n_mod] -> phase-major [n_ph, n_obs].
+                for (int j = 0; j < n_mod; ++j) {
+                    double *dst = obs_entry.obs.data() +
+                                  static_cast<size_t>(phase_offset + j) * window_length;
+                    for (int t = 0; t < window_length; ++t)
+                        dst[t] = obs_mod[static_cast<size_t>(t) * n_mod + j];
+                }
+            };
+
+            load_module_obs(p_module_, n_p_, 0);
+            load_module_obs(s_module_, n_s_, n_p_);
+
+            if (window_length <= 0)
+                throw std::runtime_error("DataCache: combo has no XCorr data");
+
+            fm::validate_finite(obs_entry.obs.data(), obs_entry.obs.size(), "XCorr observation");
+            for (int ph = 0; ph < n_phases_; ++ph) {
+                const double *obs_ph =
+                    obs_entry.obs.data() + static_cast<size_t>(ph) * window_length;
+                double norm2 = 0.0;
+                for (int t = 0; t < window_length; ++t)
+                    norm2 += obs_ph[t] * obs_ph[t];
+                obs_entry.obs_norm2[static_cast<size_t>(ph)] = norm2;
+            }
+            fm::validate_finite(obs_entry.obs_norm2.data(), obs_entry.obs_norm2.size(),
+                                "XCorr obs_norm2");
+
+            const int eff_maxlag = std::min(maxlag_, (window_length - 1) / 2);
+            const size_t cc_rows = static_cast<size_t>(2 * eff_maxlag + 1);
+            max_cc_rows_ = std::max(max_cc_rows_, cc_rows);
+            max_samples_ = std::max(max_samples_, static_cast<size_t>(window_length));
+
+            obs_cache_.emplace(freq_idx, std::move(obs_entry));
+        }
+
+        // Metadata-only preflight for every combo's GF dataset.
+        for (const auto &[freq_idx, location_idx, duration_idx] : combos) {
+            const int window_length = obs_cache_.at(freq_idx).window_length;
+            const std::string freq_str = std::to_string(freq_idx);
+            const std::string location_str = std::to_string(location_idx);
+            const std::string duration_str = std::to_string(duration_idx);
+
+            auto check_module_gf = [&](const std::string &module_name, int n_mod) {
+                if (n_mod <= 0)
+                    return;
+                const std::string gf_path = "/" + module_name + "/gf/" + location_str + "/" +
+                                            freq_str + "/" + duration_str + "/gf";
+                if (!h5->group_exists(gf_path.c_str()))
+                    throw std::runtime_error("DataCache: missing " + gf_path);
+                int n_gf = 0;
+                int n_comp = 0;
+                int n_ph_gf = 0;
+                h5->get_dataset_3d_dims(gf_path.c_str(), n_gf, n_comp, n_ph_gf);
+                if (n_gf != window_length || n_comp != 6 || n_ph_gf != n_mod)
+                    throw std::runtime_error("DataCache: invalid shape for " + gf_path);
+            };
+
+            check_module_gf(p_module_, n_p_);
+            check_module_gf(s_module_, n_s_);
         }
     } catch (...) {
-        h5.close();
+        h5->close();
+        obs_cache_.clear();
+        max_cc_rows_ = 0;
+        max_samples_ = 0;
         throw;
     }
 
-    h5.close();
+    h5_ = std::move(h5);
 }
 
-// ─ load_combo: read + reduce one (freq, location, duration) combo ─
+// ─ load_combo: stream one combo GF and compute O(N + maxlag) reductions ─
 
-CacheEntry DataCache::load_combo(Hdf5Handle &h5, int freq_idx, int location_idx, int duration_idx,
-                                 int n_p, int n_s) {
-    const int n_ph = n_p + n_s;
-    if (n_ph == 0)
-        throw std::runtime_error("DataCache: combo has no XCorr data");
+const CacheEntry &DataCache::load_combo(int freq_idx, int location_idx, int duration_idx) {
+    if (!h5_)
+        throw std::runtime_error("DataCache: prepare() must be called before load_combo()");
 
-    CacheEntry entry;
-    entry.freq_idx = freq_idx;
-    entry.location_idx = location_idx;
-    entry.duration_idx = duration_idx;
-    entry.maxlag = maxlag_;
-    entry.n_phases = n_ph;
+    const auto obs_it = obs_cache_.find(freq_idx);
+    if (obs_it == obs_cache_.end())
+        throw std::runtime_error("DataCache: freq_idx " + std::to_string(freq_idx) +
+                                 " not prepared");
+
+    const FreqObsCache &obs_entry = obs_it->second;
+    const int N = obs_entry.window_length;
+    const int n_ph = n_phases_;
 
     const std::string freq_str = std::to_string(freq_idx);
+    const std::string location_str = std::to_string(location_idx);
     const std::string duration_str = std::to_string(duration_idx);
-    const std::string location_str = std::to_string(location_idx); // 1-based location index
 
-    struct PhaseHostData {
-        std::vector<double> obs; // XCorr: [N]
-        std::vector<double> gf;  // XCorr: [N * 6]
-        int n_xcorr = 0;
-    };
+    std::vector<double> &gf_flat = retain_waveforms_ ? current_entry_.waveform.gf : gf_scratch_;
+    const size_t gf_total = fm::checked_mul(
+        fm::checked_mul(static_cast<size_t>(n_ph), static_cast<size_t>(N), "XCorr GF"), 6,
+        "XCorr GF components");
+    gf_flat.resize(gf_total);
 
-    std::vector<PhaseHostData> host_data(n_ph);
-    bool has_xcorr = false;
-
-    auto load_module_phases = [&](const std::string &module_name, int n_mod, int phase_offset,
-                                  const char *label) {
+    auto load_module_gf = [&](const std::string &module_name, int n_mod, int phase_offset) {
         if (n_mod <= 0)
             return;
-        const std::string obs_path = "/" + module_name + "/obs/" + freq_str + "/obs";
-        if (!h5.group_exists(obs_path.c_str()))
-            throw std::runtime_error("DataCache: missing " + obs_path);
-        int n_obs = 0;
-        int n_ph_obs = 0;
-        std::vector<double> obs_mod = h5.read_double_2d(obs_path.c_str(), n_obs, n_ph_obs);
-        if (n_obs <= 0 || n_ph_obs != n_mod)
-            throw std::runtime_error("DataCache: invalid shape for " + obs_path);
-
         const std::string gf_path =
             "/" + module_name + "/gf/" + location_str + "/" + freq_str + "/" + duration_str + "/gf";
-        if (!h5.group_exists(gf_path.c_str()))
+        if (!h5_->group_exists(gf_path.c_str()))
             throw std::runtime_error("DataCache: missing " + gf_path);
         int n_gf = 0;
         int n_comp = 0;
         int n_ph_gf = 0;
-        std::vector<double> gf_mod = h5.read_double_3d(gf_path.c_str(), n_gf, n_comp, n_ph_gf);
-        if (n_gf != n_obs || n_comp != 6 || n_ph_gf != n_mod)
+        const std::vector<double> gf_mod =
+            h5_->read_double_3d(gf_path.c_str(), n_gf, n_comp, n_ph_gf);
+        if (n_gf != N || n_comp != 6 || n_ph_gf != n_mod)
             throw std::runtime_error("DataCache: invalid shape for " + gf_path);
 
-        const size_t gf_phase_size = fm::checked_mul(static_cast<size_t>(n_obs), 6, label);
+        // Transpose HDF5 [n_gf, 6, n_mod] -> phase-major [n_ph, n_gf, 6].
+        const size_t comp_stride = static_cast<size_t>(n_mod);
+        const size_t time_stride = static_cast<size_t>(6) * comp_stride;
         for (int j = 0; j < n_mod; ++j) {
-            auto &hd = host_data[phase_offset + j];
-            // obs: column-major in file is row-major C order: [n_obs, n_mod]
-            hd.obs.resize(n_obs);
-            for (int t = 0; t < n_obs; ++t)
-                hd.obs[t] = obs_mod[t * n_mod + j];
-            hd.n_xcorr = n_obs;
-
-            // gf: [n_obs, 6, n_mod] in C order
-            hd.gf.resize(gf_phase_size);
-            for (int t = 0; t < n_obs; ++t)
+            double *dst_phase = gf_flat.data() + static_cast<size_t>(phase_offset + j) * N * 6;
+            for (int t = 0; t < N; ++t) {
+                const size_t src_base = static_cast<size_t>(t) * time_stride + j;
+                double *dst = dst_phase + static_cast<size_t>(t) * 6;
                 for (int c = 0; c < 6; ++c)
-                    hd.gf[t * 6 + c] = gf_mod[t * 6 * n_mod + c * n_mod + j];
-            has_xcorr = true;
+                    dst[c] = gf_mod[src_base + static_cast<size_t>(c) * comp_stride];
+            }
         }
     };
 
-    load_module_phases(p_module_, n_p, 0, "P GF phase");
-    load_module_phases(s_module_, n_s, n_p, "S GF phase");
+    load_module_gf(p_module_, n_p_, 0);
+    load_module_gf(s_module_, n_s_, n_p_);
 
-    if (!has_xcorr)
-        throw std::runtime_error("DataCache: combo has no XCorr data");
+    fm::validate_finite(gf_flat.data(), gf_flat.size(), "XCorr Green function");
 
-    int window_length = -1;
-    for (int i = 0; i < n_ph; ++i) {
-        const auto &hd = host_data[i];
-        if (hd.n_xcorr <= 0 || hd.obs.size() != static_cast<size_t>(hd.n_xcorr) ||
-            hd.gf.size() != fm::checked_mul(static_cast<size_t>(hd.n_xcorr), 6, "XCorr GF"))
-            throw std::runtime_error("DataCache: incomplete XCorr phase " + std::to_string(i));
-        if (window_length < 0)
-            window_length = hd.n_xcorr;
-        else if (hd.n_xcorr != window_length)
-            throw std::runtime_error("DataCache: P/S XCorr window lengths differ");
-        fm::validate_finite(hd.obs.data(), hd.obs.size(), "XCorr observation");
-        fm::validate_finite(hd.gf.data(), hd.gf.size(), "XCorr Green function");
-    }
-
-    // ── Allocate flat arrays ──────────────────────────────────────────────
-    const int eff_maxlag = std::min(maxlag_, (window_length - 1) / 2);
+    const int eff_maxlag = std::min(maxlag_, (N - 1) / 2);
     const int cc_rows = 2 * eff_maxlag + 1;
-    entry.xcorr.maxlag = eff_maxlag;
-    entry.xcorr.cc_rows = cc_rows;
-    entry.xcorr.n_phases = n_ph;
-
     const size_t cc_count = fm::checked_mul(
         fm::checked_mul(static_cast<size_t>(n_ph), static_cast<size_t>(cc_rows), "XCorr cc"), 6,
         "XCorr cc components");
-    const size_t synamp_count =
-        fm::checked_mul(fm::checked_mul(static_cast<size_t>(n_ph), 36, "XCorr synamp"),
-                        static_cast<size_t>(cc_rows), "XCorr synamp lags");
-    entry.xcorr.cc = new double[cc_count];
-    entry.xcorr.synamp = new double[synamp_count];
-    entry.xcorr.obs_norm2 = new double[n_ph];
+    const size_t synamp_count = fm::checked_mul(
+        fm::checked_mul(static_cast<size_t>(n_ph), static_cast<size_t>(cc_rows), "XCorr synamp"),
+        static_cast<size_t>(fm::XCORR_GRAM_SIZE), "XCorr synamp entries");
 
-    if (retain_waveforms_) {
-        entry.waveform.n_phases = n_ph;
-        entry.waveform.n_samples = window_length;
-        entry.waveform.gf = new double[fm::checked_mul(
-            fm::checked_mul(static_cast<size_t>(n_ph), static_cast<size_t>(window_length),
-                            "waveform cache"),
-            6, "waveform cache components")];
-        for (int phase = 0; phase < n_ph; ++phase)
-            for (int sample = 0; sample < window_length; ++sample)
-                for (int component = 0; component < 6; ++component) {
-                    const size_t destination =
-                        static_cast<size_t>(phase) + static_cast<size_t>(sample) * n_ph +
-                        static_cast<size_t>(component) * n_ph * window_length;
-                    entry.waveform.gf[destination] = host_data[phase].gf[sample * 6 + component];
-                }
-    }
+    current_entry_.xcorr.cc.resize(cc_count);
+    current_entry_.xcorr.synamp.resize(synamp_count);
 
-    // ── Compute XCorr reductions per phase ────────────────────────────────
-    double *cc_total = entry.xcorr.cc;
-    double *synamp_tot = entry.xcorr.synamp;
-    double *obs_norm2 = entry.xcorr.obs_norm2;
-    const size_t syn_stride = fm::checked_mul(static_cast<size_t>(n_ph), 36, "XCorr synamp stride");
-    const size_t cc_stride =
-        fm::checked_mul(static_cast<size_t>(n_ph), static_cast<size_t>(cc_rows), "XCorr cc stride");
+    double *cc_total = current_entry_.xcorr.cc.data();
+    double *synamp_tot = current_entry_.xcorr.synamp.data();
 
+    // O(N + maxlag) prefix/suffix-sum synamp (pure additions, zero cancellation),
+    // stored row-major as [n_ph × cc_rows × 21].
+#pragma omp parallel for schedule(static)
     for (int i = 0; i < n_ph; ++i) {
-        const auto &hd = host_data[i];
-        const int N = hd.n_xcorr;
+        const double *gf_phase = gf_flat.data() + static_cast<size_t>(i) * N * 6;
+        double *syn_phase = synamp_tot + static_cast<size_t>(i) * cc_rows * fm::XCORR_GRAM_SIZE;
 
-        // obs_norm2 = sum(obs^2)
-        double norm2 = 0.0;
-        for (int j = 0; j < N; ++j)
-            norm2 += hd.obs[j] * hd.obs[j];
-        obs_norm2[i] = norm2;
-
-        // per-lag synamp[6][6] = gf^T * gf (window shifted by -lag)
-        // stored column-major [n_ph × 36 × cc_rows]
-        for (int lag = -eff_maxlag; lag <= eff_maxlag; ++lag) {
-            const int lag_idx = lag + eff_maxlag;
-            for (int a = 0; a < 6; ++a) {
-                for (int b = a; b < 6; ++b) {
-                    double sum = 0.0;
-                    for (int t = 0; t < N; ++t) {
-                        const int t_shift = t - lag;
-                        if (t_shift >= 0 && t_shift < N)
-                            sum += hd.gf[t_shift * 6 + a] * hd.gf[t_shift * 6 + b];
-                    }
-                    const size_t ab_offset = static_cast<size_t>(i) +
-                                             static_cast<size_t>(a * 6 + b) * n_ph +
-                                             static_cast<size_t>(lag_idx) * syn_stride;
-                    const size_t ba_offset = static_cast<size_t>(i) +
-                                             static_cast<size_t>(b * 6 + a) * n_ph +
-                                             static_cast<size_t>(lag_idx) * syn_stride;
-                    synamp_tot[ab_offset] = sum;
-                    synamp_tot[ba_offset] = sum; // symmetric
-                }
+        // lag >= 0: sum over u in [0, N - 1 - lag]
+        double prefix[fm::XCORR_GRAM_SIZE] = {};
+        const int prefix_start_emit = N - 1 - eff_maxlag;
+        for (int u = 0; u < N; ++u) {
+            const double *g = gf_phase + static_cast<size_t>(u) * 6;
+            int coeff = 0;
+            for (int a = 0; a < 6; ++a)
+                for (int b = a; b < 6; ++b)
+                    prefix[coeff++] += g[a] * g[b];
+            if (u >= prefix_start_emit) {
+                const int lag = N - 1 - u;
+                const int lag_idx = lag + eff_maxlag;
+                double *dst = syn_phase + static_cast<size_t>(lag_idx) * fm::XCORR_GRAM_SIZE;
+                for (int c = 0; c < fm::XCORR_GRAM_SIZE; ++c)
+                    dst[c] = prefix[c];
             }
         }
 
-        // CC[2*eff_maxlag+1][6] — time-domain cross-correlation
-        // stored as [n_ph*cc_rows × 6] column-major
-        for (int lag = -eff_maxlag; lag <= eff_maxlag; ++lag) {
-            const int lag_idx = lag + eff_maxlag;
-            for (int comp = 0; comp < 6; ++comp) {
-                double sum = 0.0;
-                for (int t = 0; t < N; ++t) {
-                    const int t_shift = t + lag;
-                    if (t_shift >= 0 && t_shift < N)
-                        sum += hd.obs[t_shift] * hd.gf[t * 6 + comp];
+        // lag < 0: sum over u in [-lag, N - 1]
+        if (eff_maxlag > 0) {
+            double suffix[fm::XCORR_GRAM_SIZE] = {};
+            for (int u = N - 1; u >= 1; --u) {
+                const double *g = gf_phase + static_cast<size_t>(u) * 6;
+                int coeff = 0;
+                for (int a = 0; a < 6; ++a)
+                    for (int b = a; b < 6; ++b)
+                        suffix[coeff++] += g[a] * g[b];
+                if (u <= eff_maxlag) {
+                    const int lag_idx = eff_maxlag - u;
+                    double *dst = syn_phase + static_cast<size_t>(lag_idx) * fm::XCORR_GRAM_SIZE;
+                    for (int c = 0; c < fm::XCORR_GRAM_SIZE; ++c)
+                        dst[c] = suffix[c];
                 }
-                const size_t offset = static_cast<size_t>(i) * cc_rows + lag_idx +
-                                      static_cast<size_t>(comp) * cc_stride;
-                cc_total[offset] = sum;
             }
         }
     }
 
-    return entry;
-}
+    // Branchless time-domain CC reduction parallelized across (phase, lag),
+    // stored row-major as [n_ph × cc_rows × 6].
+    const int total_cc_items = n_ph * cc_rows;
+#pragma omp parallel for schedule(static)
+    for (int item = 0; item < total_cc_items; ++item) {
+        const int i = item / cc_rows;
+        const int lag_idx = item % cc_rows;
+        const int lag = lag_idx - eff_maxlag;
+        const int t_begin = lag < 0 ? -lag : 0;
+        const int t_end = lag > 0 ? N - lag : N;
 
-// ─ get_or_compute ─
+        const double *obs_phase = obs_entry.obs.data() + static_cast<size_t>(i) * N;
+        const double *gf_phase = gf_flat.data() + static_cast<size_t>(i) * N * 6;
 
-const CacheEntry *DataCache::get_or_compute(int freq_idx, int location_idx, int duration_idx) {
-    CacheKey key {freq_idx, location_idx, duration_idx};
-    auto it = cache_.find(key);
-    if (it != cache_.end())
-        return &it->second;
-    throw std::runtime_error("DataCache: combo (" + std::to_string(freq_idx) + ", " +
-                             std::to_string(location_idx) + ", " + std::to_string(duration_idx) +
-                             ") not loaded");
+        double acc[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        for (int t = t_begin; t < t_end; ++t) {
+            const double o = obs_phase[t + lag];
+            const double *g = gf_phase + static_cast<size_t>(t) * 6;
+            for (int comp = 0; comp < 6; ++comp)
+                acc[comp] += o * g[comp];
+        }
+
+        double *dst = cc_total + static_cast<size_t>(item) * 6;
+        for (int comp = 0; comp < 6; ++comp)
+            dst[comp] = acc[comp];
+    }
+
+    fm::validate_finite(cc_total, cc_count, "XCorr cc");
+    fm::validate_finite(synamp_tot, synamp_count, "XCorr synamp");
+
+    current_entry_.freq_idx = freq_idx;
+    current_entry_.location_idx = location_idx;
+    current_entry_.duration_idx = duration_idx;
+    current_entry_.maxlag = maxlag_;
+    current_entry_.n_phases = n_ph;
+    current_entry_.xcorr.obs_norm2 = obs_entry.obs_norm2.data();
+    current_entry_.xcorr.cc_rows = cc_rows;
+    current_entry_.xcorr.n_phases = n_ph;
+    current_entry_.xcorr.maxlag = eff_maxlag;
+    if (retain_waveforms_) {
+        current_entry_.waveform.n_phases = n_ph;
+        current_entry_.waveform.n_samples = N;
+    } else {
+        current_entry_.waveform.n_phases = 0;
+        current_entry_.waveform.n_samples = 0;
+    }
+
+    return current_entry_;
 }
 
 // ─ release_all ─
 
 void DataCache::release_all() {
-    for (auto &kv : cache_)
-        kv.second.release();
-    cache_.clear();
+    if (h5_) {
+        h5_->close();
+        h5_.reset();
+    }
+    obs_cache_.clear();
+    current_entry_.release();
+    gf_scratch_.clear();
+    n_p_ = 0;
+    n_s_ = 0;
+    n_phases_ = 0;
+    max_cc_rows_ = 0;
+    max_samples_ = 0;
 }

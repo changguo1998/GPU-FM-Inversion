@@ -62,9 +62,9 @@ best_lag     = argmax_lag cc_norm[lag] − maxlag       (Int32, samples, relativ
 cc_max       = max_lag cc_norm[lag]                     (signed Float64)
 ```
 
-每个 `(phase, trial)` work item 在 lag 循环前预计算
-`mᵀAm` 的 21 个上三角系数，lag 内只执行 21 项累加。CPU 和
-CUDA 调用同一份 work-item 公式。
+每个 `(phase, trial)` work item 在 lag 循环前预计算 `mᵀAm` 的 21 个上三角系数，lag 内只读取紧凑的 21 元上三角 `synamp`，并用有符号平方分值 `(cc_syn/‖obs‖)·|cc_syn/‖obs‖ / syn_norm²` 比较大小，仅在循环结束后计算 1 次 `sqrt`；CPU OpenMP 路径采用 8-trial SIMD 分块（余数回退 `*_work_item`）。CPU 和 CUDA 调用同一份 work-item 公式。
+
+`DataCache` 采用单 combo 流式复用：`prepare()` 按唯一 `freq_idx` 仅读并缓存一次 `obs`/`obs_norm2`，并对全部 combo 的 GF 数据集做元数据形状预检；`load_combo()` 复写同一组扁平缓冲，用正向前缀和（`lag ≥ 0`）与反向后缀和（`lag < 0`）以 `O(N + maxlag)` 计算 `synamp`（纯加法零抵消），`cc` 按 `(phase, lag)` OpenMP 无分支归约。
 
 The per-lag `synamp` uses the **same shift direction as the dot products**
 (GF shifted by −lag), so the normalization obeys Cauchy–Schwarz and `cc ≤ 1`.
@@ -108,8 +108,8 @@ Storage is C-order `[N_phases × N_trials]`; `HDF5.jl` reads it as
 - `Expression.primitives` 含 `energy`/`rms` 时输出中心 lag 能量；含
   `amp_scale`/`sign_scale` 时保留并计算 XCorr P/S 窗口波形，在 `XcorrP` 和 `XcorrS` 均输出
   `amp_scale`/`sign_scale`。组合目标不恢复独立预处理路径。
-- 单次扫描 `/trials` 按 `(freq_idx, location_idx, duration_idx)` 分组；当某 combo 在 `/trials`
-  中占据连续区间时直接零拷贝切片 `mt_xcorr_host`，仅乱序/非连续输入回退 gather 拷贝。
+- 单次扫描 `/trials` 按 `(freq_idx, location_idx, duration_idx)` 分组；当全部 combo 均为连续区间时，通过 `Hdf5Dataset2D`（`H5D_FILL_TIME_NEVER`）逐 combo 执行 hyperslab 列切片流式写入 `/intermediates.__tmp__`，并用 RAII 守卫确保中途异常时先关句柄再删除临时组；仅乱序/非连续输入回退全量缓冲 scatter。
+- 共享/惰性 MT：全部 combo 共享相同 `(strike, dip, rake, iso, clvd)` 序列时仅转换一次 `[n_mt × 6]` 并复用（CUDA 单批可跳过重复 MT H2D）；异构网格按 combo 惰性转换。
 - 遗留独立 `Polarity` / `PSR` kernel 与对应冗余缓冲已移除；非组合模块仅接受 `Xcorr`。
 - Active XcorrP/XcorrS modules must use identical band, trim, max-lag, dt and
   window length. Mismatch is a preflight error.
@@ -127,12 +127,14 @@ When active, PSR adds one Float64 energy per phase/trial; normalized polarity
 adds one Float64 amplitude and one Int8 sign per phase/trial. Static retained
 GF buffers are allocated before batch capacity is planned.
 
-Automatic capacity is available bytes divided by this cost, capped by total
-trials and `INT_MAX/N_phases`; explicit `--cuda-batch-trials` is an additional
-upper bound. MT and outputs reuse one maximum-batch allocation. Each combo uses
-the default stream in strict order: reductions H2D once, then per batch MT H2D →
-kernel → synchronize → outputs D2H. Complete outputs remain on host until one
-transactional HDF5 commit.
+Automatic capacity is available bytes divided by this cost, capped by the
+largest combo trial count and `INT_MAX/N_phases`; explicit `--cuda-batch-trials`
+is an additional upper bound. MT and outputs reuse one maximum-batch allocation.
+Each combo uses the default stream in strict order: reductions H2D once, then
+per batch MT H2D (skipped when reusing a single-batch shared MT grid) → kernel
+→ synchronize → pitched outputs D2H (`cudaMemcpy2D`). When all combos are
+contiguous, outputs stream directly into `/intermediates.__tmp__` before one
+transactional promotion; shuffled inputs buffer on host before commit.
 
 CUDA launcher uses 128 threads/block. RTX 5060 Ti 构建下 kernel 使用 96
 registers/thread，无 local-memory spill；64/128/256 实测接近，128 为当前默认值。

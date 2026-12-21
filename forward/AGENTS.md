@@ -34,8 +34,23 @@ forward/
 - Legacy standalone Polarity/PSR kernels and redundant buffers (`mt_pol_*`,
   `syn_sign`, `dot_value`, `Trial` vector) are removed; only base `Xcorr`
   operators are accepted.
-- Single-pass combo grouping uses zero-copy `mt_xcorr_host` slices when a
-  `(freq_idx, location_idx, duration_idx)` combo is contiguous in `/trials`.
+- Single-pass combo grouping detects contiguous `(freq_idx, location_idx, duration_idx)`
+  ranges in `/trials`. When all combos are contiguous, `main.cpp` streams each
+  combo directly into `/intermediates.__tmp__` via `Hdf5Dataset2D` hyperslab
+  column writes (`H5D_FILL_TIME_NEVER`) with an RAII temp-group cleanup guard;
+  shuffled inputs fall back to full buffered scatter.
+- Shared/lazy MT evaluation: when every combo shares the exact same MT index
+  sequence, `main.cpp` converts one `[n_mt × 6]` buffer once and CUDA skips
+  repeated MT H2D uploads; heterogeneous grids convert lazily per combo.
+- `DataCache` streams one active combo at a time (`prepare` caches `obs` and
+  `obs_norm2` once per unique `freq_idx` and validates GF metadata without
+  loading payloads; `load_combo` reuses flat buffers and computes `synamp` via
+  O(N+maxlag) prefix/suffix sums with OpenMP).
+- Row-major layouts: `cc[N_phases × cc_pp × 6]`, upper-triangular
+  `synamp[N_phases × cc_pp × 21]`, `gf[N_phases × n_samples × 6]`, and
+  trial-fastest outputs `[N_phases × N_trials]`. XCorr avoids per-lag `sqrt` via
+  signed squared score comparison; OpenMP launchers use 8-trial SIMD blocking;
+  CUDA writes back pitched slices via `cudaMemcpy2D`.
 - maxlag derived from the validated common XcorrP/XcorrS config, clamped to
   `(window_len-1)/2` in DataCache; reduction loop uses the clamped stride.
 - station indices 0-based internally, 1-based in HDF5.

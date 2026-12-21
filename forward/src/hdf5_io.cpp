@@ -193,6 +193,34 @@ std::vector<double> Hdf5Handle::read_double_3d(const char *path, int &dim1, int 
     return result;
 }
 
+void Hdf5Handle::get_dataset_3d_dims(const char *path, int &dim1, int &dim2, int &dim3) {
+    hid_t dset = H5Dopen(file_id, path, H5P_DEFAULT);
+    check_null("H5Dopen (get_dataset_3d_dims)", dset);
+
+    hid_t space = H5Dget_space(dset);
+    if (space < 0) {
+        H5Dclose(dset);
+        throw std::runtime_error("HDF5 error (invalid id) in H5Dget_space (get_dataset_3d_dims)");
+    }
+
+    const int ndims = H5Sget_simple_extent_ndims(space);
+    if (ndims != 3) {
+        H5Sclose(space);
+        H5Dclose(dset);
+        throw std::runtime_error("get_dataset_3d_dims: dataset is not 3-dimensional");
+    }
+
+    hsize_t dims[3] = {0, 0, 0};
+    const herr_t status = H5Sget_simple_extent_dims(space, dims, nullptr);
+    H5Sclose(space);
+    H5Dclose(dset);
+    check_herr("H5Sget_simple_extent_dims (get_dataset_3d_dims)", status);
+
+    dim1 = checked_int_dimension(dims[0], "get_dataset_3d_dims dim1");
+    dim2 = checked_int_dimension(dims[1], "get_dataset_3d_dims dim2");
+    dim3 = checked_int_dimension(dims[2], "get_dataset_3d_dims dim3");
+}
+
 // --- Group ops ---
 
 bool Hdf5Handle::link_exists(hid_t file, const char *path) {
@@ -393,4 +421,113 @@ void Hdf5Handle::write_int8_2d(const char *path, const int8_t *data, hsize_t dim
                H5Dwrite(dset, H5T_NATIVE_INT8, H5S_ALL, H5S_ALL, H5P_DEFAULT, data));
     H5Sclose(space);
     H5Dclose(dset);
+}
+
+// --- Hdf5Dataset2D (RAII streaming column writer) ---
+
+Hdf5Dataset2D::~Hdf5Dataset2D() {
+    if (dset_id_ >= 0) {
+        H5Dclose(dset_id_);
+        dset_id_ = -1;
+    }
+}
+
+Hdf5Dataset2D::Hdf5Dataset2D(Hdf5Dataset2D &&other) noexcept
+    : dset_id_(other.dset_id_), rows_(other.rows_), cols_(other.cols_) {
+    other.dset_id_ = -1;
+    other.rows_ = 0;
+    other.cols_ = 0;
+}
+
+Hdf5Dataset2D &Hdf5Dataset2D::operator=(Hdf5Dataset2D &&other) noexcept {
+    if (this != &other) {
+        if (dset_id_ >= 0)
+            H5Dclose(dset_id_);
+        dset_id_ = other.dset_id_;
+        rows_ = other.rows_;
+        cols_ = other.cols_;
+        other.dset_id_ = -1;
+        other.rows_ = 0;
+        other.cols_ = 0;
+    }
+    return *this;
+}
+
+void Hdf5Dataset2D::create(hid_t file_id, const char *path, hid_t datatype, hsize_t dim1,
+                           hsize_t dim2) {
+    close();
+
+    hsize_t dims[2] = {dim1, dim2};
+    hid_t space = H5Screate_simple(2, dims, nullptr);
+    check_null("H5Screate_simple (Hdf5Dataset2D::create)", space);
+
+    hid_t dcpl = H5Pcreate(H5P_DATASET_CREATE);
+    if (dcpl < 0) {
+        H5Sclose(space);
+        throw std::runtime_error("HDF5 error (invalid id) in H5Pcreate (Hdf5Dataset2D::create)");
+    }
+
+    const herr_t fill_status = H5Pset_fill_time(dcpl, H5D_FILL_TIME_NEVER);
+    if (fill_status < 0) {
+        H5Pclose(dcpl);
+        H5Sclose(space);
+        throw std::runtime_error("HDF5 error in H5Pset_fill_time (Hdf5Dataset2D::create)");
+    }
+
+    const hid_t dset = H5Dcreate(file_id, path, datatype, space, H5P_DEFAULT, dcpl, H5P_DEFAULT);
+    const herr_t dcpl_status = H5Pclose(dcpl);
+    const herr_t space_status = H5Sclose(space);
+    check_null("H5Dcreate (Hdf5Dataset2D::create)", dset);
+    if (dcpl_status < 0 || space_status < 0) {
+        H5Dclose(dset);
+        throw std::runtime_error("HDF5 error closing metadata handles (Hdf5Dataset2D::create)");
+    }
+
+    dset_id_ = dset;
+    rows_ = dim1;
+    cols_ = dim2;
+}
+
+void Hdf5Dataset2D::write_columns(const void *data, hid_t mem_type, hsize_t col_offset,
+                                  hsize_t col_count) {
+    if (dset_id_ < 0)
+        throw std::runtime_error("Hdf5Dataset2D::write_columns: dataset is not open");
+    if (col_count == 0 || col_offset > cols_ || col_count > cols_ - col_offset)
+        throw std::runtime_error("Hdf5Dataset2D::write_columns: column slice out of range");
+
+    hid_t filespace = H5Dget_space(dset_id_);
+    check_null("H5Dget_space (Hdf5Dataset2D::write_columns)", filespace);
+
+    const hsize_t start[2] = {0, col_offset};
+    const hsize_t count[2] = {rows_, col_count};
+    const herr_t select_status =
+        H5Sselect_hyperslab(filespace, H5S_SELECT_SET, start, nullptr, count, nullptr);
+    if (select_status < 0) {
+        H5Sclose(filespace);
+        throw std::runtime_error("HDF5 error in H5Sselect_hyperslab");
+    }
+
+    hid_t memspace = H5Screate_simple(2, count, nullptr);
+    if (memspace < 0) {
+        H5Sclose(filespace);
+        throw std::runtime_error("HDF5 error (invalid id) in H5Screate_simple (write_columns)");
+    }
+
+    const herr_t write_status =
+        H5Dwrite(dset_id_, mem_type, memspace, filespace, H5P_DEFAULT, data);
+    const herr_t mem_status = H5Sclose(memspace);
+    const herr_t file_status = H5Sclose(filespace);
+    check_herr("H5Dwrite (Hdf5Dataset2D::write_columns)", write_status);
+    check_herr("H5Sclose memspace (Hdf5Dataset2D::write_columns)", mem_status);
+    check_herr("H5Sclose filespace (Hdf5Dataset2D::write_columns)", file_status);
+}
+
+void Hdf5Dataset2D::close() {
+    if (dset_id_ >= 0) {
+        const hid_t dset = dset_id_;
+        dset_id_ = -1;
+        rows_ = 0;
+        cols_ = 0;
+        check_herr("H5Dclose (Hdf5Dataset2D::close)", H5Dclose(dset));
+    }
 }

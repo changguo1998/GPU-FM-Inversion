@@ -44,7 +44,7 @@ const CudaTimings &CudaXcorrExecutor::timings() const {
 
 void CudaXcorrExecutor::evaluate(const double *, const double *, const double *, const double *,
                                  const double *, double *, int32_t *, double *, double *, int8_t *,
-                                 size_t, size_t, size_t, int, const std::string &) {
+                                 size_t, size_t, size_t, int, const std::string &, bool) {
     throw std::runtime_error("CUDA backend not compiled");
 }
 

@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -20,90 +21,109 @@ struct CacheKeyHash {
     }
 };
 
-// ─ Per-module cache storage (flat double* arrays) ─
+// ─ Per-module cache storage (row-major flat arrays) ─
 
 struct XCorrCache {
-    double *cc = nullptr;        // [n_phases × cc_rows × 6] column-major (per-lag obs·GF dots)
-    double *synamp = nullptr;    // [n_phases × 36 × cc_rows] column-major (per-lag Gram)
-    double *obs_norm2 = nullptr; // [n_phases]
-    int cc_rows = 0;             // rows per phase = 2*maxlag+1
-    int n_phases = 0;            // length of obs_norm2
-    int maxlag = 0;              // half-width of the lag scan
+    std::vector<double> cc;            // [n_phases × cc_rows × 6] row-major
+    std::vector<double> synamp;        // [n_phases × cc_rows × 21] row-major (upper triangle)
+    const double *obs_norm2 = nullptr; // borrowed [n_phases] pointer into obs_cache_
+    int cc_rows = 0;                   // rows per phase = 2*maxlag+1
+    int n_phases = 0;                  // length of obs_norm2
+    int maxlag = 0;                    // half-width of the lag scan
 };
 
 struct WaveformCache {
-    double *gf = nullptr; // [n_phases × n_samples × 6] column-major
+    std::vector<double> gf; // [n_phases × n_samples × 6] row-major
     int n_phases = 0;
     int n_samples = 0;
 };
 
-// ─ Cache entry keyed by (freq_idx, location_idx, duration_idx) ─
+struct FreqObsCache {
+    int window_length = 0;
+    std::vector<double> obs;       // [n_phases × window_length] row-major
+    std::vector<double> obs_norm2; // [n_phases]
+};
+
+// ─ Active streaming cache entry for one (freq_idx, location_idx, duration_idx) combo ─
 
 struct CacheEntry {
-    int freq_idx;
-    int location_idx;
-    int duration_idx;
-    int maxlag;
-    int n_phases;
+    int freq_idx = -1;
+    int location_idx = -1;
+    int duration_idx = -1;
+    int maxlag = 0;
+    int n_phases = 0;
 
     XCorrCache xcorr;
     WaveformCache waveform;
-
-    CacheEntry() : freq_idx(-1), location_idx(-1), duration_idx(-1), maxlag(0), n_phases(0) {
-    }
 
     bool valid() const {
         return freq_idx >= 0;
     }
     void release() {
-        delete[] xcorr.cc;
-        delete[] xcorr.synamp;
-        delete[] xcorr.obs_norm2;
-        delete[] waveform.gf;
-        xcorr = XCorrCache();
-        waveform = WaveformCache();
+        xcorr.cc.clear();
+        xcorr.synamp.clear();
+        xcorr.obs_norm2 = nullptr;
+        xcorr.cc_rows = 0;
+        xcorr.n_phases = 0;
+        xcorr.maxlag = 0;
+        waveform.gf.clear();
+        waveform.n_phases = 0;
+        waveform.n_samples = 0;
+        freq_idx = -1;
+        location_idx = -1;
+        duration_idx = -1;
+        maxlag = 0;
+        n_phases = 0;
     }
 };
 
-// ─ DataCache — host-side data cache for forward.cpp ─
+// ─ DataCache — streaming single-combo cache with per-frequency obs reuse ─
 
 class DataCache {
   public:
     /// Construct with a maxlag value for XCorr precomputation.
     explicit DataCache(int maxlag, bool retain_waveforms = false, std::string p_module = "XcorrP",
                        std::string s_module = "XcorrS");
+    ~DataCache();
+    DataCache(const DataCache &) = delete;
+    DataCache &operator=(const DataCache &) = delete;
 
-    /// Load all unique (freq_idx, location_idx, duration_idx) combos from database.h5.
-    void load_from_database(const std::string &database_path, const std::vector<CacheKey> &combos);
+    /// Open database.h5, cache per-frequency obs/obs_norm2 once, and validate combo GF metadata.
+    void prepare(const std::string &database_path, const std::vector<CacheKey> &combos);
 
-    /// Retrieve cached entry; throws if the combo was not loaded.
-    const CacheEntry *get_or_compute(int freq_idx, int location_idx, int duration_idx);
+    /// Read GF and compute O(N + maxlag) reductions for one combo into the reusable active entry.
+    const CacheEntry &load_combo(int freq_idx, int location_idx, int duration_idx);
 
-    /// Free all memory held by the cache.
+    /// Close database handle and release all cached buffers.
     void release_all();
 
-    /// Number of cached entries.
-    size_t size() const {
-        return cache_.size();
+    size_t max_cc_rows() const {
+        return max_cc_rows_;
     }
 
-    /// Maximum lag (XCorr window).
+    size_t max_samples() const {
+        return max_samples_;
+    }
+
     int maxlag() const {
         return maxlag_;
     }
 
   private:
-    std::unordered_map<CacheKey, CacheEntry, CacheKeyHash> cache_;
+    std::unique_ptr<Hdf5Handle> h5_;
+    std::unordered_map<int, FreqObsCache> obs_cache_;
+    CacheEntry current_entry_;
+    std::vector<double> gf_scratch_;
 
     int maxlag_;
     bool retain_waveforms_;
     std::string p_module_;
     std::string s_module_;
-
-    /// Read preprocessed XCorr data for one (freq_idx, location_idx, duration_idx) combo
-    /// from an open database.h5 handle and compute reductions.
-    CacheEntry load_combo(Hdf5Handle &h5, int freq_idx, int location_idx, int duration_idx, int n_p,
-                          int n_s);
+    int n_p_ = 0;
+    int n_s_ = 0;
+    int n_phases_ = 0;
+    size_t max_cc_rows_ = 0;
+    size_t max_samples_ = 0;
 };
 
 #endif // DATA_CACHE_H

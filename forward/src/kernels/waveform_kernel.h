@@ -13,32 +13,42 @@
 namespace fm {
 
 /// Compute half peak-to-peak amplitude and the sign of the earlier extremum.
+/// Layouts (all row-major C-order):
+///   mt             [n_trials × 6]
+///   gf             [n_phases × n_samples × 6]
+///   amp_scale_out  [n_phases × n_trials]
+///   sign_scale_out [n_phases × n_trials]
 FM_WAVEFORM_HOST_DEVICE inline void waveform_scale_work_item(const double *mt, const double *gf,
                                                              double *amp_scale_out,
                                                              int8_t *sign_scale_out, int n_phases,
                                                              int n_trials, int n_samples,
                                                              int index) {
+    (void)n_phases;
     const int phase = index / n_trials;
     const int trial = index % n_trials;
-    const size_t output_index = static_cast<size_t>(phase) + static_cast<size_t>(trial) * n_phases;
+    const size_t output_index =
+        static_cast<size_t>(phase) * static_cast<size_t>(n_trials) + static_cast<size_t>(trial);
     if (n_samples <= 0) {
         amp_scale_out[output_index] = 0.0;
         sign_scale_out[output_index] = 0;
         return;
     }
 
+    double m[6];
+    const double *mt_trial = mt + static_cast<size_t>(trial) * 6;
+    for (int c = 0; c < 6; ++c)
+        m[c] = mt_trial[c];
+
+    const double *gf_phase = gf + static_cast<size_t>(phase) * static_cast<size_t>(n_samples) * 6;
     double minimum = 0.0;
     double maximum = 0.0;
     int minimum_index = 0;
     int maximum_index = 0;
     for (int sample = 0; sample < n_samples; ++sample) {
+        const double *g = gf_phase + static_cast<size_t>(sample) * 6;
         double value = 0.0;
-        for (int component = 0; component < 6; ++component) {
-            const size_t gf_index = static_cast<size_t>(phase) +
-                                    static_cast<size_t>(sample) * n_phases +
-                                    static_cast<size_t>(component) * n_phases * n_samples;
-            value += gf[gf_index] * mt[trial * 6 + component];
-        }
+        for (int component = 0; component < 6; ++component)
+            value += g[component] * m[component];
         if (sample == 0 || value < minimum) {
             minimum = value;
             minimum_index = sample;
@@ -55,13 +65,99 @@ FM_WAVEFORM_HOST_DEVICE inline void waveform_scale_work_item(const double *mt, c
         signed_extreme > 0.0 ? int8_t {1} : (signed_extreme < 0.0 ? int8_t {-1} : int8_t {0});
 }
 
+/// Launch waveform scaling work items with OpenMP using 8-trial SIMD blocking.
 inline void launch_waveform_openmp(const double *mt, const double *gf, double *amp_scale_out,
                                    int8_t *sign_scale_out, int n_phases, int n_trials,
                                    int n_samples) {
-#pragma omp parallel for
-    for (int index = 0; index < n_phases * n_trials; ++index) {
-        waveform_scale_work_item(mt, gf, amp_scale_out, sign_scale_out, n_phases, n_trials,
-                                 n_samples, index);
+    if (n_phases <= 0 || n_trials <= 0)
+        return;
+
+    if (n_samples <= 0) {
+        const size_t total = static_cast<size_t>(n_phases) * static_cast<size_t>(n_trials);
+#pragma omp parallel for schedule(static)
+        for (size_t i = 0; i < total; ++i) {
+            amp_scale_out[i] = 0.0;
+            sign_scale_out[i] = 0;
+        }
+        return;
+    }
+
+    constexpr int BLOCK = 8;
+    const int n_blocks = (n_trials + BLOCK - 1) / BLOCK;
+    const int total_blocks = n_phases * n_blocks;
+
+#pragma omp parallel for schedule(static)
+    for (int work_block = 0; work_block < total_blocks; ++work_block) {
+        const int phase = work_block / n_blocks;
+        const int block = work_block % n_blocks;
+        const int t0 = block * BLOCK;
+
+        if (t0 + BLOCK > n_trials) {
+            for (int trial = t0; trial < n_trials; ++trial) {
+                waveform_scale_work_item(mt, gf, amp_scale_out, sign_scale_out, n_phases, n_trials,
+                                         n_samples, phase * n_trials + trial);
+            }
+            continue;
+        }
+
+        double m[6][BLOCK];
+        for (int b = 0; b < BLOCK; ++b) {
+            const double *mt_b = mt + static_cast<size_t>(t0 + b) * 6;
+            for (int c = 0; c < 6; ++c)
+                m[c][b] = mt_b[c];
+        }
+
+        const double *gf_phase =
+            gf + static_cast<size_t>(phase) * static_cast<size_t>(n_samples) * 6;
+        double minimum[BLOCK] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        double maximum[BLOCK] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        int minimum_index[BLOCK] = {0, 0, 0, 0, 0, 0, 0, 0};
+        int maximum_index[BLOCK] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+        {
+            const double *g = gf_phase;
+            double value[BLOCK] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+            for (int c = 0; c < 6; ++c) {
+                const double gc = g[c];
+                for (int b = 0; b < BLOCK; ++b)
+                    value[b] += gc * m[c][b];
+            }
+            for (int b = 0; b < BLOCK; ++b) {
+                minimum[b] = value[b];
+                maximum[b] = value[b];
+            }
+        }
+
+        for (int sample = 1; sample < n_samples; ++sample) {
+            const double *g = gf_phase + static_cast<size_t>(sample) * 6;
+            double value[BLOCK] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+            for (int c = 0; c < 6; ++c) {
+                const double gc = g[c];
+                for (int b = 0; b < BLOCK; ++b)
+                    value[b] += gc * m[c][b];
+            }
+            for (int b = 0; b < BLOCK; ++b) {
+                if (value[b] < minimum[b]) {
+                    minimum[b] = value[b];
+                    minimum_index[b] = sample;
+                }
+                if (value[b] > maximum[b]) {
+                    maximum[b] = value[b];
+                    maximum_index[b] = sample;
+                }
+            }
+        }
+
+        const size_t row_base =
+            static_cast<size_t>(phase) * static_cast<size_t>(n_trials) + static_cast<size_t>(t0);
+        for (int b = 0; b < BLOCK; ++b) {
+            amp_scale_out[row_base + static_cast<size_t>(b)] = (maximum[b] - minimum[b]) / 2.0;
+            const double signed_extreme =
+                minimum_index[b] <= maximum_index[b] ? minimum[b] : maximum[b];
+            sign_scale_out[row_base + static_cast<size_t>(b)] =
+                signed_extreme > 0.0 ? int8_t {1}
+                                     : (signed_extreme < 0.0 ? int8_t {-1} : int8_t {0});
+        }
     }
 }
 

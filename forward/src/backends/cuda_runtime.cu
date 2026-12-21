@@ -94,9 +94,13 @@ void copy_to_device(T *destination, const T *source, size_t count, const std::st
 }
 
 template <typename T>
-void copy_to_host(T *destination, const T *source, size_t count, const std::string &context) {
-    const size_t bytes = checked_mul(count, sizeof(T), context);
-    check_cuda(cudaMemcpy(destination, source, bytes, cudaMemcpyDeviceToHost), context);
+void copy_2d_to_host(T *destination_base, size_t total_trials, const T *source, size_t batch_count,
+                     size_t n_phases, size_t col_offset, const std::string &context) {
+    const size_t dpitch = checked_mul(total_trials, sizeof(T), context + " dpitch");
+    const size_t spitch = checked_mul(batch_count, sizeof(T), context + " spitch");
+    check_cuda(cudaMemcpy2D(destination_base + col_offset, dpitch, source, spitch, spitch, n_phases,
+                            cudaMemcpyDeviceToHost),
+               context);
 }
 
 } // namespace
@@ -144,8 +148,8 @@ struct CudaXcorrExecutor::Impl {
             checked_mul(checked_mul(n_phases, max_cc_rows, "CUDA XCorr CC rows"), 6,
                         "CUDA XCorr CC components");
         const size_t synamp_count =
-            checked_mul(checked_mul(n_phases, 36, "CUDA XCorr synamp phases"), max_cc_rows,
-                        "CUDA XCorr synamp lags");
+            checked_mul(checked_mul(n_phases, max_cc_rows, "CUDA XCorr synamp phases"),
+                        static_cast<size_t>(XCORR_GRAM_SIZE), "CUDA XCorr synamp entries");
         cc.allocate(cc_count, "CUDA XCorr CC buffer");
         synamp.allocate(synamp_count, "CUDA XCorr synamp buffer");
         obs_norm2.allocate(n_phases, "CUDA XCorr obs norm buffer");
@@ -204,6 +208,8 @@ struct CudaXcorrExecutor::Impl {
     bool need_energy;
     bool need_amplitude;
     size_t batch_capacity = 0;
+    const double *cached_mt_host = nullptr;
+    size_t cached_mt_trials = 0;
     CudaTimings timing;
     CudaBuffer<double> cc;
     CudaBuffer<double> synamp;
@@ -258,7 +264,8 @@ void CudaXcorrExecutor::evaluate(const double *mt_host, const double *cc_host,
                                  const double *gf_host, double *cc_max_host, int32_t *best_lag_host,
                                  double *energy_host, double *amp_scale_host,
                                  int8_t *sign_scale_host, size_t n_trials, size_t cc_rows,
-                                 size_t n_samples, int maxlag, const std::string &context) {
+                                 size_t n_samples, int maxlag, const std::string &context,
+                                 bool reuse_shared_mt) {
     if (!impl_)
         throw std::runtime_error(context + ": CUDA XCorr executor is not initialized");
     if (!mt_host || !cc_host || !synamp_host || !obs_norm2_host || !cc_max_host || !best_lag_host)
@@ -277,8 +284,8 @@ void CudaXcorrExecutor::evaluate(const double *mt_host, const double *cc_host,
     const size_t cc_count = checked_mul(checked_mul(impl_->n_phases, cc_rows, context + " CC rows"),
                                         6, context + " CC components");
     const size_t synamp_count =
-        checked_mul(checked_mul(impl_->n_phases, 36, context + " synamp phases"), cc_rows,
-                    context + " synamp lags");
+        checked_mul(checked_mul(impl_->n_phases, cc_rows, context + " synamp phases"),
+                    static_cast<size_t>(XCORR_GRAM_SIZE), context + " synamp entries");
     impl_->timing.h2d_ms += measure_cuda(context + " combo H2D", [&]() {
         copy_to_device(impl_->cc.data(), cc_host, cc_count, context + " CC H2D");
         copy_to_device(impl_->synamp.data(), synamp_host, synamp_count, context + " synamp H2D");
@@ -302,6 +309,12 @@ void CudaXcorrExecutor::evaluate(const double *mt_host, const double *cc_host,
         injected_failure_batch = parsed;
     }
 
+    const bool fits_single_batch = n_trials <= impl_->batch_capacity;
+    if (!fits_single_batch) {
+        impl_->cached_mt_host = nullptr;
+        impl_->cached_mt_trials = 0;
+    }
+
     size_t batch_index = 0;
     for (size_t begin = 0; begin < n_trials; begin += impl_->batch_capacity, ++batch_index) {
         const size_t batch_count = std::min(impl_->batch_capacity, n_trials - begin);
@@ -310,12 +323,22 @@ void CudaXcorrExecutor::evaluate(const double *mt_host, const double *cc_host,
         if (injected_failure_batch == batch_index)
             throw std::runtime_error(batch_context + ": injected CUDA batch failure");
         const size_t mt_count = checked_mul(batch_count, 6, batch_context + " MT count");
-        const size_t output_count =
-            checked_mul(impl_->n_phases, batch_count, batch_context + " output count");
-        impl_->timing.h2d_ms += measure_cuda(batch_context + " MT H2D", [&]() {
-            copy_to_device(impl_->mt.data(), mt_host + begin * 6, mt_count,
-                           batch_context + " MT H2D");
-        });
+        const bool skip_mt_h2d = fits_single_batch && reuse_shared_mt &&
+                                 impl_->cached_mt_host == mt_host &&
+                                 impl_->cached_mt_trials == n_trials;
+        if (!skip_mt_h2d) {
+            impl_->timing.h2d_ms += measure_cuda(batch_context + " MT H2D", [&]() {
+                copy_to_device(impl_->mt.data(), mt_host + begin * 6, mt_count,
+                               batch_context + " MT H2D");
+            });
+            if (fits_single_batch && reuse_shared_mt) {
+                impl_->cached_mt_host = mt_host;
+                impl_->cached_mt_trials = n_trials;
+            } else {
+                impl_->cached_mt_host = nullptr;
+                impl_->cached_mt_trials = 0;
+            }
+        }
 
         impl_->timing.kernel_ms += measure_cuda(batch_context + " kernel", [&]() {
             launch_xcorr_cuda(impl_->mt.data(), impl_->cc.data(), impl_->synamp.data(),
@@ -330,18 +353,18 @@ void CudaXcorrExecutor::evaluate(const double *mt_host, const double *cc_host,
         });
 
         impl_->timing.d2h_ms += measure_cuda(batch_context + " D2H", [&]() {
-            copy_to_host(cc_max_host + begin * impl_->n_phases, impl_->cc_max.data(), output_count,
-                         batch_context + " CC D2H");
-            copy_to_host(best_lag_host + begin * impl_->n_phases, impl_->best_lag.data(),
-                         output_count, batch_context + " lag D2H");
+            copy_2d_to_host(cc_max_host, n_trials, impl_->cc_max.data(), batch_count,
+                            impl_->n_phases, begin, batch_context + " CC D2H");
+            copy_2d_to_host(best_lag_host, n_trials, impl_->best_lag.data(), batch_count,
+                            impl_->n_phases, begin, batch_context + " lag D2H");
             if (impl_->need_energy)
-                copy_to_host(energy_host + begin * impl_->n_phases, impl_->energy.data(),
-                             output_count, batch_context + " energy D2H");
+                copy_2d_to_host(energy_host, n_trials, impl_->energy.data(), batch_count,
+                                impl_->n_phases, begin, batch_context + " energy D2H");
             if (impl_->need_amplitude) {
-                copy_to_host(amp_scale_host + begin * impl_->n_phases, impl_->amp_scale.data(),
-                             output_count, batch_context + " amplitude D2H");
-                copy_to_host(sign_scale_host + begin * impl_->n_phases, impl_->sign_scale.data(),
-                             output_count, batch_context + " sign D2H");
+                copy_2d_to_host(amp_scale_host, n_trials, impl_->amp_scale.data(), batch_count,
+                                impl_->n_phases, begin, batch_context + " amplitude D2H");
+                copy_2d_to_host(sign_scale_host, n_trials, impl_->sign_scale.data(), batch_count,
+                                impl_->n_phases, begin, batch_context + " sign D2H");
             }
         });
     }

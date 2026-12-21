@@ -114,6 +114,42 @@ int main() {
     fm::recover_intermediates(file, [&](const std::string &root) { validate_marker(file, root); });
     require(!file.group_exists("/intermediates"), "temporary-only state created final");
     require(!file.group_exists("/intermediates.__tmp__"), "temporary-only state remains");
+
+    // Verify Hdf5Dataset2D hyperslab column writes match contiguous 2D readback.
+    {
+        Hdf5Dataset2D streamed;
+        streamed.create(file.file_id, "/streamed", H5T_NATIVE_DOUBLE, 2, 5);
+        const double slice0[4] = {1.0, 2.0, 11.0, 12.0};            // [2 × 2]
+        const double slice1[6] = {3.0, 4.0, 5.0, 13.0, 14.0, 15.0}; // [2 × 3]
+        streamed.write_columns(slice0, H5T_NATIVE_DOUBLE, 0, 2);
+        streamed.write_columns(slice1, H5T_NATIVE_DOUBLE, 2, 3);
+        streamed.close();
+    }
+    file.validate_dataset_2d("/streamed", H5T_NATIVE_DOUBLE, 2, 5);
+    int rows = 0;
+    int cols = 0;
+    const std::vector<double> streamed_values = file.read_double_2d("/streamed", rows, cols);
+    require(rows == 2 && cols == 5, "streamed dataset shape mismatch");
+    const std::vector<double> expected_streamed {1.0,  2.0,  3.0,  4.0,  5.0,
+                                                 11.0, 12.0, 13.0, 14.0, 15.0};
+    require(streamed_values == expected_streamed, "streamed dataset values mismatch");
+
+    // Verify metadata-only 3D dimension probe.
+    {
+        const hsize_t dims3[3] = {4, 6, 3};
+        const hid_t space3 = H5Screate_simple(3, dims3, nullptr);
+        require(space3 >= 0, "failed to create 3D dataspace");
+        const hid_t dset3 = H5Dcreate(file.file_id, "/probe3d", H5T_NATIVE_DOUBLE, space3,
+                                      H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+        require(dset3 >= 0, "failed to create 3D dataset");
+        H5Sclose(space3);
+        H5Dclose(dset3);
+    }
+    int d1 = 0;
+    int d2 = 0;
+    int d3 = 0;
+    file.get_dataset_3d_dims("/probe3d", d1, d2, d3);
+    require(d1 == 4 && d2 == 6 && d3 == 3, "3D metadata probe dims mismatch");
     file.close();
 
     std::filesystem::remove(path);

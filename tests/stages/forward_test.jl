@@ -298,6 +298,100 @@ end
             end
         end
 
+        @testset "heterogeneous non-shared-MT streaming" begin
+            # Contiguous slices with different lengths (32 then 16) force !shared_mt_grid + streaming.
+            keep = vcat(1:32, 33:48)
+            hetero_trials = IO.TrialSet(
+                generated_trials.strike_idx[keep],
+                generated_trials.dip_idx[keep],
+                generated_trials.rake_idx[keep],
+                generated_trials.iso_idx[keep],
+                generated_trials.clvd_idx[keep],
+                generated_trials.location_idx[keep],
+                generated_trials.freq_idx[keep],
+                generated_trials.duration_idx[keep],
+            )
+            status_hetero = joinpath(status_dir, "status_hetero.h5")
+            cp(status0, status_hetero)
+            h5open(status_hetero, "r+") do f
+                haskey(f, "/intermediates") && delete_object(f, "/intermediates")
+            end
+            IO.write_trials(status_hetero, hetero_trials)
+
+            fwd_hetero = run_forward(db, status_hetero; backend = test_cuda ? "cpu" : nothing)
+            @test fwd_hetero.ok
+            @test isempty(fwd_hetero.stderr)
+            @test occursin("streaming=1, shared_mt=0", fwd_hetero.stdout)
+
+            h5open(status_hetero, "r") do f
+                for key in ("XcorrP", "XcorrS")
+                    inputs = _XCORR_INPUTS[key]
+                    cc = read(f["/intermediates/$key/cc_max"])
+                    lag = read(f["/intermediates/$key/best_lag"])
+                    energy = read(f["/intermediates/$key/syn_energy"])
+                    amp = read(f["/intermediates/$key/amp_scale"])
+                    sgn = read(f["/intermediates/$key/sign_scale"])
+                    @test size(cc) == (length(keep), length(inputs.obs_norm2))
+                    for t in eachindex(keep)
+                        gf3 = inputs.gfs[(
+                            Int(hetero_trials.location_idx[t]),
+                            Int(hetero_trials.duration_idx[t]),
+                        )]
+                        m = sdr_to_mt(
+                            _STRIKE[hetero_trials.strike_idx[t]],
+                            _DIP[hetero_trials.dip_idx[t]],
+                            _RAKE[hetero_trials.rake_idx[t]],
+                            _ISO[hetero_trials.iso_idx[t]],
+                            _CLVD[hetero_trials.clvd_idx[t]],
+                        )
+                        for ph in eachindex(inputs.obs_norm2)
+                            rb, rl = reference_cc(
+                                vec(inputs.obs[ph, :]),
+                                gf3[ph, :, :],
+                                m,
+                                inputs.obs_norm2[ph],
+                                150,
+                            )
+                            @test cc[t, ph] ≈ rb atol = 1e-9
+                            @test lag[t, ph] == rl
+                            ws = reference_waveform_scale(gf3[ph, :, :], m)
+                            @test energy[t, ph] ≈ ws.energy rtol = 1e-9 atol = 1e-9
+                            @test amp[t, ph] ≈ ws.amp_scale rtol = 1e-9 atol = 1e-9
+                            @test sgn[t, ph] == ws.sign_scale
+                        end
+                    end
+                end
+            end
+        end
+
+        @testset "streaming mid-loop failure cleans temp group" begin
+            mid_fail_status = joinpath(dir, "status_stream_mid_fail.h5")
+            cp(status_contiguous, mid_fail_status)
+            marked_cc = h5open(mid_fail_status, "r") do f
+                read(f["/intermediates/XcorrP/cc_max"])
+            end
+            marked_cc[1] = 321.0
+            replace_dataset!(mid_fail_status, "/intermediates/XcorrP/cc_max", marked_cc)
+
+            mid_fail_db = joinpath(dir, "database_stream_mid_fail.h5")
+            cp(db, mid_fail_db)
+            gf_bad = h5open(mid_fail_db, "r") do f
+                read(f["/XcorrP/gf/1/1/2/gf"])
+            end
+            gf_bad[1] = NaN
+            replace_dataset!(mid_fail_db, "/XcorrP/gf/1/1/2/gf", gf_bad)
+
+            mid_fail_run =
+                run_forward(mid_fail_db, mid_fail_status; backend = test_cuda ? "cpu" : nothing)
+            @test !mid_fail_run.ok
+            @test occursin("XCorr Green function: non-finite value", mid_fail_run.stderr)
+            h5open(mid_fail_status, "r") do f
+                @test read(f["/intermediates/XcorrP/cc_max"])[1] == 321.0
+                @test !haskey(f, "/intermediates.__tmp__")
+                @test !haskey(f, "/intermediates.__backup__")
+            end
+        end
+
         @testset "output shapes" begin
             @test size(_CC) == (N_trials, _NENT)  # HDF5.jl reads C-order [N,phases]
             @test size(_LAG) == (N_trials, _NENT)
