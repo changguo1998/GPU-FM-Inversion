@@ -9,7 +9,10 @@
 | `N_phases_P` | P-phase entries (one per station per channel) | 10–90 |
 | `N_phases_S` | S-phase entries (one per station per channel) | 10–90 |
 | `N_phases` | Total phase entries = N_phases_P + N_phases_S | 20–180 |
-| `N_depths` | Depth levels for Green's functions | 10–40 |
+| `N_locations` | 3D source location candidates `(lat, lon, depth)` | configurable |
+| `N_isos` | ISO component candidates (ζ ∈ [-1, 1]) | configurable |
+| `N_clvds` | CLVD component candidates (χ ∈ [-0.5, 0.5]) | configurable |
+| `N_depths` | Depth levels (legacy alias of `N_locations`) | 10–40 |
 | `N_bands` | Frequency band combinations | configurable |
 | `N_durations` | Gaussian STF duration candidates (σ) | configurable |
 | `N_modules` | Active misfit modules (counted by instance) | 2–3 |
@@ -29,13 +32,17 @@ Values correspond directly to Julia array indexing. Zero is not a valid index.
 
 | Field | Group | Description |
 |--------------------|------------------------|---------------------------------------------------------|
-| `depth_indices` | `/strategy` | Depth indices to search (1..N_depths) |
+| `iso_indices` | `/strategy` | ISO indices to search (1..N_isos) |
+| `clvd_indices` | `/strategy` | CLVD indices to search (1..N_clvds) |
+| `location_indices` | `/strategy` | 3D location indices to search (1..N_locations) |
 | `freq_indices` | `/strategy` | Frequency band indices to search (1..N_bands) |
 | `duration_indices` | `/strategy` | STF duration indices to search (1..N_durations) |
 | `band_low` | `/config/{ModuleName}` | Low-cut index into `/paraspace/frequency` (per-module) |
 | `band_high` | `/config/{ModuleName}` | High-cut index into `/paraspace/frequency` (per-module) |
 | `station_idx` | `/{ModuleName}` | Station table index (1..N_stations) |
-| `depth_idx` | `/trials` | GF depth index per trial (1..N_depths) |
+| `iso_idx` | `/trials` | ISO index per trial (1..N_isos) |
+| `clvd_idx` | `/trials` | CLVD index per trial (1..N_clvds) |
+| `location_idx` | `/trials` | 3D location index per trial (1..N_locations) |
 | `freq_idx` | `/trials` | Frequency band index per trial (1..N_bands) |
 | `duration_idx` | `/trials` | STF duration index per trial (1..N_durations) |
 
@@ -56,7 +63,11 @@ indices stored in `/strategy` and `/trials` in `status_{N}.h5`.
 | `strike` | Float64 | `[N_strike]` | All strike values from grid expansion (deg) |
 | `dip` | Float64 | `[N_dip]` | All dip values from grid expansion (deg) |
 | `rake` | Float64 | `[N_rake]` | All rake values from grid expansion (deg) |
-| `depth` | Float64 | `[N_depths]` | All depth levels (km) |
+| `iso` | Float64 | `[N_isos]` | Zhu & Ben-Zion (2013) ISO candidates ζ ∈ [-1, 1] |
+| `clvd` | Float64 | `[N_clvds]` | Zhu & Ben-Zion (2013) CLVD candidates χ ∈ [-0.5, 0.5] |
+| `latitude` | Float64 | `[N_locations]` | Hypocenter latitude per location (deg) |
+| `longitude` | Float64 | `[N_locations]` | Hypocenter longitude per location (deg) |
+| `depth` | Float64 | `[N_locations]` | Hypocenter depth per location (km) |
 | `frequency` | Float64 | `[N_freq]` | Discrete frequency values (Hz). Low/high cuts of each band index into this array. |
 | `duration` | Float64 | `[N_durations]` | Gaussian STF σ candidates (s) |
 
@@ -150,15 +161,14 @@ One dataset per channel-station pair. Dataset name: `{station_id}.{channel}`
 
 ### `/gf`
 
-Green's functions, grouped by **depth index**. One dataset per channel-station
-pair per depth.
+Green's functions, grouped by **location index**. One dataset per channel-station
+pair per 3D source location.
 
-Depth group names are **1-based indices into `/paraspace/depth`** (matching
-`/trials/depth_idx`); physical depth values live only in `/paraspace/depth`, so
-group names never carry float-formatted depth strings.
+Location group names are **1-based indices into `/paraspace/{latitude,longitude,depth}`** (matching
+`/trials/location_idx`), so distinct epicenters sharing the same depth never collide.
 
 ```
-/gf/{idx}/{station_id}.{channel}    Float64[N_samples_raw × 6]   GF matrix (time × MT components)
+/gf/{location_idx}/{station_id}.{channel}    Float64[N_samples_raw × 6]   GF matrix (time × MT components)
 ```
 
 ### `/{ModuleName}` — Per-Misfit-Module Data
@@ -203,13 +213,13 @@ The exact shape dimensions depend on the module type:
 - For Polarity: `N_entries = N_channels` (number of channels)
 - For PSR: `N_entries = N_stations` (one entry per station with both P and S picks)
 
-Depth group names follow `/gf/{idx}` (1-based index into `/paraspace/depth`),
-consistent with `/trials/depth_idx`.
+Location group names follow `/gf/{location_idx}` (1-based index into
+`/paraspace/{latitude,longitude,depth}`), consistent with `/trials/location_idx`.
 
 XCorr reductions also carry the duration level:
 
 ```
-/{ModuleName}/synamp_lag/{depth_idx}/{band}/{duration_idx}
+/{ModuleName}/synamp_lag/{location_idx}/{band}/{duration_idx}
 /{ModuleName}/dot_obs_gf_lag/{band}/{duration_idx}
 ```
 
@@ -227,31 +237,28 @@ One file per iteration, built incrementally by pipeline stages.
 
 ### `/strategy`
 
-Current-iteration search grid definition. SDR axes are expanded inline
-(start + k·step, `n` values) to build the trial space; `depth_indices`,
-`freq_indices`, and `duration_indices` select subsets of `/paraspace/depth`,
-`/paraspace/frequency`, and `/paraspace/duration`.
-Plus the iteration counter.
+Current-iteration search grid definition. All 8 axes are stored uniformly as
+1-based integer index subsets pointing into `/paraspace/{strike,dip,rake,iso,clvd,latitude/longitude/depth,frequency,duration}`,
+plus the iteration counter.
 
 | Dataset | Type | Shape | Description |
 |--------------------|---------|--------|--------------------------------------------------------|
-| `strike0` | Float64 | scalar | Strike grid start (deg) |
-| `dstrike` | Float64 | scalar | Strike step (deg) |
-| `nstrike` | Int32 | scalar | Strike count (72 = full space 5°, wraps 0..355) |
-| `dip0` | Float64 | scalar | Dip grid start (deg) |
-| `ddip` | Float64 | scalar | Dip step (deg) |
-| `ndip` | Int32 | scalar | Dip count (19 = full space 5°) |
-| `rake0` | Float64 | scalar | Rake grid start (deg) |
-| `drake` | Float64 | scalar | Rake step (deg) |
-| `nrake` | Int32 | scalar | Rake count (37 = full space 5°) |
-| `depth_indices` | Int32 | `[n]` | Indices into `/paraspace/depth` |
+| `strike_indices` | Int32 | `[n]` | Indices into `/paraspace/strike` |
+| `dip_indices` | Int32 | `[n]` | Indices into `/paraspace/dip` |
+| `rake_indices` | Int32 | `[n]` | Indices into `/paraspace/rake` |
+| `iso_indices` | Int32 | `[n]` | Indices into `/paraspace/iso` |
+| `clvd_indices` | Int32 | `[n]` | Indices into `/paraspace/clvd` |
+| `location_indices` | Int32 | `[n]` | Indices into `/paraspace/{latitude,longitude,depth}` |
 | `freq_indices` | Int32 | `[n]` | Indices into `/paraspace/frequency` bands (1..N_bands) |
 | `duration_indices` | Int32 | `[n]` | Indices into `/paraspace/duration` (1..N_durations) |
 | `iteration` | Int32 | scalar | Iteration number |
 
-The full-space 5° grid (initial iteration) is the single source of truth
-`IO.DEFAULT_GRID` / `Search.default_grid()`. Current `assess.jl` converges after
-the first iteration and does not write `status_{N+1}.h5`.
+`Config.mt_grid()` supplies SDR + `iso` + `clvd` axes (omitted keys fall back
+to the 5° pure-DC defaults matching `IO.DEFAULT_GRID` / `Search.default_grid()`).
+`IO.read_strategy` retains backward-compatible fallback for legacy files using
+`nstrike`/`ndip`/`nrake` (or `strike0/dstrike/nstrike`...) and `depth_indices`.
+Current `assess.jl` converges after the first iteration and does not write
+`status_{N+1}.h5`.
 
 ### `/trials`
 
@@ -260,7 +267,9 @@ the first iteration and does not write `status_{N+1}.h5`.
 | `strike_idx` | Int32 | `[N_trials]` | Strike axis index into `/paraspace/strike` (1-based) |
 | `dip_idx` | Int32 | `[N_trials]` | Dip axis index into `/paraspace/dip` (1-based) |
 | `rake_idx` | Int32 | `[N_trials]` | Rake axis index into `/paraspace/rake` (1-based) |
-| `depth_idx` | Int32 | `[N_trials]` | Depth index into `/paraspace/depth` (1-based) |
+| `iso_idx` | Int32 | `[N_trials]` | ISO index into `/paraspace/iso` (1-based) |
+| `clvd_idx` | Int32 | `[N_trials]` | CLVD index into `/paraspace/clvd` (1-based) |
+| `location_idx` | Int32 | `[N_trials]` | 3D location index into `/paraspace/{latitude,longitude,depth}` (1-based) |
 | `freq_idx` | Int32 | `[N_trials]` | Frequency band index |
 | `duration_idx` | Int32 | `[N_trials]` | STF duration index into `/paraspace/duration` |
 | `N_trials` | Int32 | scalar | Trial count |
@@ -328,7 +337,14 @@ ______________________________________________________________________
 | `strike` | Float64 | scalar | Best-fit strike (deg) |
 | `dip` | Float64 | scalar | Best-fit dip (deg) |
 | `rake` | Float64 | scalar | Best-fit rake (deg) |
+| `iso` | Float64 | scalar | Best-fit ISO ζ (dimensionless) |
+| `clvd` | Float64 | scalar | Best-fit CLVD χ (dimensionless) |
+| `latitude` | Float64 | scalar | Best-fit latitude (deg) |
+| `longitude` | Float64 | scalar | Best-fit longitude (deg) |
 | `depth` | Float64 | scalar | Best-fit depth (km) |
+| `location_idx` | Float64 | scalar | Best-fit 1-based index into `/paraspace/{latitude,longitude,depth}` |
+| `origin_time` | String | scalar | Derived origin time ISO 8601 (`event.origintime + origin_time_shift`) |
+| `origin_time_shift` | Float64 | scalar | Derived mean signed phase shift (s) at best trial |
 | `duration` | Float64 | scalar | Best-fit Gaussian STF σ (s) |
 | `duration_idx` | Float64 | scalar | Best-fit index into `/paraspace/duration` |
 | `moment_tensor` | Float64 | `[6]` | [Mxx, Myy, Mzz, Mxy, Mxz, Myz] |
@@ -341,7 +357,12 @@ ______________________________________________________________________
 | `strike_std` | Float64 | scalar | Strike uncertainty |
 | `dip_std` | Float64 | scalar | Dip uncertainty |
 | `rake_std` | Float64 | scalar | Rake uncertainty |
+| `iso_std` | Float64 | scalar | ISO uncertainty |
+| `clvd_std` | Float64 | scalar | CLVD uncertainty |
+| `latitude_range` | Float64 | `[2]` | Latitude bounds [min, max] |
+| `longitude_range` | Float64 | `[2]` | Longitude bounds [min, max] |
 | `depth_range` | Float64 | `[2]` | Depth bounds [min, max] |
+| `origin_time_std` | Float64 | scalar | Std of signed phase shifts at best trial (s) |
 | `freq_test_misfit_curve` | Float64 | `[N_bands, N_freq_test_mechs]` | Misfit vs frequency |
 
 ### `/per_phase`
@@ -356,6 +377,7 @@ Phase-level misfit breakdown for the best trial.
 | `misfit_per_module` | Float64 | `[N_modules x N_phases]` | Final misfit per module per phase |
 | `selected` | Int32 | `[N_phases]` | Phase selected in final solution |
 | `cross_correlation` | Float64 | `[N_phases]` | Best XCorr per phase |
+| `time_shift` | Float64 | `[N_phases]` | Signed phase time shift `best_lag * dt` (s) at best trial |
 
 ### `/per_station_summary`
 

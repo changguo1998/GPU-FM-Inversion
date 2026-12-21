@@ -4,7 +4,7 @@
 
 Runs once per iteration (preprocess → **forward** → assess). Reads the trial
 set from `status_N.h5` and the preprocessed reductions from `database.h5`,
-runs the misfit kernels per (freq, depth, duration) combo, and writes RAW INTERMEDIATE
+runs the misfit kernels per (freq, location, duration) combo, and writes RAW INTERMEDIATE
 PRODUCTS to `status_N.h5:/intermediates/`. Final misfit values (extract /
 compose) are produced by `assess.jl` — this stage never writes `/misfits`.
 
@@ -52,7 +52,7 @@ is no silent truncation relative to the stored 301-lag reductions (2026-08-14).
 
 ## XCorr kernel math
 
-For phase `p` and trial `t` (MT `m = sdr_to_mt(strike, dip, rake)`):
+For phase `p` and trial `t` (MT `m = sdr_to_mt(strike, dip, rake, iso, clvd)`):
 
 ```
 dot_lag[c]   = Σ_t obs[t+lag]·gf[t,c]                 (obs shifted +lag, zero-padded in window)

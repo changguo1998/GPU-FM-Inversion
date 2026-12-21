@@ -31,16 +31,16 @@ struct ModuleData
     # Per-band observation data
     obs::Dict{String, Matrix{Float64}}               # band_key -> obs matrix
     obs_norm2::Dict{String, Vector{Float64}}         # band_key -> norm2 vector
-    # Per-depth, per-band, per-duration GF data
-    gf::Dict{Float64, Dict{String, Dict{String, Array{Float64, 3}}}}
-    synamp::Dict{Float64, Dict{String, Dict{String, Array{Float64, 3}}}}
+    # Per-location_idx (1-based), per-band, per-duration GF data
+    gf::Dict{Int, Dict{String, Dict{String, Array{Float64, 3}}}}
+    synamp::Dict{Int, Dict{String, Dict{String, Array{Float64, 3}}}}
     # Xcorr per-lag reductions (frequency- and duration-dependent)
-    synamp_lag::Dict{Float64, Dict{String, Dict{String, Array{Float64, 4}}}}
+    synamp_lag::Dict{Int, Dict{String, Dict{String, Array{Float64, 4}}}}
     dot_obs_gf_lag::Dict{String, Dict{String, Array{Float64, 3}}}
     # PSR reductions (freq-dependent)
-    amp_P::Dict{Float64, Dict{String, Array{Float64, 3}}}   # depth -> band -> [N,6,6]
-    amp_S::Dict{Float64, Dict{String, Array{Float64, 3}}}   # depth -> band -> [N,6,6]
-    obs_psr::Dict{String, Vector{Float64}}                  # band -> [N]
+    amp_P::Dict{Int, Dict{String, Array{Float64, 3}}}   # location_idx -> band -> [N,6,6]
+    amp_S::Dict{Int, Dict{String, Array{Float64, 3}}}   # location_idx -> band -> [N,6,6]
+    obs_psr::Dict{String, Vector{Float64}}              # band -> [N]
     # Phase metadata
     channel_id::Vector{String}
     station_idx::Vector{Int32}
@@ -50,30 +50,24 @@ end
 function ModuleData(;
     obs::Dict{String, Matrix{Float64}},
     obs_norm2::Dict{String, Vector{Float64}} = Dict{String, Vector{Float64}}(),
-    gf::Dict{Float64, Dict{String, Dict{String, Array{Float64, 3}}}} = Dict{
-        Float64,
+    gf::Dict{Int, Dict{String, Dict{String, Array{Float64, 3}}}} = Dict{
+        Int,
         Dict{String, Dict{String, Array{Float64, 3}}},
     }(),
-    synamp::Dict{Float64, Dict{String, Dict{String, Array{Float64, 3}}}} = Dict{
-        Float64,
+    synamp::Dict{Int, Dict{String, Dict{String, Array{Float64, 3}}}} = Dict{
+        Int,
         Dict{String, Dict{String, Array{Float64, 3}}},
     }(),
-    synamp_lag::Dict{Float64, Dict{String, Dict{String, Array{Float64, 4}}}} = Dict{
-        Float64,
+    synamp_lag::Dict{Int, Dict{String, Dict{String, Array{Float64, 4}}}} = Dict{
+        Int,
         Dict{String, Dict{String, Array{Float64, 4}}},
     }(),
     dot_obs_gf_lag::Dict{String, Dict{String, Array{Float64, 3}}} = Dict{
         String,
         Dict{String, Array{Float64, 3}},
     }(),
-    amp_P::Dict{Float64, Dict{String, Array{Float64, 3}}} = Dict{
-        Float64,
-        Dict{String, Array{Float64, 3}},
-    }(),
-    amp_S::Dict{Float64, Dict{String, Array{Float64, 3}}} = Dict{
-        Float64,
-        Dict{String, Array{Float64, 3}},
-    }(),
+    amp_P::Dict{Int, Dict{String, Array{Float64, 3}}} = Dict{Int, Dict{String, Array{Float64, 3}}}(),
+    amp_S::Dict{Int, Dict{String, Array{Float64, 3}}} = Dict{Int, Dict{String, Array{Float64, 3}}}(),
     obs_psr::Dict{String, Vector{Float64}} = Dict{String, Vector{Float64}}(),
     channel_id::Vector{String} = String[],
     station_idx::Vector{Int32} = Int32[],
@@ -104,13 +98,23 @@ struct TrialSet
     strike_idx::Vector{Int32}
     dip_idx::Vector{Int32}
     rake_idx::Vector{Int32}
-    depth_idx::Vector{Int32}
+    iso_idx::Vector{Int32}
+    clvd_idx::Vector{Int32}
+    location_idx::Vector{Int32}
     freq_idx::Vector{Int32}
     duration_idx::Vector{Int32}
 end
 
-TrialSet(strike_idx, dip_idx, rake_idx, depth_idx, freq_idx) =
-    TrialSet(strike_idx, dip_idx, rake_idx, depth_idx, freq_idx, fill(Int32(1), length(strike_idx)))
+TrialSet(strike_idx, dip_idx, rake_idx, location_idx, freq_idx, duration_idx) = TrialSet(
+    strike_idx,
+    dip_idx,
+    rake_idx,
+    fill(Int32(1), length(strike_idx)),
+    fill(Int32(1), length(strike_idx)),
+    location_idx,
+    freq_idx,
+    duration_idx,
+)
 
 # Default full-space 5° grid; strike wraps the full circle (0:5:355 = 72 pts).
 const DEFAULT_GRID = (
@@ -126,49 +130,16 @@ const DEFAULT_GRID = (
 )
 
 struct Strategy
-    strike0::Float64
-    dstrike::Float64
-    nstrike::Int32
-    dip0::Float64
-    ddip::Float64
-    ndip::Int32
-    rake0::Float64
-    drake::Float64
-    nrake::Int32
-    depth_indices::Vector{Int32}
+    strike_indices::Vector{Int32}
+    dip_indices::Vector{Int32}
+    rake_indices::Vector{Int32}
+    iso_indices::Vector{Int32}
+    clvd_indices::Vector{Int32}
+    location_indices::Vector{Int32}
     freq_indices::Vector{Int32}
     duration_indices::Vector{Int32}
     iteration::Int32
 end
-
-Strategy(
-    strike0,
-    dstrike,
-    nstrike,
-    dip0,
-    ddip,
-    ndip,
-    rake0,
-    drake,
-    nrake,
-    depth_indices,
-    freq_indices,
-    iteration,
-) = Strategy(
-    strike0,
-    dstrike,
-    nstrike,
-    dip0,
-    ddip,
-    ndip,
-    rake0,
-    drake,
-    nrake,
-    depth_indices,
-    freq_indices,
-    Int32[1],
-    iteration,
-)
 
 
 # Exports
@@ -332,14 +303,18 @@ function read_trials(h5file)::TrialSet
         f -> begin
             gr = f["trials"]
             strike_idx = read(gr["strike_idx"])
+            n = length(strike_idx)
+            loc_idx =
+                haskey(gr, "location_idx") ? read(gr["location_idx"]) : read(gr["depth_idx"])
             TrialSet(
                 strike_idx,
                 read(gr["dip_idx"]),
                 read(gr["rake_idx"]),
-                read(gr["depth_idx"]),
+                haskey(gr, "iso_idx") ? read(gr["iso_idx"]) : fill(Int32(1), n),
+                haskey(gr, "clvd_idx") ? read(gr["clvd_idx"]) : fill(Int32(1), n),
+                loc_idx,
                 read(gr["freq_idx"]),
-                haskey(gr, "duration_idx") ? read(gr["duration_idx"]) :
-                fill(Int32(1), length(strike_idx)),
+                haskey(gr, "duration_idx") ? read(gr["duration_idx"]) : fill(Int32(1), n),
             )
         end,
         h5file,
@@ -352,51 +327,37 @@ function read_strategy(h5file)::Strategy
     h5open(
         f -> begin
             gr = f["strategy"]
-            di = read(gr["depth_indices"])
-            fi = if haskey(gr, "freq_indices")
-                read(gr["freq_indices"])
+            si = if haskey(gr, "strike_indices")
+                Int32.(read(gr["strike_indices"]))
+            elseif haskey(gr, "nstrike")
+                Int32.(1:max(Int(read(gr["nstrike"])), 1))
             else
-                Int32[]
+                Int32.(1:DEFAULT_GRID.nstrike)
             end
-            dui = if haskey(gr, "duration_indices")
-                read(gr["duration_indices"])
+            di = if haskey(gr, "dip_indices")
+                Int32.(read(gr["dip_indices"]))
+            elseif haskey(gr, "ndip")
+                Int32.(1:max(Int(read(gr["ndip"])), 1))
             else
-                Int32[1]
+                Int32.(1:DEFAULT_GRID.ndip)
             end
-            it = read(gr["iteration"])
-            if haskey(gr, "strike0")
-                return Strategy(
-                    read(gr["strike0"]),
-                    read(gr["dstrike"]),
-                    read(gr["nstrike"]),
-                    read(gr["dip0"]),
-                    read(gr["ddip"]),
-                    read(gr["ndip"]),
-                    read(gr["rake0"]),
-                    read(gr["drake"]),
-                    read(gr["nrake"]),
-                    di,
-                    fi,
-                    dui,
-                    it,
-                )
+            ri = if haskey(gr, "rake_indices")
+                Int32.(read(gr["rake_indices"]))
+            elseif haskey(gr, "nrake")
+                Int32.(1:max(Int(read(gr["nrake"])), 1))
+            else
+                Int32.(1:DEFAULT_GRID.nrake)
             end
-            # Legacy 3-field strategy file: fall back to full-space 5° grid.
-            return Strategy(
-                DEFAULT_GRID.strike0,
-                DEFAULT_GRID.dstrike,
-                DEFAULT_GRID.nstrike,
-                DEFAULT_GRID.dip0,
-                DEFAULT_GRID.ddip,
-                DEFAULT_GRID.ndip,
-                DEFAULT_GRID.rake0,
-                DEFAULT_GRID.drake,
-                DEFAULT_GRID.nrake,
-                di,
-                fi,
-                dui,
-                it,
-            )
+            li =
+                haskey(gr, "location_indices") ? Int32.(read(gr["location_indices"])) :
+                Int32.(read(gr["depth_indices"]))
+            ii = haskey(gr, "iso_indices") ? Int32.(read(gr["iso_indices"])) : Int32[1]
+            ci = haskey(gr, "clvd_indices") ? Int32.(read(gr["clvd_indices"])) : Int32[1]
+            fi = haskey(gr, "freq_indices") ? Int32.(read(gr["freq_indices"])) : Int32[]
+            dui =
+                haskey(gr, "duration_indices") ? Int32.(read(gr["duration_indices"])) : Int32[1]
+            it = Int32(read(gr["iteration"]))
+            return Strategy(si, di, ri, ii, ci, li, fi, dui, it)
         end,
         h5file,
         "r",
@@ -415,13 +376,13 @@ function read_misfits(h5file)::Dict{Symbol, Matrix{Float64}}
     return mis
 end
 
-"""Read raw Green's functions for a phase and 1-based depth index."""
-function read_greens(h5file, phase_id, depth_idx)::Matrix{Float64}
-    # /gf/{idx}/{ch}: idx = 1-based /paraspace/depth index; ch from phase_id
+"""Read raw Green's functions for a phase and 1-based location index."""
+function read_greens(h5file, phase_id, location_idx)::Matrix{Float64}
+    # /gf/{idx}/{ch}: idx = 1-based /paraspace location index; ch from phase_id
     # (e.g. "NET.ST1.Z.P" -> "NET.ST1.Z")
     parts = split(phase_id, ".")
     ch_id = join(parts[1:3], ".")
-    gf_path = "/gf/$(depth_idx)/$(ch_id)"
+    gf_path = "/gf/$(location_idx)/$(ch_id)"
     return h5open(f -> read(f[gf_path]), h5file, "r")
 end
 
@@ -446,11 +407,11 @@ end
 
 # Writers
 
-# GF depth key -> /paraspace/depth 1-based index; missing depth = hard error
-function _gf_depth_index(paraspace_depth::Vector{Float64}, depth::Float64)::Int
-    idx = findfirst(==(depth), paraspace_depth)
-    idx === nothing && error("write_database: GF depth $depth not found in /paraspace/depth")
-    return idx
+# Validate 1-based GF location index against /paraspace location axes.
+function _validate_location_index(loc_idx::Int, n_locations::Int)::Int
+    (1 <= loc_idx <= n_locations) ||
+        error("write_database: GF location index $loc_idx out of range 1:$n_locations")
+    return loc_idx
 end
 
 """
@@ -470,7 +431,20 @@ function write_database(
 )
     paraspace_depth =
         paraspace !== nothing ? Float64.(get(paraspace, "depth", Float64[])) : Float64[]
-    if !isempty(gf_data) && isempty(paraspace_depth)
+    n_locations = length(paraspace_depth)
+    if paraspace !== nothing
+        if haskey(paraspace, "latitude") && length(paraspace["latitude"]) != n_locations
+            error(
+                "write_database: /paraspace/latitude length ($(length(paraspace["latitude"]))) != /paraspace/depth length ($n_locations)",
+            )
+        end
+        if haskey(paraspace, "longitude") && length(paraspace["longitude"]) != n_locations
+            error(
+                "write_database: /paraspace/longitude length ($(length(paraspace["longitude"]))) != /paraspace/depth length ($n_locations)",
+            )
+        end
+    end
+    if !isempty(gf_data) && n_locations == 0
         error("write_database: gf_data requires /paraspace/depth for index-based group naming")
     end
 
@@ -505,10 +479,10 @@ function write_database(
             write(chgr, ch_id, wf)
         end
 
-        # /gf/{idx}/{channel_id} — idx = 1-based index into /paraspace/depth
+        # /gf/{idx}/{channel_id} — idx = 1-based location index into /paraspace/{latitude,longitude,depth}
         gfgr = HDF5.create_group(f, "gf")
-        for (depth, ch_data) in gf_data
-            dgr = HDF5.create_group(gfgr, string(_gf_depth_index(paraspace_depth, depth)))
+        for (loc_idx, ch_data) in gf_data
+            dgr = HDF5.create_group(gfgr, string(_validate_location_index(loc_idx, n_locations)))
             for (ch_id, gf_mat) in ch_data
                 write(dgr, ch_id, gf_mat)
             end
@@ -533,20 +507,21 @@ function write_database(
                     write(b_gr, "obs_norm2", md.obs_norm2[band_key])
                 end
             end
-            # Write per-depth, per-band, per-duration GF data
+            # Write per-location, per-band, per-duration GF data
             gf_gr = HDF5.create_group(m_gr, "gf")
-            for depth in sort(collect(keys(md.gf)))
-                bands = md.gf[depth]
-                d_gr = HDF5.create_group(gf_gr, string(_gf_depth_index(paraspace_depth, depth)))
+            for loc_idx in sort(collect(keys(md.gf)))
+                bands = md.gf[loc_idx]
+                d_gr =
+                    HDF5.create_group(gf_gr, string(_validate_location_index(loc_idx, n_locations)))
                 for band_key in sort(collect(keys(bands)))
                     b_gr = HDF5.create_group(d_gr, band_key)
                     for duration_key in sort(collect(keys(bands[band_key])))
                         du_gr = HDF5.create_group(b_gr, duration_key)
                         write(du_gr, "gf", bands[band_key][duration_key])
-                        if haskey(md.synamp, depth) &&
-                           haskey(md.synamp[depth], band_key) &&
-                           haskey(md.synamp[depth][band_key], duration_key)
-                            write(du_gr, "synamp", md.synamp[depth][band_key][duration_key])
+                        if haskey(md.synamp, loc_idx) &&
+                           haskey(md.synamp[loc_idx], band_key) &&
+                           haskey(md.synamp[loc_idx][band_key], duration_key)
+                            write(du_gr, "synamp", md.synamp[loc_idx][band_key][duration_key])
                         end
                     end
                 end
@@ -554,9 +529,12 @@ function write_database(
             # Xcorr per-lag reductions
             if !isempty(md.synamp_lag)
                 sl_gr = HDF5.create_group(m_gr, "synamp_lag")
-                for depth in sort(collect(keys(md.synamp_lag)))
-                    bands = md.synamp_lag[depth]
-                    d_gr = HDF5.create_group(sl_gr, string(_gf_depth_index(paraspace_depth, depth)))
+                for loc_idx in sort(collect(keys(md.synamp_lag)))
+                    bands = md.synamp_lag[loc_idx]
+                    d_gr = HDF5.create_group(
+                        sl_gr,
+                        string(_validate_location_index(loc_idx, n_locations)),
+                    )
                     for band_key in sort(collect(keys(bands)))
                         b_gr = HDF5.create_group(d_gr, band_key)
                         for duration_key in sort(collect(keys(bands[band_key])))
@@ -577,9 +555,12 @@ function write_database(
             # PSR reductions
             if !isempty(md.amp_P)
                 ap_gr = HDF5.create_group(m_gr, "amp_P")
-                for depth in sort(collect(keys(md.amp_P)))
-                    bands = md.amp_P[depth]
-                    d_gr = HDF5.create_group(ap_gr, string(_gf_depth_index(paraspace_depth, depth)))
+                for loc_idx in sort(collect(keys(md.amp_P)))
+                    bands = md.amp_P[loc_idx]
+                    d_gr = HDF5.create_group(
+                        ap_gr,
+                        string(_validate_location_index(loc_idx, n_locations)),
+                    )
                     for band_key in sort(collect(keys(bands)))
                         d_gr[band_key] = bands[band_key]
                     end
@@ -587,9 +568,12 @@ function write_database(
             end
             if !isempty(md.amp_S)
                 as_gr = HDF5.create_group(m_gr, "amp_S")
-                for depth in sort(collect(keys(md.amp_S)))
-                    bands = md.amp_S[depth]
-                    d_gr = HDF5.create_group(as_gr, string(_gf_depth_index(paraspace_depth, depth)))
+                for loc_idx in sort(collect(keys(md.amp_S)))
+                    bands = md.amp_S[loc_idx]
+                    d_gr = HDF5.create_group(
+                        as_gr,
+                        string(_validate_location_index(loc_idx, n_locations)),
+                    )
                     for band_key in sort(collect(keys(bands)))
                         d_gr[band_key] = bands[band_key]
                     end
@@ -615,7 +599,9 @@ function write_trials(h5file, trials::TrialSet)
         write(gr, "strike_idx", trials.strike_idx)
         write(gr, "dip_idx", trials.dip_idx)
         write(gr, "rake_idx", trials.rake_idx)
-        write(gr, "depth_idx", trials.depth_idx)
+        write(gr, "iso_idx", trials.iso_idx)
+        write(gr, "clvd_idx", trials.clvd_idx)
+        write(gr, "location_idx", trials.location_idx)
         write(gr, "freq_idx", trials.freq_idx)
         write(gr, "duration_idx", trials.duration_idx)
         write(gr, "N_trials", Int32(length(trials.strike_idx)))
@@ -651,16 +637,12 @@ function write_strategy(h5file, strategy::Strategy)
             HDF5.delete_object(f["strategy"])
         end
         gr = HDF5.create_group(f, "strategy")
-        write(gr, "strike0", strategy.strike0)
-        write(gr, "dstrike", strategy.dstrike)
-        write(gr, "nstrike", strategy.nstrike)
-        write(gr, "dip0", strategy.dip0)
-        write(gr, "ddip", strategy.ddip)
-        write(gr, "ndip", strategy.ndip)
-        write(gr, "rake0", strategy.rake0)
-        write(gr, "drake", strategy.drake)
-        write(gr, "nrake", strategy.nrake)
-        write(gr, "depth_indices", strategy.depth_indices)
+        write(gr, "strike_indices", strategy.strike_indices)
+        write(gr, "dip_indices", strategy.dip_indices)
+        write(gr, "rake_indices", strategy.rake_indices)
+        write(gr, "iso_indices", strategy.iso_indices)
+        write(gr, "clvd_indices", strategy.clvd_indices)
+        write(gr, "location_indices", strategy.location_indices)
         write(gr, "freq_indices", strategy.freq_indices)
         write(gr, "duration_indices", strategy.duration_indices)
         write(gr, "iteration", strategy.iteration)

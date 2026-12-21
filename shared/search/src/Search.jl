@@ -8,6 +8,6 @@ include("trial_gen.jl")
 include("planning.jl")
 
 export generate_trials, default_grid
-export SearchPlan, budgeted_plan
+export SearchPlan, budgeted_plan, is_periodic_strike
 
 end # module

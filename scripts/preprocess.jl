@@ -33,12 +33,14 @@ status_path, iter_n = IO.find_latest_status(status_dir)
 strategy = IO.read_strategy(status_path)
 
 # === 3. Plan the budget and generate index-only trials ===
-@info "  grid: strike $(strategy.nstrike) × dip $(strategy.ndip) × rake $(strategy.nrake) @ $(strategy.dstrike)°, depth $(length(strategy.depth_indices)), freq $(length(strategy.freq_indices)), duration $(length(strategy.duration_indices))"
+@info "  grid: strike $(length(strategy.strike_indices)) × dip $(length(strategy.dip_indices)) × rake $(length(strategy.rake_indices)), iso $(length(strategy.iso_indices)), clvd $(length(strategy.clvd_indices)), location $(length(strategy.location_indices)), freq $(length(strategy.freq_indices)), duration $(length(strategy.duration_indices))"
 full_trial_count = prod((
-    max(Int(strategy.nstrike), 1),
-    max(Int(strategy.ndip), 1),
-    max(Int(strategy.nrake), 1),
-    max(length(strategy.depth_indices), 1),
+    max(length(strategy.strike_indices), 1),
+    max(length(strategy.dip_indices), 1),
+    max(length(strategy.rake_indices), 1),
+    max(length(strategy.iso_indices), 1),
+    max(length(strategy.clvd_indices), 1),
+    max(length(strategy.location_indices), 1),
     max(length(strategy.freq_indices), 1),
     max(length(strategy.duration_indices), 1),
 ))
@@ -53,10 +55,18 @@ else
     end
 end
 budget > 0 || error("FM_TRIAL_BUDGET must be a positive integer, got '$budget_text'")
-plan = Search.budgeted_plan(strategy, budget)
+db_path = joinpath(data_dir, "database.h5")
+strike_periodic = if isfile(db_path)
+    ps_strike = h5open(f -> Float64.(read(f["/paraspace/strike"])), db_path, "r")
+    s_idxs = isempty(strategy.strike_indices) ? Int32[1] : strategy.strike_indices
+    Search.is_periodic_strike(ps_strike[s_idxs])
+else
+    true
+end
+plan = Search.budgeted_plan(strategy, budget; strike_periodic = strike_periodic)
 budget_label = budget == full_trial_count ? "full ($full_trial_count)" : string(budget)
 @info "  trial budget: $budget_label"
-@info "  selected axes: strike $(length(plan.strike_indices)), dip $(length(plan.dip_indices)), rake $(length(plan.rake_indices)), depth $(length(plan.depth_indices)), freq $(length(plan.freq_indices)), duration $(length(plan.duration_indices))"
+@info "  selected axes: strike $(length(plan.strike_indices)), dip $(length(plan.dip_indices)), rake $(length(plan.rake_indices)), iso $(length(plan.iso_indices)), clvd $(length(plan.clvd_indices)), location $(length(plan.location_indices)), freq $(length(plan.freq_indices)), duration $(length(plan.duration_indices))"
 t0 = time()
 trials = Search.generate_trials(plan)
 elapsed = time() - t0

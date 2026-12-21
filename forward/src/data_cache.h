@@ -18,16 +18,20 @@ struct Trial {
     int32_t strike_idx;
     int32_t dip_idx;
     int32_t rake_idx;
-    int32_t depth_idx;
+    int32_t iso_idx;
+    int32_t clvd_idx;
+    int32_t location_idx;
     int32_t freq_idx;
     int32_t duration_idx;
-    // Resolved physical values from /paraspace (angles in degrees, for MT)
+    // Resolved physical values from /paraspace (angles in degrees, iso/clvd dimensionless)
     double strike;
     double dip;
     double rake;
+    double iso;
+    double clvd;
 };
 
-using CacheKey = std::tuple<int, int, int>; // freq_idx, depth_idx, duration_idx
+using CacheKey = std::tuple<int, int, int>; // freq_idx, location_idx, duration_idx
 
 // ─ Per-module cache storage (flat double* arrays, no Kokkos::View) ─
 
@@ -60,11 +64,11 @@ struct PSRCache {
     int n_phases = 0;
 };
 
-// ─ Cache entry keyed by (freq_idx, depth_idx, duration_idx) ─
+// ─ Cache entry keyed by (freq_idx, location_idx, duration_idx) ─
 
 struct CacheEntry {
     int freq_idx;
-    int depth_idx;
+    int location_idx;
     int duration_idx;
     int maxlag;
     int n_phases;
@@ -76,7 +80,7 @@ struct CacheEntry {
     PSRCache psr;
 
     CacheEntry()
-        : freq_idx(-1), depth_idx(-1), duration_idx(-1), maxlag(0), n_phases(0), n_stations(0) {
+        : freq_idx(-1), location_idx(-1), duration_idx(-1), maxlag(0), n_phases(0), n_stations(0) {
     }
 
     bool valid() const {
@@ -107,7 +111,7 @@ class DataCache {
     explicit DataCache(int maxlag, bool retain_waveforms = false, std::string p_module = "XcorrP",
                        std::string s_module = "XcorrS");
 
-    /// Load all (freq_idx, depth_idx, duration_idx) combos referenced by trials from
+    /// Load all (freq_idx, location_idx, duration_idx) combos referenced by trials from
     /// database.h5.
     /// @param database_path  Path to database.h5 (HDF5)
     /// @param trials         Trial parameters extracted from status_{N}.h5
@@ -115,7 +119,7 @@ class DataCache {
 
     /// Retrieve or compute cached entry.
     /// Returns a const pointer — caller must not modify cached data.
-    const CacheEntry *get_or_compute(int freq_idx, int depth_idx, int duration_idx);
+    const CacheEntry *get_or_compute(int freq_idx, int location_idx, int duration_idx);
 
     /// Free all memory held by the cache.
     void release_all();
@@ -133,8 +137,8 @@ class DataCache {
   private:
     struct CacheKeyHash {
         size_t operator()(const CacheKey &key) const {
-            const auto [freq_idx, depth_idx, duration_idx] = key;
-            return (static_cast<size_t>(freq_idx) * 31 + static_cast<size_t>(depth_idx)) * 31 +
+            const auto [freq_idx, location_idx, duration_idx] = key;
+            return (static_cast<size_t>(freq_idx) * 31 + static_cast<size_t>(location_idx)) * 31 +
                    static_cast<size_t>(duration_idx);
         }
     };
@@ -147,12 +151,12 @@ class DataCache {
 
     // ── Internal helpers ──────────────────────────────────────────────────
 
-    /// Extract unique (freq_idx, depth_idx, duration_idx) combos from trial set.
+    /// Extract unique (freq_idx, location_idx, duration_idx) combos from trial set.
     static std::vector<CacheKey> unique_combos(const std::vector<Trial> &trials);
 
-    /// Read all preprocessed data for one (freq_idx, depth_idx, duration_idx) combo
+    /// Read all preprocessed data for one (freq_idx, location_idx, duration_idx) combo
     /// from database.h5 and compute reductions.
-    CacheEntry load_combo(const std::string &database_path, int freq_idx, int depth_idx,
+    CacheEntry load_combo(const std::string &database_path, int freq_idx, int location_idx,
                           int duration_idx, const std::vector<std::string> &phase_ids,
                           int n_stations, int n_p, int n_s);
 

@@ -228,29 +228,55 @@ int main(int argc, char *argv[]) {
         auto s_idx_host = status_file.read_int_1d("/trials/strike_idx");
         auto d_idx_host = status_file.read_int_1d("/trials/dip_idx");
         auto r_idx_host = status_file.read_int_1d("/trials/rake_idx");
-        auto dep_idx_host = status_file.read_int_1d("/trials/depth_idx");
+        auto iso_idx_host = status_file.read_int_1d("/trials/iso_idx");
+        auto clvd_idx_host = status_file.read_int_1d("/trials/clvd_idx");
+        auto loc_idx_host = status_file.read_int_1d("/trials/location_idx");
         auto f_idx_host = status_file.read_int_1d("/trials/freq_idx");
         auto duration_idx_host = status_file.read_int_1d("/trials/duration_idx");
 
         auto strike_vals = db_reader.read_double_1d("/paraspace/strike");
         auto dip_vals = db_reader.read_double_1d("/paraspace/dip");
         auto rake_vals = db_reader.read_double_1d("/paraspace/rake");
+        auto iso_vals = db_reader.read_double_1d("/paraspace/iso");
+        auto clvd_vals = db_reader.read_double_1d("/paraspace/clvd");
+        auto lat_vals = db_reader.read_double_1d("/paraspace/latitude");
+        auto lon_vals = db_reader.read_double_1d("/paraspace/longitude");
         auto depth_vals = db_reader.read_double_1d("/paraspace/depth");
         auto frequency_vals = db_reader.read_double_1d("/paraspace/frequency");
         auto duration_vals = db_reader.read_double_1d("/paraspace/duration");
 
+        if (depth_vals.empty() || lat_vals.size() != depth_vals.size() ||
+            lon_vals.size() != depth_vals.size()) {
+            throw std::runtime_error(
+                "/paraspace/{latitude,longitude,depth} must be non-empty and equal length");
+        }
+
         fm::validate_trial_indices(
             N_trials,
-            fm::TrialIndexView(s_idx_host, d_idx_host, r_idx_host, dep_idx_host, f_idx_host,
-                               duration_idx_host),
+            fm::TrialIndexView(s_idx_host, d_idx_host, r_idx_host, iso_idx_host, clvd_idx_host,
+                               loc_idx_host, f_idx_host, duration_idx_host),
             fm::ParaspaceSizes {strike_vals.size(), dip_vals.size(), rake_vals.size(),
-                                depth_vals.size(), frequency_vals.size(), duration_vals.size()});
+                                iso_vals.size(), clvd_vals.size(), depth_vals.size(),
+                                frequency_vals.size(), duration_vals.size()});
         fm::validate_finite(strike_vals.data(), strike_vals.size(), "/paraspace/strike");
         fm::validate_finite(dip_vals.data(), dip_vals.size(), "/paraspace/dip");
         fm::validate_finite(rake_vals.data(), rake_vals.size(), "/paraspace/rake");
+        fm::validate_finite(iso_vals.data(), iso_vals.size(), "/paraspace/iso");
+        fm::validate_finite(clvd_vals.data(), clvd_vals.size(), "/paraspace/clvd");
+        fm::validate_finite(lat_vals.data(), lat_vals.size(), "/paraspace/latitude");
+        fm::validate_finite(lon_vals.data(), lon_vals.size(), "/paraspace/longitude");
         fm::validate_finite(depth_vals.data(), depth_vals.size(), "/paraspace/depth");
         fm::validate_finite(frequency_vals.data(), frequency_vals.size(), "/paraspace/frequency");
         fm::validate_finite(duration_vals.data(), duration_vals.size(), "/paraspace/duration");
+
+        for (size_t i = 0; i < iso_vals.size(); ++i) {
+            if (iso_vals[i] < -1.0 || iso_vals[i] > 1.0)
+                throw std::runtime_error("/paraspace/iso value out of range [-1.0, 1.0]");
+        }
+        for (size_t i = 0; i < clvd_vals.size(); ++i) {
+            if (clvd_vals[i] < -0.5 || clvd_vals[i] > 0.5)
+                throw std::runtime_error("/paraspace/clvd value out of range [-0.5, 0.5]");
+        }
 
         const size_t trial_count = static_cast<size_t>(N_trials);
         std::vector<Trial> trials(trial_count);
@@ -258,21 +284,27 @@ int main(int argc, char *argv[]) {
             int32_t si = static_cast<int32_t>(s_idx_host[i]);
             int32_t di = static_cast<int32_t>(d_idx_host[i]);
             int32_t ri = static_cast<int32_t>(r_idx_host[i]);
-            int32_t depi = static_cast<int32_t>(dep_idx_host[i]);
+            int32_t isoi = static_cast<int32_t>(iso_idx_host[i]);
+            int32_t clvdi = static_cast<int32_t>(clvd_idx_host[i]);
+            int32_t loci = static_cast<int32_t>(loc_idx_host[i]);
             int32_t fi = static_cast<int32_t>(f_idx_host[i]);
             int32_t dui = static_cast<int32_t>(duration_idx_host[i]);
             trials[i] = Trial {si,
                                di,
                                ri,
-                               depi,
+                               isoi,
+                               clvdi,
+                               loci,
                                fi,
                                dui,
                                strike_vals[static_cast<size_t>(si - 1)],
                                dip_vals[static_cast<size_t>(di - 1)],
-                               rake_vals[static_cast<size_t>(ri - 1)]};
+                               rake_vals[static_cast<size_t>(ri - 1)],
+                               iso_vals[static_cast<size_t>(isoi - 1)],
+                               clvd_vals[static_cast<size_t>(clvdi - 1)]};
         }
 
-        // 2. SDR → MT conversion (host-side, degrees to radians)
+        // 2. SDR + ISO/CLVD → MT conversion (host-side, degrees to radians)
         // XCorr uses [6 × N_trials] (LayoutLeft), Polarity uses [N_trials × 6]
         const size_t mt_count = fm::checked_mul(trial_count, 6, "moment tensor");
         std::vector<double> mt_xcorr_host(mt_count);
@@ -281,7 +313,7 @@ int main(int argc, char *argv[]) {
         const double deg2rad = M_PI / 180.0;
         for (int t = 0; t < N_trials; ++t) {
             MomentTensor mt = sdr_to_mt(trials[t].strike * deg2rad, trials[t].dip * deg2rad,
-                                        trials[t].rake * deg2rad);
+                                        trials[t].rake * deg2rad, trials[t].iso, trials[t].clvd);
             double comps[6] = {mt.Mxx, mt.Myy, mt.Mzz, mt.Mxy, mt.Mxz, mt.Myz};
             for (int c = 0; c < 6; ++c)
                 mt_xcorr_host[c + t * 6] = comps[c];
@@ -451,16 +483,16 @@ int main(int argc, char *argv[]) {
         DataCache cache(maxlag, need_polarity, p_data_module, s_data_module);
         cache.load_from_database(database_path, trials);
 
-        // Collect unique (freq_idx, depth_idx, duration_idx) combos from trials
+        // Collect unique (freq_idx, location_idx, duration_idx) combos from trials
         std::set<CacheKey> combo_set;
         for (const auto &t : trials)
-            combo_set.insert({t.freq_idx, t.depth_idx, t.duration_idx});
+            combo_set.insert({t.freq_idx, t.location_idx, t.duration_idx});
         std::vector<CacheKey> combos(combo_set.begin(), combo_set.end());
 
         size_t max_cc_rows = 0;
         size_t max_samples = 0;
-        for (const auto &[f_idx, d_idx, duration_idx] : combos) {
-            const CacheEntry *entry = cache.get_or_compute(f_idx, d_idx, duration_idx);
+        for (const auto &[f_idx, loc_idx, duration_idx] : combos) {
+            const CacheEntry *entry = cache.get_or_compute(f_idx, loc_idx, duration_idx);
             if (!entry->valid() || entry->xcorr.cc == nullptr || entry->xcorr.synamp == nullptr ||
                 entry->xcorr.obs_norm2 == nullptr)
                 throw std::runtime_error("invalid XCorr cache entry for combo");
@@ -525,18 +557,18 @@ int main(int argc, char *argv[]) {
         // 6. Launch kernels per combo, accumulate into intermediate arrays
         const auto evaluation_started = std::chrono::steady_clock::now();
         for (const auto &combo : combos) {
-            const auto [f_idx, d_idx, duration_idx] = combo;
+            const auto [f_idx, loc_idx, duration_idx] = combo;
 
             std::vector<int> trial_indices;
             for (int t = 0; t < N_trials; ++t)
-                if (trials[t].freq_idx == f_idx && trials[t].depth_idx == d_idx &&
+                if (trials[t].freq_idx == f_idx && trials[t].location_idx == loc_idx &&
                     trials[t].duration_idx == duration_idx)
                     trial_indices.push_back(t);
             if (trial_indices.empty())
                 throw std::runtime_error("empty trial combo");
 
             int n_sub = static_cast<int>(trial_indices.size());
-            const CacheEntry *entry = cache.get_or_compute(f_idx, d_idx, duration_idx);
+            const CacheEntry *entry = cache.get_or_compute(f_idx, loc_idx, duration_idx);
             if (!entry || !entry->valid())
                 throw std::runtime_error("invalid cache entry during combo evaluation");
 
@@ -571,7 +603,7 @@ int main(int argc, char *argv[]) {
 
                 if (selection.backend == Backend::CUDA) {
                     const std::string combo_context = "combo freq=" + std::to_string(f_idx) +
-                                                      " depth=" + std::to_string(d_idx) +
+                                                      " location=" + std::to_string(loc_idx) +
                                                       " duration=" + std::to_string(duration_idx);
                     cuda_executor->evaluate(
                         mt_xcorr_sub.data(), entry->xcorr.cc, entry->xcorr.synamp,

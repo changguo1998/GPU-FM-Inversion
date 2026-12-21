@@ -15,12 +15,12 @@ DataCache::DataCache(int maxlag, bool retain_waveforms, std::string p_module, st
       s_module_(std::move(s_module)) {
 }
 
-// ─ Helper: extract unique (freq, depth, duration) combos ─
+// ─ Helper: extract unique (freq, location, duration) combos ─
 
 std::vector<CacheKey> DataCache::unique_combos(const std::vector<Trial> &trials) {
     std::set<CacheKey> seen;
     for (const auto &t : trials) {
-        seen.insert({t.freq_idx, t.depth_idx, t.duration_idx});
+        seen.insert({t.freq_idx, t.location_idx, t.duration_idx});
     }
     return std::vector<CacheKey>(seen.begin(), seen.end());
 }
@@ -86,7 +86,7 @@ void DataCache::load_from_database(const std::string &database_path,
     // 1. Find unique combos
     auto combos = unique_combos(trials);
     if (combos.empty())
-        throw std::runtime_error("DataCache: no (freq, depth, duration) combos in trials");
+        throw std::runtime_error("DataCache: no (freq, location, duration) combos in trials");
 
     // 2. Open database.h5 and read index
     hid_t file_id = H5Fopen(database_path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
@@ -131,15 +131,15 @@ void DataCache::load_from_database(const std::string &database_path,
     // 3. Load each combo
     try {
         for (const auto &combo : combos) {
-            const auto [freq_idx, depth_idx, duration_idx] = combo;
+            const auto [freq_idx, location_idx, duration_idx] = combo;
 
             // Skip if already cached
             if (cache_.find(combo) != cache_.end())
                 continue;
 
-            CacheEntry entry =
-                load_combo(database_path, freq_idx, depth_idx, duration_idx, phase_ids, n_stations,
-                           static_cast<int>(p_ids.size()), static_cast<int>(s_ids.size()));
+            CacheEntry entry = load_combo(database_path, freq_idx, location_idx, duration_idx,
+                                          phase_ids, n_stations, static_cast<int>(p_ids.size()),
+                                          static_cast<int>(s_ids.size()));
             cache_[combo] = std::move(entry);
         }
     } catch (...) {
@@ -150,14 +150,14 @@ void DataCache::load_from_database(const std::string &database_path,
     H5Fclose(file_id);
 }
 
-// ─ load_combo: read + reduce one (freq, depth) combo ─
+// ─ load_combo: read + reduce one (freq, location, duration) combo ─
 
-CacheEntry DataCache::load_combo(const std::string &database_path, int freq_idx, int depth_idx,
+CacheEntry DataCache::load_combo(const std::string &database_path, int freq_idx, int location_idx,
                                  int duration_idx, const std::vector<std::string> &phase_ids,
                                  int n_stations, int n_p, int n_s) {
     CacheEntry entry;
     entry.freq_idx = freq_idx;
-    entry.depth_idx = depth_idx;
+    entry.location_idx = location_idx;
     entry.duration_idx = duration_idx;
     entry.maxlag = maxlag_;
     entry.n_phases = static_cast<int>(phase_ids.size());
@@ -168,7 +168,7 @@ CacheEntry DataCache::load_combo(const std::string &database_path, int freq_idx,
 
     std::string freq_str = std::to_string(freq_idx);
     std::string duration_str = std::to_string(duration_idx);
-    std::string depth_str; // 1-based GF depth index (matches /paraspace/depth, /trials/depth_idx)
+    std::string location_str = std::to_string(location_idx); // 1-based location index
 
     int n_ph = entry.n_phases;
 
@@ -189,9 +189,6 @@ CacheEntry DataCache::load_combo(const std::string &database_path, int freq_idx,
     bool has_xcorr = false;
     bool has_polarity = false;
     bool has_psr = false;
-
-    // GF group names use the 1-based depth index directly (no float formatting).
-    depth_str = std::to_string(depth_idx);
 
     // ── Read station_idx for phase->channel mapping (polarity) ─────────────
     // Combined from XcorrP (P phases first) then xcorrS (S phases)
@@ -231,7 +228,7 @@ CacheEntry DataCache::load_combo(const std::string &database_path, int freq_idx,
 
         // Read GF: [N_samples, 6, N_phases_P]
         std::string gf_path =
-            "/" + p_module_ + "/gf/" + depth_str + "/" + freq_str + "/" + duration_str + "/gf";
+            "/" + p_module_ + "/gf/" + location_str + "/" + freq_str + "/" + duration_str + "/gf";
         if (!h5.group_exists(gf_path.c_str()))
             throw std::runtime_error("DataCache: missing " + gf_path);
         int n_gf, n_comp, n_ph_gf;
@@ -271,7 +268,7 @@ CacheEntry DataCache::load_combo(const std::string &database_path, int freq_idx,
             throw std::runtime_error("DataCache: invalid shape for " + obs_path);
 
         std::string gf_path =
-            "/" + s_module_ + "/gf/" + depth_str + "/" + freq_str + "/" + duration_str + "/gf";
+            "/" + s_module_ + "/gf/" + location_str + "/" + freq_str + "/" + duration_str + "/gf";
         if (!h5.group_exists(gf_path.c_str()))
             throw std::runtime_error("DataCache: missing " + gf_path);
         int n_gf, n_comp, n_ph_gf;
@@ -305,7 +302,7 @@ CacheEntry DataCache::load_combo(const std::string &database_path, int freq_idx,
         }
 
         // GF: [N_pol_samples, 6, N_channels]
-        std::string pol_gf_path = "/PolarityP/gf/" + depth_str + "/1/gf";
+        std::string pol_gf_path = "/PolarityP/gf/" + location_str + "/1/gf";
         int n_pol_samp = 0, n_pol_comp = 0, n_pol_ch = 0;
         std::vector<double> pol_gf_all;
         if (h5.group_exists(pol_gf_path.c_str())) {
@@ -554,14 +551,14 @@ CacheEntry DataCache::load_combo(const std::string &database_path, int freq_idx,
 
 // ─ get_or_compute ─
 
-const CacheEntry *DataCache::get_or_compute(int freq_idx, int depth_idx, int duration_idx) {
-    CacheKey key {freq_idx, depth_idx, duration_idx};
+const CacheEntry *DataCache::get_or_compute(int freq_idx, int location_idx, int duration_idx) {
+    CacheKey key {freq_idx, location_idx, duration_idx};
     auto it = cache_.find(key);
     if (it != cache_.end()) {
         return &it->second;
     }
     throw std::runtime_error("DataCache: combo (" + std::to_string(freq_idx) + ", " +
-                             std::to_string(depth_idx) + ", " + std::to_string(duration_idx) +
+                             std::to_string(location_idx) + ", " + std::to_string(duration_idx) +
                              ") not loaded");
 }
 

@@ -66,7 +66,7 @@ function run_stage_script(script::AbstractString, args::Vector{String}; env = no
 end
 
 """
-    make_synthetic(dir; nsta, stf_sigma, seed_strike, seed_dip, seed_rake)
+    make_synthetic(dir; nsta, stf_sigma, strike, dip, rake, lat, lon, depth, iso, clvd, origin_shift)
 
 Generate a fresh synthetic event (stations.txt, phases.txt, *.dat) into `dir`
 using `tests/synthetic_data.jl`. Deterministic (fixed RNG seeds).
@@ -78,10 +78,16 @@ function make_synthetic(
     strike::Float64 = 30.0,
     dip::Float64 = 60.0,
     rake::Float64 = 90.0,
+    lat::Float64 = 0.0,
+    lon::Float64 = 0.0,
+    depth::Float64 = 10.0,
+    iso::Float64 = 0.0,
+    clvd::Float64 = 0.0,
+    origin_shift::Float64 = 0.0,
 )
     mkpath(dir)
     gen = joinpath(PROJECT_ROOT, "tests", "synthetic_data.jl")
-    cmd = `$(Base.julia_cmd()) $gen $dir --nsta $nsta --stf-sigma $stf_sigma --strike $strike --dip $dip --rake $rake`
+    cmd = `$(Base.julia_cmd()) $gen $dir --nsta $nsta --stf-sigma $stf_sigma --strike $strike --dip $dip --rake $rake --lat $lat --lon $lon --depth $depth --iso $iso --clvd $clvd --origin-shift $origin_shift`
     r = run_cmd(cmd)
     @assert r.ok "synthetic_data.jl failed: $(r.stderr)"
     return r
@@ -102,19 +108,50 @@ function write_test_config(dir::AbstractString)
     return dst
 end
 
-# Physical SDR -> MT conversion, matching tests/synthetic_data.jl (NED).
-function sdr_to_mt(s::Float64, d::Float64, r::Float64)::Vector{Float64}
+# Physical SDR (+ ISO/CLVD) -> MT conversion, matching tests/synthetic_data.jl (NED).
+function sdr_to_mt(
+    s::Float64,
+    d::Float64,
+    r::Float64,
+    iso::Float64 = 0.0,
+    clvd::Float64 = 0.0,
+)::Vector{Float64}
     sd = sind(d)
     cd = cosd(d)
     ss = sind(s)
     cs = cosd(s)
     sr = sind(r)
     cr = cosd(r)
-    Mxx = -(sd * cr * sind(2s) + sind(2d) * sr * ss^2)
-    Myy = sd * cr * sind(2s) - sind(2d) * sr * cs^2
-    Mzz = sind(2d) * sr
-    Mxy = sd * cr * cosd(2s) + 0.5 * sind(2d) * sr * sind(2s)
-    Mxz = -(cd * cr * cs + cosd(2d) * sr * ss)
-    Myz = -(cd * cr * ss - cosd(2d) * sr * cs)
-    return [Mxx, Myy, Mzz, Mxy, Mxz, Myz]
+    dc_xx = -(sd * cr * sind(2s) + sind(2d) * sr * ss^2)
+    dc_yy = sd * cr * sind(2s) - sind(2d) * sr * cs^2
+    dc_zz = sind(2d) * sr
+    dc_xy = sd * cr * cosd(2s) + 0.5 * sind(2d) * sr * sind(2s)
+    dc_xz = -(cd * cr * cs + cosd(2d) * sr * ss)
+    dc_yz = -(cd * cr * ss - cosd(2d) * sr * cs)
+    if iso == 0.0 && clvd == 0.0
+        return [dc_xx, dc_yy, dc_zz, dc_xy, dc_xz, dc_yz]
+    end
+    bx = cd * cr * ss - sr * cs
+    by = -cd * cr * cs - sr * ss
+    bz = -sd * cr
+    sqrt3 = sqrt(3.0)
+    inv_sqrt3 = 1.0 / sqrt3
+    clvd_xx = (1.0 - 3.0 * bx * bx) * inv_sqrt3
+    clvd_yy = (1.0 - 3.0 * by * by) * inv_sqrt3
+    clvd_zz = (1.0 - 3.0 * bz * bz) * inv_sqrt3
+    clvd_xy = -sqrt3 * bx * by
+    clvd_xz = -sqrt3 * bx * bz
+    clvd_yz = -sqrt3 * by * bz
+    w_dev = sqrt(max(0.0, 1.0 - iso * iso))
+    w_dc = w_dev * sqrt(max(0.0, 1.0 - clvd * clvd))
+    w_clvd = w_dev * clvd
+    w_iso = iso * sqrt(2.0 / 3.0)
+    return [
+        w_dc * dc_xx + w_clvd * clvd_xx + w_iso,
+        w_dc * dc_yy + w_clvd * clvd_yy + w_iso,
+        w_dc * dc_zz + w_clvd * clvd_zz + w_iso,
+        w_dc * dc_xy + w_clvd * clvd_xy,
+        w_dc * dc_xz + w_clvd * clvd_xz,
+        w_dc * dc_yz + w_clvd * clvd_yz,
+    ]
 end

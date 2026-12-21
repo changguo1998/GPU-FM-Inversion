@@ -10,7 +10,7 @@ Runs once at the start of the pipeline (before the main loop). Reads `config.jl`
 1. 引导配置
    └─ include(config.jl) → Config.@objective 注册目标函数
    └─ Config.compile_objectives!() → XCorr/Lag 基础实例 + 通用 Expression 目标
-   └─ Config.misfit_modules() (auto), freq_bands(), depths(), durations()
+   └─ Config.misfit_modules() (auto), freq_bands(), locations() (or depths()), mt_grid(), durations()
    └─ Config.phase_fields()/polarity_fields() 定义震相→字段映射
    └─ 插件可声明 phase_type="P"/"S", 通过 Config.phase_type() 查询
 
@@ -28,10 +28,9 @@ Runs once at the start of the pipeline (before the main loop). Reads `config.jl`
    └─ Config.load_waveform(pid) 逐相位, 去重后存 channel_data{ch_id → Float64[N]}
 
 5. 加载格林函数 → /gf
-   └─ Config.load_gf() 逐深度×通道, 存 gf_data{depth → ch_id → Float64[N×6]}
-   └─ 写库组名用物理深度数组索引 (/gf/{idx}, idx = /paraspace/depth 的 1-based
-      位置, 与 /trials/depth_idx 一致); 物理值仅存于 /paraspace/depth,
-      组名不再含浮点格式化深度字符串
+   └─ Config.load_gf() 逐 3D 位置×通道, 存 gf_data{location_idx → ch_id → Float64[N×6]}
+   └─ 写库组名用 1-based location_idx (/gf/{location_idx}, 对应 /paraspace/{latitude,longitude,depth}
+      与 /trials/location_idx), 同深度不同震中不会冲突
 
 6. 预处理波形 (Layer 0 共享预处理 + 算子 process)
    ├─ Layer 0: 对每个频带和 duration 候选, GF 逐分量卷积 Gaussian STF，
@@ -42,7 +41,7 @@ Runs once at the start of the pipeline (before the main loop). Reads `config.jl`
 
 
 7. 组装字典
-   ├─ paraspace: strike/dip/rake 展开, depth, frequency, duration
+   ├─ paraspace: strike/dip/rake 展开, iso, clvd, latitude/longitude/depth, frequency, duration
    ├─ 频带选择由各模块 band_low()/band_high() (/config 内索引) 完成
    ├─ event_dict: 坐标/震级/发震时刻
    └─ db_config: misfit_modules, n_bands,
@@ -56,9 +55,11 @@ Runs once at the start of the pipeline (before the main loop). Reads `config.jl`
    └─ 每个模块的 channel_id + station_idx 由 ModuleData 携带, 自动写入
 
 9. 写入 status_0.h5
-   └─ IO.Strategy(Search.default_grid() 全空间 5° SDR 网格,
-                   depth_indices=[1..n_depths], freq_indices=[1..n_bands],
-                   duration_indices=[1..n_durations], iteration=0)
+   └─ IO.Strategy(strike_indices=[1..n_strikes], dip_indices=[1..n_dips],
+                   rake_indices=[1..n_rakes], iso_indices=[1..n_isos],
+                   clvd_indices=[1..n_clvds], location_indices=[1..n_locations],
+                   freq_indices=[1..n_bands], duration_indices=[1..n_durations],
+                   iteration=0)
    └─ IO.write_strategy(status0_path, strategy)
 ```
 
@@ -89,9 +90,9 @@ Runs once at the start of the pipeline (before the main loop). Reads `config.jl`
 
 | 位置 | 存什么 | 示例 |
 |--------------|--------------------------------------------------------|--------------------------------------------------------------------------------|
-| `/paraspace` | 展开的浮点值 (`Float64[N]`) | `strike[72]`, `dip[19]`, `rake[37]`, `depth[3]`, `frequency[2]`, `duration[3]` |
+| `/paraspace` | 展开的浮点值 (`Float64[N]`) | `strike[72]`, `dip[19]`, `rake[37]`, `iso[2]`, `clvd[2]`, `latitude[4]`, `longitude[4]`, `depth[4]`, `frequency[2]`, `duration[3]` |
 | `/config` | 算法参数和元数据，可含模块参数引用，不含物理浮点参数值 | `misfit_modules`, `{ModuleName}/trim`, `max_lag_periods`, `band_low/high` |
-| `/strategy` | 整数索引 (`Int32[N]`) 指向 `/paraspace` | `depth_indices`, `freq_indices`, `duration_indices`, `iteration` |
+| `/strategy` | 整数索引 (`Int32[N]`) 指向 `/paraspace` | `strike_indices`, `dip_indices`, `rake_indices`, `iso_indices`, `clvd_indices`, `location_indices`, `freq_indices`, `duration_indices`, `iteration` |
 
 关于频率：`Config.freq_bands()` 返回 `[(low, high), ...]`，input.jl 提取所有唯一边界、排序后写入 `/paraspace/frequency`。Freq-dependent 模块（XCorr/Psr）通过 `band_low()`/`band_high()` 指向该数组；`/strategy` 保存 `freq_indices`（1..N_bands）作为迭代搜索范围。
 
@@ -100,8 +101,8 @@ Runs once at the start of the pipeline (before the main loop). Reads `config.jl`
 1. **Preprocess raw data**: filter waveforms to frequency bands, trim XCorr windows and store them in `database.h5`
 1. **Load Green's functions**: read external GF files, store by phase × depth in `database.h5`
 1. **Write algorithm config**: load `config.jl`, write `db_config` (module list, module params, and module parameter references) into `database.h5` — **no physical parameter values**
-1. **Write expanded parameter space**: compute grid axis expansions (strike/dip/rake) via `Search.expand_axis()`, build `frequency` from unique band edges, store all as `/paraspace` in `database.h5`
-1. **Write initial strategy**: build `IO.Strategy(depth_indices, freq_indices, iteration=0)` → `/strategy` in `status_0.h5`
+1. **Write expanded parameter space**: resolve `Config.mt_grid()` via `Config.resolve_mt_grid()` (`strike`/`dip`/`rake`/`iso`/`clvd`), build `frequency` from unique band edges, store all axes as `/paraspace` in `database.h5`
+1. **Write initial strategy**: build 9-field index-only `IO.Strategy` (`1:n` for each axis, `iteration=0`) → `/strategy` in `status_0.h5`
 1. **Write phase metadata**: write `channel_id` + `station_idx` into each `/{ModuleName}` group in `database.h5` (carried by `ModuleData`)
 1. **Create file skeleton**: `status_0.h5` is created with `/strategy` populated.
 1. **Per-depth GF preprocessing**: each trial depth independently filters and windows its own Green's functions during XCorr preprocessing.

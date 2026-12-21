@@ -55,10 +55,10 @@ Dict(
             "obs_norm2" => Float64[N_entries],           # ‖obs‖² per entry
         ),
     ),
-    "synamp_lag"      => Dict(depth => Dict(freq_idx => Float64[N_entries, 6, 6, L])),
+    "synamp_lag"      => Dict(location_idx => Dict(freq_idx => Float64[N_entries, 6, 6, L])),
     "dot_obs_gf_lag"  => Dict(freq_idx => Float64[N_entries, 6, L]),
     "gf" => Dict(                                           # (debug) trimmed GF at lag=0
-        depth => Dict(freq_idx => Dict("gf" => Float64[N_entries, 6, nt_win])),
+        location_idx => Dict(freq_idx => Dict("gf" => Float64[N_entries, 6, nt_win])),
     ),
 )
 ```
@@ -119,9 +119,9 @@ Dict(
     "channel_id"  => String[],
     "station_idx" => Int32[],
     "obs" => Dict(freq_idx => Dict("obs" => zeros(0, 0), "obs_norm2" => Float64[])),
-    "synamp_lag"      => Dict(d => Dict(freq_idx => zeros(Float64, 0, 6, 6, 0)) for d in depths),
+    "synamp_lag"      => Dict(loc => Dict(freq_idx => zeros(Float64, 0, 6, 6, 0)) for loc in location_indices),
     "dot_obs_gf_lag"  => Dict(freq_idx => zeros(Float64, 0, 6, 0)),
-    "gf"  => Dict(d => Dict(freq_idx => Dict("gf" => zeros(Float64, 0, 6, 0))) for d in depths),
+    "gf"  => Dict(loc => Dict(freq_idx => Dict("gf" => zeros(Float64, 0, 6, 0))) for loc in location_indices),
 )
 ```
 

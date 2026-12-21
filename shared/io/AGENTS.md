@@ -8,12 +8,12 @@
 | `StationInfo` | Yes | `id`, `network`, `station`, `channel`, `latitude`, `longitude`, `elevation`, `dt`, `begin_time` | Station metadata |
 | `ModuleData` | Yes | `obs`, `obs_norm2`, `gf`, `synamp`, `synamp_lag`, `dot_obs_gf_lag`, `amp_P`, `amp_S`, `obs_psr`, `channel_id`, `station_idx` | Unified per-module preprocessing output |
 | `PhasePick` | Yes | `station_id`, `P_time`, `S_time`, `P_polarity` | Phase arrival picks |
-| `TrialSet` | Yes | `strike_idx`, `dip_idx`, `rake_idx`, `depth_idx`, `freq_idx`, `duration_idx` | Search trial generation output (indices only; physical values live in `/paraspace`) |
-| `Strategy` | No | SDR grid fields, `depth_indices`, `freq_indices`, `duration_indices`, `iteration` | Full search-grid definition + indices into `/paraspace` |
+| `TrialSet` | Yes | `strike_idx`, `dip_idx`, `rake_idx`, `iso_idx`, `clvd_idx`, `location_idx`, `freq_idx`, `duration_idx` | Search trial generation output (indices only; physical values live in `/paraspace`) |
+| `Strategy` | No | `strike_indices`, `dip_indices`, `rake_indices`, `iso_indices`, `clvd_indices`, `location_indices`, `freq_indices`, `duration_indices`, `iteration` | Full 8-axis index-only search strategy pointing into `/paraspace` |
 | `ConfigError` | No (Config) | `func`, `msg` | Config interface error |
 
 `ModuleData` replaced the earlier `XCorrObs`, `XCorrGF`, `PolarityGF` structs.
-It stores per-band observation data and per-depth/per-band/per-duration GF data, with
+It stores per-band observation data and per-location/per-band/per-duration GF data keyed by 1-based `Int` `location_idx`, with
 per-operator reduction fields populated depending on module type:
 
 - `obs_norm2`, `synamp_lag`, `dot_obs_gf_lag` — XCorr (per-lag reductions)
@@ -42,7 +42,7 @@ per-operator reduction fields populated depending on module type:
 - `read_trials(h5file) -> TrialSet`
 - `read_strategy(h5file) -> Strategy`
 - `read_misfits(h5file) -> Dict{Symbol, Matrix{Float64}}` — reads all misfit matrices from `/misfits`
-- `read_greens(h5file, phase_id, depth_idx) -> Matrix{Float64}` — reads raw GF at `/gf/{depth_idx}/{channel_id}` (depth group names are 1-based indices into `/paraspace/depth`; no physical-value path formatting)
+- `read_greens(h5file, phase_id, location_idx) -> Matrix{Float64}` — reads raw GF at `/gf/{location_idx}/{channel_id}` (group names are 1-based indices into `/paraspace/{latitude,longitude,depth}`)
 - `read_paraspace(h5file) -> Dict{String, Any}` — reads `/paraspace`
 
 ### Utilities
@@ -62,5 +62,5 @@ Key points:
 
 - Per-module data is written to `/{ModuleName}/` — group name matches the module instance name from `misfit_modules`
 - `/{ModuleName}/obs/{band}/` contains preprocessed observation data
-- `/{ModuleName}/gf/{depth}/{band}/{duration}/` contains preprocessed Green's functions
+- `/{ModuleName}/gf/{location_idx}/{band}/{duration}/` contains preprocessed Green's functions
 - Metadata (`channel_id`, `station_idx`) is written at the module group root

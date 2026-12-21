@@ -38,8 +38,13 @@ Config.@objective PolarityP = abs(
 Config.freq_bands() = [(0.5, 2.0)]
 Config.durations() = [0.1, 0.2, 0.3]  # Gaussian STF σ (s)
 
-# Depth range
-Config.depths() = [5.0, 10.0, 15.0]
+# 3D hypocenter candidates: (latitude°, longitude°, depth km)
+# Legacy Config.depths() fallback remains supported when locations() is omitted.
+Config.locations() = [(30.0, 120.0, 5.0), (30.0, 120.0, 10.0), (30.0, 120.0, 15.0)]
+
+# Moment tensor grid: SDR (deg) + Zhu & Ben-Zion (2013) non-DC ζ ∈ [-1, 1], χ ∈ [-0.5, 0.5]
+# Partial overrides are supported; omitted axes fall back to the 5° pure-DC defaults.
+Config.mt_grid() = (strike = 0:5:355, dip = 0:5:90, rake = -90:5:90, iso = [0.0], clvd = [0.0])
 
 # 震相字段映射 (PhasePick struct 字段名 → 震相类型)
 # phase_fields: 走时字段; polarity_fields: 极性字段 (仅含极性数据的震相)
@@ -47,7 +52,6 @@ Config.phase_fields() = Dict("P" => :P_time, "S" => :S_time)
 Config.polarity_fields() = Dict("P" => :P_polarity)
 
 # ── Data interface ──
-# The initial search grid is automatically provided by the Search module.
 
 # Event information
 Config.load_event() = begin

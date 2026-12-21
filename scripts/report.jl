@@ -98,7 +98,14 @@ append_key_value_table!(
         ("Strike (deg)", field(solution, "strike")),
         ("Dip (deg)", field(solution, "dip")),
         ("Rake (deg)", field(solution, "rake")),
+        ("ISO (ζ)", field(solution, "iso")),
+        ("CLVD (χ)", field(solution, "clvd")),
+        ("Latitude (deg)", field(solution, "latitude")),
+        ("Longitude (deg)", field(solution, "longitude")),
         ("Depth (km)", field(solution, "depth")),
+        ("Location index", field(solution, "location_idx")),
+        ("Origin time", field(solution, "origin_time")),
+        ("Origin time shift (s)", field(solution, "origin_time_shift")),
         ("Duration (s)", field(solution, "duration")),
         ("Frequency index", field(solution, "freq_idx")),
         ("Duration index", field(solution, "duration_idx")),
@@ -121,7 +128,12 @@ append_key_value_table!(
         ("Strike std (deg)", field(uncertainty, "strike_std")),
         ("Dip std (deg)", field(uncertainty, "dip_std")),
         ("Rake std (deg)", field(uncertainty, "rake_std")),
+        ("ISO std", field(uncertainty, "iso_std")),
+        ("CLVD std", field(uncertainty, "clvd_std")),
+        ("Latitude range (deg)", field(uncertainty, "latitude_range")),
+        ("Longitude range (deg)", field(uncertainty, "longitude_range")),
         ("Depth range (km)", field(uncertainty, "depth_range")),
+        ("Origin time std (s)", field(uncertainty, "origin_time_std")),
         ("Frequency test misfit curve", field(uncertainty, "freq_test_misfit_curve")),
     ],
 )
@@ -130,6 +142,7 @@ phase_ids = field(per_phase, "phase_id", Any[])
 station_ids = field(per_phase, "station_id", Any[])
 phase_types = field(per_phase, "phase_type", Any[])
 cross_correlations = field(per_phase, "cross_correlation", Any[])
+time_shifts = field(per_phase, "time_shift", Any[])
 misfit_matrix = field(per_phase, "misfit_per_module", Any[])
 misfit_modules = field(per_phase, "misfit_modules", Any[])
 n_phases = maximum((
@@ -146,7 +159,7 @@ if n_phases == 0
     println(io, "无 phase 结果。")
     println(io)
 else
-    headers = ["Phase", "Station", "Type", "Cross-correlation"]
+    headers = ["Phase", "Station", "Type", "Cross-correlation", "Time shift (s)"]
     append!(
         headers,
         [
@@ -162,6 +175,7 @@ else
             i <= length(station_ids) ? station_ids[i] : nothing,
             i <= length(phase_types) ? phase_types[i] : nothing,
             i <= length(cross_correlations) ? cross_correlations[i] : nothing,
+            i <= length(time_shifts) ? time_shifts[i] : nothing,
         ]
         append!(cells, [matrix_cell(misfit_matrix, j, i) for j in 1:n_modules])
         println(io, "| ", join(markdown_cell.(cells), " | "), " |")

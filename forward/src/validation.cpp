@@ -47,7 +47,9 @@ void validate_trial_indices(int n_trials, const TrialIndexView &indices,
     validate_index_array(*indices.strike, count, sizes.strike, "strike");
     validate_index_array(*indices.dip, count, sizes.dip, "dip");
     validate_index_array(*indices.rake, count, sizes.rake, "rake");
-    validate_index_array(*indices.depth, count, sizes.depth, "depth");
+    validate_index_array(*indices.iso, count, sizes.iso, "iso");
+    validate_index_array(*indices.clvd, count, sizes.clvd, "clvd");
+    validate_index_array(*indices.location, count, sizes.location, "location");
     validate_index_array(*indices.frequency, count, sizes.frequency, "frequency");
     validate_index_array(*indices.duration, count, sizes.duration, "duration");
 }

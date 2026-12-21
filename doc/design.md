@@ -52,11 +52,11 @@ input.jl (once) → loop: [preprocess → forward → assess → [repeat]] → o
 
 | 文件 | 组 | 职责 | 示例 |
 |-----------------|--------------|------------------------------------------------------------------|--------------------------------------------------------------------------|
-| `database.h5` | `/paraspace` | **存值**：展开的浮点数组 | `strike[72]`, `dip[19]`, `rake[37]`, `depth[3]`, `frequency[2]` |
+| `database.h5` | `/paraspace` | **存值**：展开的浮点数组 | `strike[72]`, `dip[19]`, `rake[37]`, `iso[2]`, `clvd[2]`, `latitude[4]`, `longitude[4]`, `depth[4]`, `frequency[2]`, `duration[3]` |
 | `database.h5` | `/config` | **参数**：模块设置和算法元数据；可含模块参数引用，不存物理参数值 | `misfit_modules`, `{ModuleName}/trim`, `band_low/high` |
-| `status_{N}.h5` | `/strategy` | **网格定义**：SDR 展开轴参数 + 整数索引指向 `/paraspace` | `strike0/dstrike/nstrike…`, `depth_indices`, `freq_indices`, `iteration` |
+| `status_{N}.h5` | `/strategy` | **网格定义**：全部 8 轴整数索引指向 `/paraspace` | `strike_indices`, `dip_indices`, `rake_indices`, `iso_indices`, `clvd_indices`, `location_indices`, `freq_indices`, `duration_indices`, `iteration` |
 
-规则：`/paraspace` 只存物理浮点值；`/strategy` 和 `/trials` 存搜索轴索引；`/config` 存算法参数及模块参数引用。`freq_indices` 选搜索频带（1..N_bands），模块经 `/config/{ModuleName}/{band_low,band_high}` 指向 `/paraspace/frequency`；`depth_indices` 选搜索深度。
+规则：`/paraspace` 只存物理浮点值；`/strategy` 和 `/trials` 存搜索轴索引；`/config` 存算法参数及模块参数引用。`freq_indices` 选搜索频带（1..N_bands），模块经 `/config/{ModuleName}/{band_low,band_high}` 指向 `/paraspace/frequency`；`location_indices` 选 3D 震源位置 `(lat, lon, depth)`；`iso_indices`/`clvd_indices` 选 Zhu & Ben-Zion (2013) 非双力偶分量；发震时刻在 `output.jl` 由最优试次各震相 `best_lag * dt` 派生，不做网格搜索。
 
 ## Key Design Rules
 

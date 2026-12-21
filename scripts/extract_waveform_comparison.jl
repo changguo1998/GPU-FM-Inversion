@@ -53,17 +53,17 @@ function component_name(channel_id)
     return parts[end]
 end
 
-total, depth_indices, frequency_indices, duration_indices = h5open(status_path, "r") do file
+total, location_indices, frequency_indices, duration_indices = h5open(status_path, "r") do file
     (
         Float64.(read(file["/aggregate/total"])),
-        Int.(read(file["/trials/depth_idx"])),
+        Int.(read(file["/trials/location_idx"])),
         Int.(read(file["/trials/freq_idx"])),
         Int.(read(file["/trials/duration_idx"])),
     )
 end
 trial_count = length(total)
 best_index = argmin(total)
-depth_index = depth_indices[best_index]
+location_index = location_indices[best_index]
 frequency_index = frequency_indices[best_index]
 duration_index = duration_indices[best_index]
 
@@ -157,7 +157,7 @@ h5open(database_path, "r") do database
                     channel = only(matches)
                     channel_id = channel_ids[channel]
                     observed_full = Float64.(read(database["/channel/$channel_id"]))
-                    greens_full = Float64.(read(database["/gf/$depth_index/$channel_id"]))
+                    greens_full = Float64.(read(database["/gf/$location_index/$channel_id"]))
                     size(greens_full, 2) == 6 || error(
                         "unexpected Green function shape for $channel_id: $(size(greens_full))",
                     )

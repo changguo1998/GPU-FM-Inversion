@@ -2,7 +2,7 @@
 
 ## Role
 
-Consumes `database.h5` (preprocessed obs + per-depth/per-duration Green's functions +
+Consumes `database.h5` (preprocessed obs + per-location/per-duration Green's functions +
 `/paraspace`) and `status_{N}.h5:/trials`; recomputes each misfit kernel per
 trial and writes **intermediate products** to `status_{N}.h5:/intermediates/`
 (never final misfits — Julia `assess.jl` owns semantics). Stateless per run.
@@ -33,7 +33,8 @@ forward/
 - maxlag derived from the validated common XcorrP/XcorrS config, clamped to
   `(window_len-1)/2` in DataCache; reduction loop uses the clamped stride.
 - station indices 0-based internally, 1-based in HDF5.
-- cache key is `(freq_idx, depth_idx, duration_idx)`; duration selects precomputed Gaussian STF σ.
+- cache key is `(freq_idx, location_idx, duration_idx)`; `location_idx` selects 3D hypocenter GF and `duration_idx` selects precomputed Gaussian STF σ.
+- MT conversion applies Zhu & Ben-Zion (2013) `sdr_to_mt(s, d, r, iso, clvd)` with `iso ∈ [-1, 1]`, `clvd ∈ [-0.5, 0.5]`.
 - `/intermediates` uses temporary + backup groups for atomic replacement and
   startup recovery. A failed preflight/kernel/write preserves the previous final group.
 - CUDA reuses maximum-combo input buffers and maximum-batch MT/output buffers for

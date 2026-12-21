@@ -37,18 +37,14 @@ include("test_util.jl")
         status0 = joinpath(status_dir, "status_0.h5")
         mv(joinpath(dir, "status_0.h5"), status0)
 
-        # Small trial set (108 trials) covering all three STF durations.
+        # Small trial set (144 trials) covering locations and all three STF durations.
         strat = IO.Strategy(
-            0.0,
-            5.0,
-            Int32(3),
-            0.0,
-            5.0,
-            Int32(2),
-            -90.0,
-            5.0,
-            Int32(2),
             Int32[1, 2, 3],
+            Int32[1, 2],
+            Int32[1, 2],
+            Int32[1],
+            Int32[1],
+            Int32[1, 2, 3, 4],
             Int32[1],
             Int32[1, 2, 3],
             Int32(0),
@@ -155,7 +151,7 @@ include("test_util.jl")
         @testset "strategy & trials untouched" begin
             h5open(status0, "r") do f
                 @test read(f["/strategy/iteration"]) == 0
-                @test read(f["/strategy/nstrike"]) == 72  # input's full grid, untouched by assess
+                @test length(read(f["/strategy/strike_indices"])) == 72  # input's full grid, untouched by assess
                 @test length(read(f["/trials/strike_idx"])) == N_trials
             end
         end

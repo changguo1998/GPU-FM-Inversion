@@ -11,9 +11,10 @@ The previous Grid-based assess refinement strategy is archived under
 ## Exports
 
 | Function | Used by | Role |
-| `generate_trials(strategy::IO.Strategy)` | `preprocess.jl` | Cartesian product of strike × dip × rake × depth × frequency × duration |
-| `default_grid()` | `input.jl` | Return the canonical full-space SDR grid |
-| `budgeted_plan(strategy, budget)` | `preprocess.jl` | Select a deterministic coarse trial set within a budget |
+| `generate_trials(strategy::IO.Strategy)` | `preprocess.jl` | Cartesian product of all 8 index axes in `strategy` |
+| `default_grid()` | legacy / tests | Return the canonical full-space 5° SDR grid (`IO.DEFAULT_GRID`) |
+| `is_periodic_strike(strikes)` | `preprocess.jl` | Return `true` when sorted strike values cover the full 360° circle |
+| `budgeted_plan(strategy, budget; strike_periodic=true)` | `preprocess.jl` | Select a deterministic coarse trial set within a budget |
 | `generate_trials(plan::SearchPlan)` | search planning | Materialize selected global indices as `IO.TrialSet` |
 
 ## Axis expansion

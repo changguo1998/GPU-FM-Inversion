@@ -28,7 +28,9 @@ Config.@objective PolarityP = abs(
 )
 
 Config.freq_bands() = [(0.5, 2.0)]
-Config.depths() = [5.0, 10.0, 15.0]
+Config.locations() = [(0.0, 0.0, 5.0), (0.0, 0.0, 10.0), (0.0, 0.0, 15.0), (0.05, 0.05, 10.0)]
+Config.mt_grid() =
+    (strike = 0:5:355, dip = 0:5:90, rake = -90:5:90, iso = [0.0, 0.2], clvd = [0.0, 0.2])
 Config.durations() = [0.1, 0.2, 0.3]  # Gaussian STF σ (s); synthetic truth is 0.2 s
 
 Config.phase_fields() = Dict("P" => :P_time, "S" => :S_time)

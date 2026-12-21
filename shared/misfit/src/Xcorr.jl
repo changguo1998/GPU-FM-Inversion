@@ -96,7 +96,7 @@ end
 
 """
     process(phases_pt, ptype, stations, picks, station_to_idx,
-            prepro_obs, prepro_gf, depths, band_high, freq_idx, pf)
+            prepro_obs, prepro_gf, location_indices, band_high, freq_idx, pf)
 
 Batch XCorr preprocessing for one phase type / frequency band from Layer 0
 waveforms. Returns a Dict mirroring the HDF5 schema: "channel_id",
@@ -109,8 +109,8 @@ function process(
     picks::Vector{_IO.PhasePick},
     station_to_idx::Dict{String, Int},
     prepro_obs::Dict{String, Vector{Float64}},
-    prepro_gf::Dict,  # Dict{Float64, Dict{String, Matrix{Float64}}}
-    depths::Vector{Float64},
+    prepro_gf::Dict,  # Dict{Int, Dict{String, Matrix{Float64}}}
+    location_indices::Vector{Int},
     band_high::Float64,
     freq_idx::Int,
     pf::Dict{String, Symbol},
@@ -124,12 +124,14 @@ function process(
     obs_win_list = Vector{Vector{Float64}}()
     obs_n2_list = Float64[]
     dog_lag_list = Vector{Matrix{Float64}}()
-    synamp_lag_lists =
-        Dict{Float64, Vector{Array{Float64, 3}}}(d => Vector{Array{Float64, 3}}() for d in depths)
+    synamp_lag_lists = Dict{Int, Vector{Array{Float64, 3}}}(
+        loc_idx => Vector{Array{Float64, 3}}() for loc_idx in location_indices
+    )
 
     # Debug: trimmed GF at lag=0
-    gf_trim_lists =
-        Dict{Float64, Vector{Matrix{Float64}}}(d => Vector{Matrix{Float64}}() for d in depths)
+    gf_trim_lists = Dict{Int, Vector{Matrix{Float64}}}(
+        loc_idx => Vector{Matrix{Float64}}() for loc_idx in location_indices
+    )
     ch_vec = String[]
     sta_vec = Int32[]
 
@@ -161,22 +163,23 @@ function process(
         end
         obs_win = obs_full[start_idx:end_idx]
 
-        # gf full per depth
-        gf_per_depth = Dict{Float64, Matrix{Float64}}()
+        # gf full per location
+        gf_per_loc = Dict{Int, Matrix{Float64}}()
         all_gf_ok = true
-        for depth_val in depths
-            gf_full = get(prepro_gf[depth_val], ch_id, nothing)
+        for loc_idx in location_indices
+            gf_full = get(prepro_gf[loc_idx], ch_id, nothing)
             if gf_full === nothing
                 all_gf_ok = false
                 break
             end
-            gf_per_depth[depth_val] = gf_full
+            gf_per_loc[loc_idx] = gf_full
         end
         !all_gf_ok && continue
 
-        # per-lag reductions at first depth (determines L)
+        # per-lag reductions at first location (determines L)
+        first_loc = location_indices[1]
         obs_n2, synamp_lag0, dog_lag0 = preprocess(
-            gf_per_depth[depths[1]],
+            gf_per_loc[first_loc],
             obs_win,
             dt,
             arrival_sample,
@@ -188,15 +191,15 @@ function process(
         push!(obs_win_list, obs_win)
         push!(obs_n2_list, obs_n2)
         push!(dog_lag_list, dog_lag0)
-        push!(synamp_lag_lists[depths[1]], synamp_lag0)
+        push!(synamp_lag_lists[first_loc], synamp_lag0)
         push!(ch_vec, ch_id)
         push!(sta_vec, Int32(si))
-        gf0 = gf_per_depth[depths[1]][start_idx:end_idx, :]
-        push!(gf_trim_lists[depths[1]], gf0)
+        gf0 = gf_per_loc[first_loc][start_idx:end_idx, :]
+        push!(gf_trim_lists[first_loc], gf0)
 
-        for depth_val in depths[2:end]
-            _, synamp_lag_d, _ = preprocess(
-                gf_per_depth[depth_val],
+        for loc_idx in location_indices[2:end]
+            _, synamp_lag_l, _ = preprocess(
+                gf_per_loc[loc_idx],
                 obs_win,
                 dt,
                 arrival_sample,
@@ -205,9 +208,9 @@ function process(
                 band_high,
                 max_lag_p,
             )
-            push!(synamp_lag_lists[depth_val], synamp_lag_d)
-            gf_d = gf_per_depth[depth_val][start_idx:end_idx, :]
-            push!(gf_trim_lists[depth_val], gf_d)
+            push!(synamp_lag_lists[loc_idx], synamp_lag_l)
+            gf_l = gf_per_loc[loc_idx][start_idx:end_idx, :]
+            push!(gf_trim_lists[loc_idx], gf_l)
         end
     end
 
@@ -218,36 +221,41 @@ function process(
             "station_idx" => Int32[],
             "obs" =>
                 Dict(freq_idx => Dict("obs" => zeros(Float64, 0, 0), "obs_norm2" => Float64[])),
-            "synamp_lag" => Dict(d => Dict(freq_idx => zeros(Float64, 0, 6, 6, 0)) for d in depths),
+            "synamp_lag" => Dict(
+                loc_idx => Dict(freq_idx => zeros(Float64, 0, 6, 6, 0)) for
+                loc_idx in location_indices
+            ),
             "dot_obs_gf_lag" => Dict(freq_idx => zeros(Float64, 0, 6, 0)),
-            "gf" =>
-                Dict(d => Dict(freq_idx => Dict("gf" => zeros(Float64, 0, 6, 0))) for d in depths),
+            "gf" => Dict(
+                loc_idx => Dict(freq_idx => Dict("gf" => zeros(Float64, 0, 6, 0))) for
+                loc_idx in location_indices
+            ),
         )
     end
 
-    L = size(synamp_lag_lists[depths[1]][1], 3)
+    L = size(synamp_lag_lists[location_indices[1]][1], 3)
     nt_win = length(obs_win_list[1])
 
     # Pass 2: pre-allocate and fill
     obs_mat = zeros(Float64, n_entries, nt_win)
     obs_n2_vec = zeros(Float64, n_entries)
     dog_lag_arr = zeros(Float64, n_entries, 6, L)
-    synamp_lag_arr = Dict{Float64, Array{Float64, 4}}()
-    for d in depths
-        synamp_lag_arr[d] = zeros(Float64, n_entries, 6, 6, L)
+    synamp_lag_arr = Dict{Int, Array{Float64, 4}}()
+    for loc_idx in location_indices
+        synamp_lag_arr[loc_idx] = zeros(Float64, n_entries, 6, 6, L)
     end
-    gf_trim_arr = Dict{Float64, Array{Float64, 3}}()
-    for d in depths
-        gf_trim_arr[d] = zeros(Float64, n_entries, 6, nt_win)
+    gf_trim_arr = Dict{Int, Array{Float64, 3}}()
+    for loc_idx in location_indices
+        gf_trim_arr[loc_idx] = zeros(Float64, n_entries, 6, nt_win)
     end
 
     for i in 1:n_entries
         obs_mat[i, :] = obs_win_list[i]
         obs_n2_vec[i] = obs_n2_list[i]
         dog_lag_arr[i, :, :] = dog_lag_list[i]
-        for d in depths
-            synamp_lag_arr[d][i, :, :, :] = synamp_lag_lists[d][i]
-            gf_trim_arr[d][i, :, :] = gf_trim_lists[d][i]'
+        for loc_idx in location_indices
+            synamp_lag_arr[loc_idx][i, :, :, :] = synamp_lag_lists[loc_idx][i]
+            gf_trim_arr[loc_idx][i, :, :] = gf_trim_lists[loc_idx][i]'
         end
     end
 
@@ -255,8 +263,13 @@ function process(
         "channel_id" => ch_vec,
         "station_idx" => sta_vec,
         "obs" => Dict(freq_idx => Dict("obs" => obs_mat, "obs_norm2" => obs_n2_vec)),
-        "synamp_lag" => Dict(d => Dict(freq_idx => synamp_lag_arr[d]) for d in depths),
+        "synamp_lag" => Dict(
+            loc_idx => Dict(freq_idx => synamp_lag_arr[loc_idx]) for loc_idx in location_indices
+        ),
         "dot_obs_gf_lag" => Dict(freq_idx => dog_lag_arr),
-        "gf" => Dict(d => Dict(freq_idx => Dict("gf" => gf_trim_arr[d])) for d in depths),
+        "gf" => Dict(
+            loc_idx => Dict(freq_idx => Dict("gf" => gf_trim_arr[loc_idx])) for
+            loc_idx in location_indices
+        ),
     )
 end

@@ -27,9 +27,9 @@ Files located via `ENV["DATA_DIR"]` (exported by driver.sh): `database.h5`,
 
 | Group | Contents |
 |------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------|
-| `/solution` | strike, dip, rake, depth, duration (Gaussian σ in s), freq_idx/duration_idx, moment_tensor [6], misfit |
-| `/uncertainty` | strike/dip/rake std over the best neighborhood (misfit ≤ 1.05×best), depth_range [min,max], freq_test_misfit_curve (NaN, unimplemented) |
-| `/per_phase` | phase_id, station_id, phase_type, misfit_per_module [N_modules × N_phases], selected, cross_correlation (== intermediates cc_max at best trial) |
+| `/solution` | strike, dip, rake, iso, clvd, latitude, longitude, depth, location_idx, origin_time, origin_time_shift, duration (Gaussian σ in s), freq_idx/duration_idx, moment_tensor [6], misfit |
+| `/uncertainty` | strike/dip/rake/iso/clvd std over the best neighborhood (misfit ≤ 1.05×best), latitude/longitude/depth_range [min,max], origin_time_std, freq_test_misfit_curve (NaN, unimplemented) |
+| `/per_phase` | phase_id, station_id, phase_type, misfit_per_module [N_modules × N_phases], selected, cross_correlation, time_shift (signed `best_lag * dt` s at best trial) |
 | `/per_station_summary` | station_id, n_phases, mean_cross_correlation, misfit_per_module, hierarchical misfit_total |
 | `/summary` | total_iterations, total_trials, convergence_reason |
 
@@ -54,5 +54,4 @@ Waveforms, Green's functions, and other large intermediate arrays are omitted.
 
 - HDF5.jl reads the C++ C-order `cc_max` as `[N_trials × N_phases]`; the
   per-phase cross-correlation column is taken as the best-trial row.
-- Baseline (2026-09-21): best = (210, 30, 90) @ 10 km, σ=0.2 s,
-  misfit ≈ 2.06561e-3；该解与真值 (30, 60, 90) 的 moment tensor 相同。
+- Baseline (2026-12-21): 2,429,568 trials, best = `(lat=0.0, lon=0.0, depth=10.0 km, loc_idx=2), iso=0.0, clvd=0.0, σ=0.2 s, origin_time_shift=0.0 s`, misfit ≈ `2.06253e-3`；moment tensor 与真值 `(30, 60, 90, 0, 0)` 相同。

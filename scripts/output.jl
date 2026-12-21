@@ -13,6 +13,7 @@
 # Usage:
 #   DATA_DIR=<dir> julia scripts/output.jl
 
+using Dates
 using HDF5
 using Statistics
 using TOML
@@ -37,11 +38,16 @@ trials = IO.read_trials(status_path)
 misfits = IO.read_misfits(status_path)  # Dict{Symbol, Matrix{Float64}} [entries × trials]
 modules = sort(collect(keys(misfits)))
 cfg = IO.read_config(db_path)
+event = IO.read_event(db_path)
 # Physical axis values live only in /paraspace; trials carry indices.
 _ps = IO.read_paraspace(db_path)
 paraspace_strike = Float64.(_ps["strike"])
 paraspace_dip = Float64.(_ps["dip"])
 paraspace_rake = Float64.(_ps["rake"])
+paraspace_iso = Float64.(_ps["iso"])
+paraspace_clvd = Float64.(_ps["clvd"])
+paraspace_lat = Float64.(_ps["latitude"])
+paraspace_lon = Float64.(_ps["longitude"])
 paraspace_depth = Float64.(_ps["depth"])
 paraspace_duration = Float64.(_ps["duration"])
 
@@ -57,22 +63,31 @@ best = (
     strike = paraspace_strike[trials.strike_idx[best_idx]],
     dip = paraspace_dip[trials.dip_idx[best_idx]],
     rake = paraspace_rake[trials.rake_idx[best_idx]],
-    depth = paraspace_depth[trials.depth_idx[best_idx]],
-    depth_idx = trials.depth_idx[best_idx],
+    iso = paraspace_iso[trials.iso_idx[best_idx]],
+    clvd = paraspace_clvd[trials.clvd_idx[best_idx]],
+    latitude = paraspace_lat[trials.location_idx[best_idx]],
+    longitude = paraspace_lon[trials.location_idx[best_idx]],
+    depth = paraspace_depth[trials.location_idx[best_idx]],
+    location_idx = trials.location_idx[best_idx],
     freq_idx = trials.freq_idx[best_idx],
     duration = paraspace_duration[trials.duration_idx[best_idx]],
     duration_idx = trials.duration_idx[best_idx],
     misfit = total[best_idx],
 )
-@info "best trial #$best_idx: SDR=$(best.strike),$(best.dip),$(best.rake) depth=$(best.depth) km, duration=$(best.duration) s, misfit=$(best.misfit)"
+@info "best trial #$best_idx: SDR=$(best.strike),$(best.dip),$(best.rake) iso=$(best.iso) clvd=$(best.clvd) loc=($(best.latitude),$(best.longitude),$(best.depth) km) duration=$(best.duration) s misfit=$(best.misfit)"
 
-# === 3. solution ===
-mt = MT.sdr_to_mt(best.strike, best.dip, best.rake)
+# === 3. solution (origin time derived below from best_lag) ===
+mt = MT.sdr_to_mt(best.strike, best.dip, best.rake, best.iso, best.clvd)
 solution = Dict{String, Any}(
     "strike" => best.strike,
     "dip" => best.dip,
     "rake" => best.rake,
+    "iso" => best.iso,
+    "clvd" => best.clvd,
+    "latitude" => best.latitude,
+    "longitude" => best.longitude,
     "depth" => best.depth,
+    "location_idx" => Float64(best.location_idx),
     "freq_idx" => Float64(best.freq_idx),
     "duration" => best.duration,
     "duration_idx" => Float64(best.duration_idx),
@@ -80,7 +95,7 @@ solution = Dict{String, Any}(
     "misfit" => best.misfit,
 )
 
-# === 4. Uncertainty: SDR standard deviation in the best neighborhood ===
+# === 4. Uncertainty: parameter spread in the best neighborhood ===
 thr = best.misfit * 1.05
 nb = findall(total .<= thr)
 nb2 = length(nb) >= 2 ? nb : [best_idx]
@@ -88,9 +103,19 @@ uncertainty = Dict{String, Any}(
     "strike_std" => std(paraspace_strike[trials.strike_idx[nb2]]),
     "dip_std" => std(paraspace_dip[trials.dip_idx[nb2]]),
     "rake_std" => std(paraspace_rake[trials.rake_idx[nb2]]),
+    "iso_std" => std(paraspace_iso[trials.iso_idx[nb2]]),
+    "clvd_std" => std(paraspace_clvd[trials.clvd_idx[nb2]]),
+    "latitude_range" => [
+        minimum(paraspace_lat[li] for li in trials.location_idx[nb2]),
+        maximum(paraspace_lat[li] for li in trials.location_idx[nb2]),
+    ],
+    "longitude_range" => [
+        minimum(paraspace_lon[li] for li in trials.location_idx[nb2]),
+        maximum(paraspace_lon[li] for li in trials.location_idx[nb2]),
+    ],
     "depth_range" => [
-        minimum(paraspace_depth[di] for di in trials.depth_idx[nb2]),
-        maximum(paraspace_depth[di] for di in trials.depth_idx[nb2]),
+        minimum(paraspace_depth[li] for li in trials.location_idx[nb2]),
+        maximum(paraspace_depth[li] for li in trials.location_idx[nb2]),
     ],
     "freq_test_misfit_curve" => fill(NaN, 1, 1),
 )
@@ -169,26 +194,46 @@ for (ri, m) in enumerate(modules)
     end
 end
 
-# Cross-correlation: read XcorrP/S cc_max at the best trial.
-function read_cc_column(key::String, idx::Int)::Vector{Float64}
-    # cc_max is read as [N_trials × N_phases] from C-order output; select one row.
-    return h5open(f -> Float64.(read(f["/intermediates/$key/cc_max"])[idx, :]), status_path, "r")
+# Cross-correlation and signed time shift: read XcorrP/S cc_max & best_lag at best_idx.
+function read_intermediate_row(key::String, field::String, idx::Int)
+    return h5open(f -> read(f["/intermediates/$key/$field"])[idx, :], status_path, "r")
 end
 
 cross_corr = fill(NaN, n_phases)
+time_shift = fill(NaN, n_phases)
 for (mod_name, ptype) in ((:XcorrP, "P"), (:XcorrS, "S"))
     if haskey(misfits, mod_name)
         chs = read_module_field(string(mod_name), "channel_id")
-        col = read_cc_column(string(mod_name), best_idx)
-        # Each cc_max column corresponds to a channel row.
-        if length(col) == length(chs)
+        sta_idxs = Int.(read_module_field(string(mod_name), "station_idx"))
+        cc_col = Float64.(read_intermediate_row(string(mod_name), "cc_max", best_idx))
+        lag_col = Float64.(read_intermediate_row(string(mod_name), "best_lag", best_idx))
+        if length(cc_col) == length(chs) && length(lag_col) == length(chs)
             for (i, c) in enumerate(chs)
                 pi = findfirst(==(string(c, ".", ptype)), phase_ids)
-                pi !== nothing && (cross_corr[pi] = col[i])
+                if pi !== nothing
+                    cross_corr[pi] = cc_col[i]
+                    time_shift[pi] = lag_col[i] * stations[sta_idxs[i]].dt
+                end
             end
         end
     end
 end
+
+# Derive origin time shift from signed phase lags (positive lag = later arrival = later origin).
+valid_shifts = filter(isfinite, time_shift)
+origin_time_shift = isempty(valid_shifts) ? 0.0 : mean(valid_shifts)
+origin_time_std = length(valid_shifts) >= 2 ? std(valid_shifts) : 0.0
+origin_time = if isempty(event.origintime)
+    ""
+else
+    Dates.format(
+        DateTime(event.origintime) + Millisecond(round(Int, origin_time_shift * 1000.0)),
+        dateformat"yyyy-mm-ddTHH:MM:SS.sss",
+    )
+end
+solution["origin_time"] = origin_time
+solution["origin_time_shift"] = origin_time_shift
+uncertainty["origin_time_std"] = origin_time_std
 
 per_phase = Dict{String, Any}(
     "phase_id" => phase_ids,
@@ -197,6 +242,7 @@ per_phase = Dict{String, Any}(
     "misfit_per_module" => misfit_per_module,
     "selected" => ones(Int32, n_phases),
     "cross_correlation" => cross_corr,
+    "time_shift" => time_shift,
 )
 
 # === 6. per_station_summary ===

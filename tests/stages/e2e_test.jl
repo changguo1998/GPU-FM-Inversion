@@ -2,9 +2,9 @@
 #
 # Drives the real `driver.sh` on a fresh synthetic event and asserts the single
 # iteration loop: driver exits 0, converges after one iteration, and `output.h5`
-# recovers the true moment tensor @ 10 km and STF σ=0.2 s. The reported SDR
-# may be either nodal-plane representation. Acceptance gate in AGENTS.md /
-# doc/roadmap.md: the XCorr P+S pipeline must recover the synthetic source.
+# recovers the true moment tensor, 3D location, ISO/CLVD, STF σ, and derived
+# origin time. Also runs a second focused test with shifted epicenter, non-zero
+# ISO/CLVD, and non-zero origin time shift.
 #
 # Usage:
 #   julia --project=. tests/stages/e2e_test.jl
@@ -12,6 +12,7 @@
 using Test
 using HDF5
 using Statistics
+using IO
 
 include("test_util.jl")
 
@@ -55,7 +56,7 @@ include("test_util.jl")
                 @test haskey(f, "/misfits/LagS")
                 @test haskey(f, "/misfits/Psr")
                 @test haskey(f, "/misfits/PolarityP")
-                @test read(f["/trials/N_trials"]) == 455544  # 5° grid × 3 durations
+                @test read(f["/trials/N_trials"]) == 2_429_568  # 5° grid × 2 iso × 2 clvd × 4 loc × 3 dur
 
                 xcorr_p = read(f["/misfits/XcorrP"])
                 xcorr_s = read(f["/misfits/XcorrS"])
@@ -71,24 +72,122 @@ include("test_util.jl")
         @testset "solution recovers true source" begin
             h5open(out_path, "r") do f
                 s = f["/solution"]
+                lat = read(s["latitude"])
+                lon = read(s["longitude"])
                 depth = read(s["depth"])
+                location_idx = read(s["location_idx"])
+                iso = read(s["iso"])
+                clvd = read(s["clvd"])
                 duration = read(s["duration"])
                 duration_idx = read(s["duration_idx"])
+                origin_time_shift = read(s["origin_time_shift"])
+                origin_time = String(read(s["origin_time"]))
                 misfit = read(s["misfit"])
 
                 # True source and auxiliary plane represent the same MT.
                 mt = read(s["moment_tensor"])
-                mt_true = sdr_to_mt(30.0, 60.0, 90.0)
+                mt_true = sdr_to_mt(30.0, 60.0, 90.0, 0.0, 0.0)
                 @test maximum(abs.(mt .- mt_true)) < 1.0e-12
+                @test lat == 0.0
+                @test lon == 0.0
                 @test depth == 10.0
+                @test location_idx == 2
+                @test iso == 0.0
+                @test clvd == 0.0
                 @test duration == 0.2
                 @test duration_idx == 2
-                @test misfit ≈ 0.0020656105281897795 rtol = 1.0e-9
+                @test origin_time_shift == 0.0
+                @test origin_time == "2024-01-01T00:00:00.000"
+                @test misfit ≈ 0.0020625275112775465 rtol = 1.0e-9
 
                 smry = f["/summary"]
-                @test read(smry["total_trials"]) == 455544
+                @test read(smry["total_trials"]) == 2_429_568
                 @test read(smry["total_iterations"]) == 1
             end
+        end
+    end
+end
+
+@testset "non-DC, shifted epicenter, and origin-time recovery" begin
+    mktempdir() do dir
+        make_synthetic(
+            dir;
+            nsta = 6,
+            strike = 30.0,
+            dip = 60.0,
+            rake = 90.0,
+            lat = 0.05,
+            lon = -0.05,
+            depth = 10.0,
+            iso = 0.2,
+            clvd = -0.2,
+            origin_shift = 0.25,
+            stf_sigma = 0.2,
+        )
+        config = write_test_config(dir)
+        cfg = read(config, String)
+        # Omit LagP/LagS so unweighted lag penalties do not trade off against true origin shift.
+        cfg = replace(
+            cfg,
+            "Config.@objective LagP = lagCC(p_observed, p_synthetic; maxlag = 3)\n" => "",
+        )
+        cfg = replace(
+            cfg,
+            "Config.@objective LagS = lagCC(s_observed, s_synthetic; maxlag = 3)\n" => "",
+        )
+        cfg = replace(
+            cfg,
+            r"Config\.locations\(\) = .*" => "Config.locations() = [(0.0, 0.0, 5.0), (0.0, 0.0, 10.0), (0.05, -0.05, 10.0), (0.05, -0.05, 15.0)]",
+        )
+        cfg = replace(
+            cfg,
+            r"Config\.mt_grid\(\) =[\s\S]*?\)\n?" => "Config.mt_grid() = (strike = 25:5:35, dip = 55:5:65, rake = 80:5:90, iso = [-0.2, 0.0, 0.2], clvd = [-0.2, 0.0, 0.2])\n",
+        )
+        cfg = replace(cfg, r"Config\.durations\(\) = .*" => "Config.durations() = [0.2]")
+        write(config, cfg)
+
+        @test run_stage_script(joinpath("scripts", "input.jl"), [config]).ok
+        db = joinpath(dir, "database.h5")
+        status_dir = joinpath(dir, "status")
+        mkpath(status_dir)
+        status0 = joinpath(status_dir, "status_0.h5")
+        mv(joinpath(dir, "status_0.h5"), status0)
+
+        @test run_stage_script(
+            joinpath("scripts", "preprocess.jl"),
+            String[];
+            env = Dict("DATA_DIR" => dir),
+        ).ok
+        @test h5open(f -> read(f["/trials/N_trials"]), status0, "r") == 972
+
+        @test run_forward(db, status0).ok
+        @test run_stage_script(
+            joinpath("scripts", "assess.jl"),
+            [db, status0];
+            env = Dict("DATA_DIR" => dir),
+        ).ok
+        @test run_stage_script(
+            joinpath("scripts", "output.jl"),
+            String[];
+            env = Dict("DATA_DIR" => dir),
+        ).ok
+        @test run_stage_script(
+            joinpath("scripts", "report.jl"),
+            String[];
+            env = Dict("DATA_DIR" => dir),
+        ).ok
+
+        h5open(joinpath(dir, "output.h5"), "r") do f
+            s = f["/solution"]
+            @test read(s["latitude"]) ≈ 0.05
+            @test read(s["longitude"]) ≈ -0.05
+            @test read(s["depth"]) ≈ 10.0
+            @test read(s["location_idx"]) == 3
+            @test read(s["iso"]) ≈ 0.2
+            @test read(s["clvd"]) ≈ -0.2
+            @test read(s["moment_tensor"]) ≈ sdr_to_mt(30.0, 60.0, 90.0, 0.2, -0.2) atol = 1.0e-12
+            @test read(s["origin_time_shift"]) ≈ 0.25 atol = 0.01
+            @test String(read(s["origin_time"])) == "2024-01-01T00:00:00.250"
         end
     end
 end

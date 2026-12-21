@@ -20,10 +20,13 @@ The input is `<dir>/result.toml`; the output is `<dir>/report.md`. The normal
 ## Report sections
 
 - Summary: iteration/trial counts and convergence reason.
-- Best-fit solution: SDR, depth, duration, frequency/duration indices, and
+- Best-fit solution: SDR, ISO/CLVD, latitude/longitude/depth/location_idx,
+  derived origin time and shift, duration, frequency/duration indices, and
   moment tensor.
-- Uncertainty: available SDR/depth statistics and frequency test curve.
-- Phase quality: cross-correlation and per-module misfit by phase.
+- Uncertainty: available SDR/ISO/CLVD/location/origin-time statistics and
+  frequency test curve.
+- Phase quality: cross-correlation, signed time shift (s), and per-module misfit
+  by phase.
 - Station summary: phase count, mean cross-correlation, raw per-module misfit,
   and total misfit.
 

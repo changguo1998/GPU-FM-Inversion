@@ -5,7 +5,7 @@
 Runs once per iteration in the main pipeline loop (preprocess → forward → assess).
 Reads the current strategy from `status_N.h5`, plans a deterministic set of trial
 parameters within the configured budget, and generates their Cartesian product of per-axis **indices**
-(strike × dip × rake × depth × freq × duration — all 1-based indices into `/paraspace`),
+(strike × dip × rake × iso × clvd × location × freq × duration — all 1-based indices into `/paraspace`),
 and writes them into `/trials` in the same `status_N.h5`. The forward stage
 then reads `/trials` and resolves physical values from `/paraspace`.
 
@@ -35,21 +35,21 @@ driver exposes this as `--trial-budget <N>`.
 
 | Dataset | Type | Shape | Description |
 |--------------------|---------|--------|-------------------------------------|
-| `strike0` | Float64 | scalar | Strike start (deg) |
-| `dstrike` | Float64 | scalar | Strike step (deg) |
-| `nstrike` | Int32 | scalar | Number of strike values (0 = fixed) |
-| `dip0` | Float64 | scalar | Dip start (deg) |
-| `ddip` | Float64 | scalar | Dip step (deg) |
-| `ndip` | Int32 | scalar | Number of dip values (0 = fixed) |
-| `rake0` | Float64 | scalar | Rake start (deg) |
-| `drake` | Float64 | scalar | Rake step (deg) |
-| `nrake` | Int32 | scalar | Number of rake values (0 = fixed) |
-| `depth_indices` | Int32 | `[n]` | Depth indices to search |
+| `strike_indices` | Int32 | `[n]` | Strike indices to search |
+| `dip_indices` | Int32 | `[n]` | Dip indices to search |
+| `rake_indices` | Int32 | `[n]` | Rake indices to search |
+| `iso_indices` | Int32 | `[n]` | ISO indices to search |
+| `clvd_indices` | Int32 | `[n]` | CLVD indices to search |
+| `location_indices` | Int32 | `[n]` | 3D location indices to search |
 | `freq_indices` | Int32 | `[n]` | Freq band indices to search |
 | `duration_indices` | Int32 | `[n]` | STF duration indices to search |
 | `iteration` | Int32 | scalar | Iteration number |
 
-No database.h5 read: physical axis values are not needed at this stage.
+When `database.h5` is present in `DATA_DIR`, `preprocess.jl` reads
+`/paraspace/strike` for the selected `strike_indices` and checks
+`Search.is_periodic_strike(...)` so partial strike arcs are sampled as ordered
+axes (with both endpoints) rather than wrapped modulo 360°; otherwise it
+defaults to `strike_periodic = true`.
 
 ## Outputs
 
@@ -60,7 +60,9 @@ No database.h5 read: physical axis values are not needed at this stage.
 | `strike_idx` | Int32 | `[N_trials]` | Strike axis index into `/paraspace/strike` (1-based) |
 | `dip_idx` | Int32 | `[N_trials]` | Dip axis index into `/paraspace/dip` (1-based) |
 | `rake_idx` | Int32 | `[N_trials]` | Rake axis index into `/paraspace/rake` (1-based) |
-| `depth_idx` | Int32 | `[N_trials]` | Depth index into `/paraspace/depth` (1-based) |
+| `iso_idx` | Int32 | `[N_trials]` | ISO index into `/paraspace/iso` (1-based) |
+| `clvd_idx` | Int32 | `[N_trials]` | CLVD index into `/paraspace/clvd` (1-based) |
+| `location_idx` | Int32 | `[N_trials]` | 3D location index into `/paraspace/{latitude,longitude,depth}` (1-based) |
 | `freq_idx` | Int32 | `[N_trials]` | Frequency band index (1-based) |
 | `duration_idx` | Int32 | `[N_trials]` | STF duration index (1-based) |
 | `N_trials` | Int32 | scalar | Trial count |
@@ -94,7 +96,7 @@ Flat, straight-line script — no `main()` wrapper. Runs top-down when executed.
 
 - Does NOT modify `/strategy` (assess.jl writes the next strategy).
 - Does NOT read or write `/intermediates` or `/misfits`（forward/assess 分别负责）。
-- Does NOT read `/paraspace` or `database.h5` at all.
+- Does NOT write `database.h5` (only optionally reads `/paraspace/strike` for periodicity detection).
 - Does NOT compute misfits or apply weights.
 - Does NOT prompt the operator (assess.jl handles interaction).
 - Does NOT create `status_N.h5` — the file must already exist with `/strategy`;
@@ -104,9 +106,9 @@ Flat, straight-line script — no `main()` wrapper. Runs top-down when executed.
 
 - Legacy `GridStrategy`/`Grid.TrialSet` duplicates were removed (2026-08-07): `Search.generate_trials`
   consumes the full `IO.Strategy` and returns `IO.TrialSet` directly — no conversion step.
-- Trials are all-indices: `TrialSet` carries `strike_idx/dip_idx/rake_idx/depth_idx/freq_idx/duration_idx`; physical values stay in `/paraspace`.
+- Trials are all-indices: `TrialSet` carries `strike_idx/dip_idx/rake_idx/iso_idx/clvd_idx/location_idx/freq_idx/duration_idx`; physical values stay in `/paraspace`.
 - Stage scripts take no CLI arguments; driver.sh exports `DATA_DIR` to locate data files.
-- All indices (`depth_indices`, `freq_indices`, `duration_indices`, `station_idx`,
+- All indices (`iso_indices`, `clvd_indices`, `location_indices`, `freq_indices`, `duration_indices`, `station_idx`,
   trial axis indices) are 1-based. See Index Convention in `doc/schema.md`.
 
 ### 1-based index convention

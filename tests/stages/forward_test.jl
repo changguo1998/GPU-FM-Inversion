@@ -167,18 +167,14 @@ end
         status0 = joinpath(status_dir, "status_0.h5")
         mv(joinpath(dir, "status_0.h5"), status0)
 
-        # ── Small trial set: 3×2×2 SDR × 3 depths × 1 freq × 3 durations = 108 ──
+        # ── Small trial set: 2×2×2 SDR × 2 iso × 2 clvd × 4 locations × 1 freq × 3 durations = 384 ──
         strat = IO.Strategy(
-            0.0,
-            5.0,
-            Int32(3),
-            0.0,
-            5.0,
-            Int32(2),
-            -90.0,
-            5.0,
-            Int32(2),
-            Int32[1, 2, 3],
+            Int32[1, 2],
+            Int32[1, 2],
+            Int32[1, 2],
+            Int32[1, 2],
+            Int32[1, 2],
+            Int32[1, 2, 3, 4],
             Int32[1],
             Int32[1, 2, 3],
             Int32(0),
@@ -190,13 +186,15 @@ end
             generated_trials.strike_idx[order],
             generated_trials.dip_idx[order],
             generated_trials.rake_idx[order],
-            generated_trials.depth_idx[order],
+            generated_trials.iso_idx[order],
+            generated_trials.clvd_idx[order],
+            generated_trials.location_idx[order],
             generated_trials.freq_idx[order],
             generated_trials.duration_idx[order],
         )
         IO.write_trials(status0, trials)
         N_trials = length(trials.strike_idx)
-        @test N_trials == 108
+        @test N_trials == 384
         status_template = joinpath(status_dir, "status_template.h5")
         cp(status0, status_template)
 
@@ -225,8 +223,8 @@ end
                 key => (
                     obs = read(f["/$key/obs/1/obs"]),
                     gfs = Dict(
-                        (dep, duration) => read(f["/$key/gf/$dep/1/$duration/gf"]) for
-                        dep in 1:3 for duration in 1:3
+                        (loc, duration) => read(f["/$key/gf/$loc/1/$duration/gf"]) for
+                        loc in 1:4 for duration in 1:3
                     ),
                     obs_norm2 = read(f["/$key/obs/1/obs_norm2"]),
                 ) for key in ("XcorrP", "XcorrS")
@@ -234,6 +232,8 @@ end
             global _STRIKE = read(f["/paraspace/strike"])
             global _DIP = read(f["/paraspace/dip"])
             global _RAKE = read(f["/paraspace/rake"])
+            global _ISO = read(f["/paraspace/iso"])
+            global _CLVD = read(f["/paraspace/clvd"])
             global _NENT = length(_XCORR_INPUTS["XcorrS"].obs_norm2)
         end
 
@@ -243,7 +243,9 @@ end
             global _TS = read(f["/trials/strike_idx"])
             global _TD = read(f["/trials/dip_idx"])
             global _TR = read(f["/trials/rake_idx"])
-            global _TDEP = read(f["/trials/depth_idx"])
+            global _TISO = read(f["/trials/iso_idx"])
+            global _TCLVD = read(f["/trials/clvd_idx"])
+            global _TLOC = read(f["/trials/location_idx"])
             global _TDURATION = read(f["/trials/duration_idx"])
         end
 
@@ -254,14 +256,20 @@ end
             @test all(-150 .<= _LAG .<= 150)
         end
 
-        @testset "reference match (kernel math + MT layout)" begin
+        @testset "reference match (kernel math + MT layout + non-DC + shifted epicenter)" begin
             max_dcc = 0.0
             max_dlag = 0
             xcorr_s = _XCORR_INPUTS["XcorrS"]
             for t in 1:N_trials
-                dep = Int(_TDEP[t])
-                gf3 = xcorr_s.gfs[(dep, Int(_TDURATION[t]))]
-                m = sdr_to_mt(_STRIKE[_TS[t]], _DIP[_TD[t]], _RAKE[_TR[t]])
+                loc = Int(_TLOC[t])
+                gf3 = xcorr_s.gfs[(loc, Int(_TDURATION[t]))]
+                m = sdr_to_mt(
+                    _STRIKE[_TS[t]],
+                    _DIP[_TD[t]],
+                    _RAKE[_TR[t]],
+                    _ISO[_TISO[t]],
+                    _CLVD[_TCLVD[t]],
+                )
                 for ph in 1:_NENT
                     rb, rl = reference_cc(
                         vec(xcorr_s.obs[ph, :]),
@@ -309,8 +317,14 @@ end
 
                             inputs = _XCORR_INPUTS[key]
                             for t in 1:N_trials
-                                gf = inputs.gfs[(Int(_TDEP[t]), Int(_TDURATION[t]))]
-                                m = sdr_to_mt(_STRIKE[_TS[t]], _DIP[_TD[t]], _RAKE[_TR[t]])
+                                gf = inputs.gfs[(Int(_TLOC[t]), Int(_TDURATION[t]))]
+                                m = sdr_to_mt(
+                                    _STRIKE[_TS[t]],
+                                    _DIP[_TD[t]],
+                                    _RAKE[_TR[t]],
+                                    _ISO[_TISO[t]],
+                                    _CLVD[_TCLVD[t]],
+                                )
                                 for ph in eachindex(inputs.obs_norm2)
                                     rb, rl = reference_cc(
                                         vec(inputs.obs[ph, :]),
@@ -414,14 +428,50 @@ end
 
             bad_index_status = joinpath(dir, "status_bad_index.h5")
             cp(status0, bad_index_status)
-            depth_idx = h5open(bad_index_status, "r") do f
-                read(f["/trials/depth_idx"])
+            location_idx = h5open(bad_index_status, "r") do f
+                read(f["/trials/location_idx"])
             end
-            depth_idx[1] = 0
-            replace_dataset!(bad_index_status, "/trials/depth_idx", depth_idx)
+            location_idx[1] = 0
+            replace_dataset!(bad_index_status, "/trials/location_idx", location_idx)
             bad_index_run = run_forward(db, bad_index_status)
             @test !bad_index_run.ok
-            @test occursin("invalid depth index", bad_index_run.stderr)
+            @test occursin("invalid location index", bad_index_run.stderr)
+
+            bad_iso_idx_status = joinpath(dir, "status_bad_iso_index.h5")
+            cp(status0, bad_iso_idx_status)
+            iso_idx = h5open(bad_iso_idx_status, "r") do f
+                read(f["/trials/iso_idx"])
+            end
+            iso_idx[1] = 9
+            replace_dataset!(bad_iso_idx_status, "/trials/iso_idx", iso_idx)
+            bad_iso_idx_run = run_forward(db, bad_iso_idx_status)
+            @test !bad_iso_idx_run.ok
+            @test occursin("invalid iso index", bad_iso_idx_run.stderr)
+
+            bad_clvd_idx_status = joinpath(dir, "status_bad_clvd_index.h5")
+            cp(status0, bad_clvd_idx_status)
+            clvd_idx = h5open(bad_clvd_idx_status, "r") do f
+                read(f["/trials/clvd_idx"])
+            end
+            clvd_idx[1] = 0
+            replace_dataset!(bad_clvd_idx_status, "/trials/clvd_idx", clvd_idx)
+            bad_clvd_idx_run = run_forward(db, bad_clvd_idx_status)
+            @test !bad_clvd_idx_run.ok
+            @test occursin("invalid clvd index", bad_clvd_idx_run.stderr)
+
+            bad_iso_db = joinpath(dir, "database_bad_iso.h5")
+            cp(db, bad_iso_db)
+            replace_dataset!(bad_iso_db, "/paraspace/iso", [0.0, 1.5])
+            bad_iso_run = run_forward(bad_iso_db, status0)
+            @test !bad_iso_run.ok
+            @test occursin("/paraspace/iso value out of range", bad_iso_run.stderr)
+
+            bad_clvd_db = joinpath(dir, "database_bad_clvd.h5")
+            cp(db, bad_clvd_db)
+            replace_dataset!(bad_clvd_db, "/paraspace/clvd", [0.0, -0.6])
+            bad_clvd_run = run_forward(bad_clvd_db, status0)
+            @test !bad_clvd_run.ok
+            @test occursin("/paraspace/clvd value out of range", bad_clvd_run.stderr)
 
             mismatch_db = joinpath(dir, "database_config_mismatch.h5")
             cp(db, mismatch_db)
@@ -515,16 +565,12 @@ end
         mv(joinpath(dir, "status_0.h5"), status0)
 
         strat = IO.Strategy(
-            0.0,
-            5.0,
-            Int32(3),
-            0.0,
-            5.0,
-            Int32(2),
-            -90.0,
-            5.0,
-            Int32(2),
-            Int32[1, 2, 3],
+            Int32[1, 2],
+            Int32[1, 2],
+            Int32[1, 2],
+            Int32[1, 2],
+            Int32[1, 2],
+            Int32[1, 2, 3, 4],
             Int32[1],
             Int32[1, 2, 3],
             Int32(0),
@@ -538,7 +584,7 @@ end
 
         h5open(db, "r") do f
             global _GFS_CL = Dict(
-                (dep, duration) => read(f["/XcorrS/gf/$dep/1/$duration/gf"]) for dep in 1:3 for
+                (loc, duration) => read(f["/XcorrS/gf/$loc/1/$duration/gf"]) for loc in 1:4 for
                 duration in 1:3
             )
             global _OBS_CL = read(f["/XcorrS/obs/1/obs"])
@@ -546,6 +592,8 @@ end
             global _STRIKE_CL = read(f["/paraspace/strike"])
             global _DIP_CL = read(f["/paraspace/dip"])
             global _RAKE_CL = read(f["/paraspace/rake"])
+            global _ISO_CL = read(f["/paraspace/iso"])
+            global _CLVD_CL = read(f["/paraspace/clvd"])
         end
         h5open(status0, "r") do f
             global _CC_CL = read(f["/intermediates/XcorrS/cc_max"])
@@ -553,7 +601,9 @@ end
             global _TS_CL = read(f["/trials/strike_idx"])
             global _TD_CL = read(f["/trials/dip_idx"])
             global _TR_CL = read(f["/trials/rake_idx"])
-            global _DEP_CL = read(f["/trials/depth_idx"])
+            global _ISO_IDX_CL = read(f["/trials/iso_idx"])
+            global _CLVD_IDX_CL = read(f["/trials/clvd_idx"])
+            global _LOC_CL = read(f["/trials/location_idx"])
             global _DURATION_CL = read(f["/trials/duration_idx"])
         end
 
@@ -565,9 +615,15 @@ end
 
         max_dcc = 0.0
         for t in 1:N_trials
-            dep = Int(_DEP_CL[t])
-            gf3 = _GFS_CL[(dep, Int(_DURATION_CL[t]))]
-            m = sdr_to_mt(_STRIKE_CL[_TS_CL[t]], _DIP_CL[_TD_CL[t]], _RAKE_CL[_TR_CL[t]])
+            loc = Int(_LOC_CL[t])
+            gf3 = _GFS_CL[(loc, Int(_DURATION_CL[t]))]
+            m = sdr_to_mt(
+                _STRIKE_CL[_TS_CL[t]],
+                _DIP_CL[_TD_CL[t]],
+                _RAKE_CL[_TR_CL[t]],
+                _ISO_CL[_ISO_IDX_CL[t]],
+                _CLVD_CL[_CLVD_IDX_CL[t]],
+            )
             for ph in 1:n_ent
                 rb, rl = reference_cc(vec(_OBS_CL[ph, :]), gf3[ph, :, :], m, _OBSN2_CL[ph], 250)
                 @test rb ≈ _CC_CL[t, ph] atol = 1e-9

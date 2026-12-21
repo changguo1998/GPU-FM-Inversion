@@ -27,7 +27,12 @@ const DEFAULT_DT = 0.01
 const DEFAULT_STRIKE = 30.0
 const DEFAULT_DIP = 60.0
 const DEFAULT_RAKE = 90.0
+const DEFAULT_EVENT_LAT = 0.0
+const DEFAULT_EVENT_LON = 0.0
 const DEFAULT_EVENT_DEPTH = 10.0  # km
+const DEFAULT_ISO = 0.0
+const DEFAULT_CLVD = 0.0
+const DEFAULT_ORIGIN_SHIFT = 0.0  # s
 const AMPLITUDE_SCALE = 1.0e6    # A_const
 const DEFAULT_STF_SIGMA = 0.2   # Gaussian source time function σ (seconds), 0 to disable
 const DEFAULT_NOISE_RATIO = 0.01  # noise σ relative to clean direct-P window RMS
@@ -41,6 +46,12 @@ _dt = DEFAULT_DT
 _strike = DEFAULT_STRIKE
 _dip = DEFAULT_DIP
 _rake = DEFAULT_RAKE
+_event_lat = DEFAULT_EVENT_LAT
+_event_lon = DEFAULT_EVENT_LON
+_event_depth = DEFAULT_EVENT_DEPTH
+_iso = DEFAULT_ISO
+_clvd = DEFAULT_CLVD
+_origin_shift = DEFAULT_ORIGIN_SHIFT
 _stf_sigma = DEFAULT_STF_SIGMA
 
 let
@@ -52,6 +63,12 @@ let
     local sk = _strike
     local dp = _dip
     local rk = _rake
+    local elat = _event_lat
+    local elon = _event_lon
+    local edep = _event_depth
+    local iso = _iso
+    local clvd = _clvd
+    local oshift = _origin_shift
     local ssig = _stf_sigma
     while i <= length(ARGS)
         if ARGS[i] == "--nsta"
@@ -72,6 +89,24 @@ let
         elseif ARGS[i] == "--rake"
             rk = parse(Float64, ARGS[i + 1])
             i += 2
+        elseif ARGS[i] == "--lat"
+            elat = parse(Float64, ARGS[i + 1])
+            i += 2
+        elseif ARGS[i] == "--lon"
+            elon = parse(Float64, ARGS[i + 1])
+            i += 2
+        elseif ARGS[i] == "--depth"
+            edep = parse(Float64, ARGS[i + 1])
+            i += 2
+        elseif ARGS[i] == "--iso"
+            iso = parse(Float64, ARGS[i + 1])
+            i += 2
+        elseif ARGS[i] == "--clvd"
+            clvd = parse(Float64, ARGS[i + 1])
+            i += 2
+        elseif ARGS[i] == "--origin-shift"
+            oshift = parse(Float64, ARGS[i + 1])
+            i += 2
         elseif ARGS[i] == "--stf-sigma"
             ssig = parse(Float64, ARGS[i + 1])
             i += 2
@@ -89,6 +124,12 @@ let
     global _strike = sk
     global _dip = dp
     global _rake = rk
+    global _event_lat = elat
+    global _event_lon = elon
+    global _event_depth = edep
+    global _iso = iso
+    global _clvd = clvd
+    global _origin_shift = oshift
     global _stf_sigma = ssig
 end
 
@@ -99,7 +140,12 @@ dt = _dt
 strike = _strike
 dip = _dip
 rake = _rake
-event_depth = DEFAULT_EVENT_DEPTH
+event_lat = _event_lat
+event_lon = _event_lon
+event_depth = _event_depth
+iso = _iso
+clvd = _clvd
+origin_shift = _origin_shift
 stf_sigma = _stf_sigma
 
 mkpath(outdir)
@@ -108,25 +154,54 @@ mkpath(outdir)
 
 Random.seed!(42)
 
-# 1. Source parameters: SDR → MT
+# 1. Source parameters: SDR (+ ISO/CLVD) → MT
 
-function sdr_to_mt(s, d, r)
+function sdr_to_mt(s, d, r, iso = 0.0, clvd = 0.0)
     sd = sind(d)
     cd = cosd(d)
     ss = sind(s)
     cs = cosd(s)
     sr = sind(r)
     cr = cosd(r)
-    Mxx = -(sd * cr * sind(2s) + sind(2d) * sr * ss^2)
-    Myy = sd * cr * sind(2s) - sind(2d) * sr * cs^2
-    Mzz = sind(2d) * sr
-    Mxy = sd * cr * cosd(2s) + 0.5 * sind(2d) * sr * sind(2s)
-    Mxz = -(cd * cr * cs + cosd(2d) * sr * ss)
-    Myz = -(cd * cr * ss - cosd(2d) * sr * cs)
-    return [Mxx, Myy, Mzz, Mxy, Mxz, Myz]
+    dc_xx = -(sd * cr * sind(2s) + sind(2d) * sr * ss^2)
+    dc_yy = sd * cr * sind(2s) - sind(2d) * sr * cs^2
+    dc_zz = sind(2d) * sr
+    dc_xy = sd * cr * cosd(2s) + 0.5 * sind(2d) * sr * sind(2s)
+    dc_xz = -(cd * cr * cs + cosd(2d) * sr * ss)
+    dc_yz = -(cd * cr * ss - cosd(2d) * sr * cs)
+    if iso == 0.0 && clvd == 0.0
+        return [dc_xx, dc_yy, dc_zz, dc_xy, dc_xz, dc_yz]
+    end
+
+    bx = cd * cr * ss - sr * cs
+    by = -cd * cr * cs - sr * ss
+    bz = -sd * cr
+
+    sqrt3 = sqrt(3.0)
+    inv_sqrt3 = 1.0 / sqrt3
+    clvd_xx = (1.0 - 3.0 * bx * bx) * inv_sqrt3
+    clvd_yy = (1.0 - 3.0 * by * by) * inv_sqrt3
+    clvd_zz = (1.0 - 3.0 * bz * bz) * inv_sqrt3
+    clvd_xy = -sqrt3 * bx * by
+    clvd_xz = -sqrt3 * bx * bz
+    clvd_yz = -sqrt3 * by * bz
+
+    w_dev = sqrt(max(0.0, 1.0 - iso * iso))
+    w_dc = w_dev * sqrt(max(0.0, 1.0 - clvd * clvd))
+    w_clvd = w_dev * clvd
+    w_iso = iso * sqrt(2.0 / 3.0)
+
+    return [
+        w_dc * dc_xx + w_clvd * clvd_xx + w_iso,
+        w_dc * dc_yy + w_clvd * clvd_yy + w_iso,
+        w_dc * dc_zz + w_clvd * clvd_zz + w_iso,
+        w_dc * dc_xy + w_clvd * clvd_xy,
+        w_dc * dc_xz + w_clvd * clvd_xz,
+        w_dc * dc_yz + w_clvd * clvd_yz,
+    ]
 end
 
-mt_true = sdr_to_mt(strike, dip, rake)
+mt_true = sdr_to_mt(strike, dip, rake, iso, clvd)
 norm_mt = sqrt(sum(mt_true .^ 2))
 if norm_mt > 1e-12
     mt_true ./= norm_mt
@@ -188,59 +263,62 @@ ts_ref_sec = Float64[]   # reflected S travel time
 γr_D = Float64[]
 
 for i in 1:n_station
-    # Horizontal distance (great-circle approximation)
-    dlon = deg2rad(lons[i])
-    dlat = deg2rad(lats[i])
-    a = sin(dlat / 2)^2 + cos(deg2rad(lats[i])) * sin(dlon / 2)^2
+    # Horizontal distance (haversine relative to (event_lat, event_lon), matching config.jl)
+    dlat_deg = lats[i] - event_lat
+    dlon_deg = lons[i] - event_lon
+    dlat = deg2rad(dlat_deg)
+    dlon = deg2rad(dlon_deg)
+    a = sin(dlat / 2)^2 + cos(deg2rad(event_lat)) * cos(deg2rad(lats[i])) * sin(dlon / 2)^2
     d_km = 2 * 6371.0 * asin(sqrt(a))
     d_km = max(d_km, 0.001)
     push!(r_km, d_km)
 
-    # Direct wave: hypocentral distance
+    # Direct wave: hypocentral distance + origin shift
     rh_dir = sqrt(d_km^2 + event_depth^2)
-    push!(tp_dir_sec, rh_dir / VP_UPPER)
-    push!(ts_dir_sec, rh_dir / VS_UPPER)
+    push!(tp_dir_sec, rh_dir / VP_UPPER + origin_shift)
+    push!(ts_dir_sec, rh_dir / VS_UPPER + origin_shift)
 
-    # Direct wave direction cosines
-    ve = lons[i] * 111.0 * 1000.0
-    vn = lats[i] * 111.0 * 1000.0
+    # Direct wave direction cosines (matching examples/synthetic/config.jl)
+    avg_lat = (event_lat + lats[i]) / 2 * pi / 180
+    ve = dlon_deg * 111.0 * 1000.0 * cos(avg_lat)
+    vn = dlat_deg * 111.0 * 1000.0
     vd = -event_depth * 1000.0
     vnorm = sqrt(ve^2 + vn^2 + vd^2)
-    if vnorm > 0
+    if vnorm < 1.0
+        push!(γd_E, 0.0)
+        push!(γd_N, 0.0)
+        push!(γd_D, -1.0)
+    else
         push!(γd_E, ve / vnorm)
         push!(γd_N, vn / vnorm)
         push!(γd_D, vd / vnorm)
-    else
-        push!(γd_E, 0.0)
-        push!(γd_N, 0.0)
-        push!(γd_D, 1.0)
     end
 
     # Reflected wave: image source at depth (2*INTERFACE_DEPTH - event_depth)
-    z_image = 2 * INTERFACE_DEPTH - event_depth  # 30 km
+    z_image = 2 * INTERFACE_DEPTH - event_depth
     rh_ref = sqrt(d_km^2 + z_image^2)
-    push!(tp_ref_sec, rh_ref / VP_UPPER)
-    push!(ts_ref_sec, rh_ref / VS_UPPER)
+    push!(tp_ref_sec, rh_ref / VP_UPPER + origin_shift)
+    push!(ts_ref_sec, rh_ref / VS_UPPER + origin_shift)
 
     # Reflected wave direction cosines: same horizontal as the direct wave,
     # D = +z_image (image-source convention, positive down)
-    vr_ve = lons[i] * 111.0 * 1000.0
-    vr_vn = lats[i] * 111.0 * 1000.0
+    vr_ve = dlon_deg * 111.0 * 1000.0 * cos(avg_lat)
+    vr_vn = dlat_deg * 111.0 * 1000.0
     vr_vd = z_image * 1000.0  # positive down
     vr_norm = sqrt(vr_ve^2 + vr_vn^2 + vr_vd^2)
-    if vr_norm > 0
-        push!(γr_E, vr_ve / vr_norm)
-        push!(γr_N, vr_vn / vr_norm)
-        push!(γr_D, vr_vd / vr_norm)
-    else
+    if vr_norm < 1.0
         push!(γr_E, 0.0)
         push!(γr_N, 0.0)
         push!(γr_D, 1.0)
+    else
+        push!(γr_E, vr_ve / vr_norm)
+        push!(γr_N, vr_vn / vr_norm)
+        push!(γr_D, vr_vd / vr_norm)
     end
 
-    # Phase picks: use DIRECT P and S times only
-    p_time = origin_dt + Millisecond(round(Int, tp_dir_sec[i] * 1000))
-    s_time = origin_dt + Millisecond(round(Int, ts_dir_sec[i] * 1000))
+    # Phase picks: unshifted theoretical arrivals (so origin_shift shows up as lag = +origin_shift/dt)
+    p_time = origin_dt + Millisecond(round(Int, (tp_dir_sec[i] - origin_shift) * 1000))
+    s_time = origin_dt + Millisecond(round(Int, (ts_dir_sec[i] - origin_shift) * 1000))
     push!(P_times, Dates.format(p_time, "yyyy-mm-ddTHH:MM:SS"))
     push!(S_times, Dates.format(s_time, "yyyy-mm-ddTHH:MM:SS"))
 end
@@ -432,10 +510,12 @@ println("  phases.txt    — phase picks")
 for ch_id in sort(collect(keys(waveforms)))
     println("  $(ch_id).dat  — waveform ($npts samples)")
 end
-println("  SDR  strike=$(strike)  dip=$(dip)  rake=$(rake)")
+println("  SDR  strike=$(strike)  dip=$(dip)  rake=$(rake)  iso=$(iso)  clvd=$(clvd)")
 mt_str = join(round.(mt_true, digits = 4), ", ")
 println("  MT   [$mt_str]")
-println("  event  depth=$(event_depth) km  at origin")
+println(
+    "  event  lat=$(event_lat)  lon=$(event_lon)  depth=$(event_depth) km  origin_shift=$(origin_shift) s",
+)
 println(
     "  velocity model: upper(0–20 km) vp=$(VP_UPPER) vs=$(VS_UPPER), lower vp=$(VP_LOWER) vs=$(VS_LOWER)",
 )

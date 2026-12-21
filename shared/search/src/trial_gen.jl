@@ -24,58 +24,61 @@ end
 
 """generate_trials(strategy) -> H5IO.TrialSet
 
-Cartesian product of varying axes — strike → dip → rake → depth → freq → duration.
-Depth/freq/duration use the strategy's index subsets. Trials carry index-only fields
+Cartesian product of varying axes — strike → dip → rake → iso → clvd → location → freq → duration.
+Discrete parameters use the strategy's index subsets. Trials carry index-only fields
 (1-based into `/paraspace`); physical values resolved on forward/output.
 """
 function generate_trials(strategy::H5IO.Strategy)::H5IO.TrialSet
-    # Axis lengths: SDR from grid dims; discrete parameters from strategy indices
-    strike_idxs = Int32.(1:max(Int(strategy.nstrike), 1))
-    dip_idxs = Int32.(1:max(Int(strategy.ndip), 1))
-    rake_idxs = Int32.(1:max(Int(strategy.nrake), 1))
+    # All 8 axes use strategy's 1-based global index subsets
+    strike_idxs = isempty(strategy.strike_indices) ? Int32[1] : strategy.strike_indices
+    dip_idxs = isempty(strategy.dip_indices) ? Int32[1] : strategy.dip_indices
+    rake_idxs = isempty(strategy.rake_indices) ? Int32[1] : strategy.rake_indices
 
-    if isempty(strategy.depth_indices)
-        depth_idxs = Int32[1]
-    else
-        depth_idxs = strategy.depth_indices
-    end
+    iso_idxs = isempty(strategy.iso_indices) ? Int32[1] : strategy.iso_indices
+    clvd_idxs = isempty(strategy.clvd_indices) ? Int32[1] : strategy.clvd_indices
+    location_idxs = isempty(strategy.location_indices) ? Int32[1] : strategy.location_indices
+    freq_idxs = isempty(strategy.freq_indices) ? Int32[1] : strategy.freq_indices
+    duration_idxs = isempty(strategy.duration_indices) ? Int32[1] : strategy.duration_indices
 
-    if isempty(strategy.freq_indices)
-        freq_idxs = Int32[1]
-    else
-        freq_idxs = strategy.freq_indices
-    end
-
-    if isempty(strategy.duration_indices)
-        duration_idxs = Int32[1]
-    else
-        duration_idxs = strategy.duration_indices
-    end
-
-    return _generate_trials(strike_idxs, dip_idxs, rake_idxs, depth_idxs, freq_idxs, duration_idxs)
+    return _generate_trials(
+        strike_idxs,
+        dip_idxs,
+        rake_idxs,
+        iso_idxs,
+        clvd_idxs,
+        location_idxs,
+        freq_idxs,
+        duration_idxs,
+    )
 end
 
 function _generate_trials(
     strike_idxs::Vector{Int32},
     dip_idxs::Vector{Int32},
     rake_idxs::Vector{Int32},
-    depth_idxs::Vector{Int32},
+    iso_idxs::Vector{Int32},
+    clvd_idxs::Vector{Int32},
+    location_idxs::Vector{Int32},
     freq_idxs::Vector{Int32},
     duration_idxs::Vector{Int32},
 )::H5IO.TrialSet
     n_strikes = length(strike_idxs)
     n_dips = length(dip_idxs)
     n_rakes = length(rake_idxs)
-    n_depths = length(depth_idxs)
+    n_isos = length(iso_idxs)
+    n_clvds = length(clvd_idxs)
+    n_locations = length(location_idxs)
     n_freqs = length(freq_idxs)
     n_durations = length(duration_idxs)
 
-    n_trials = n_strikes * n_dips * n_rakes * n_depths * n_freqs * n_durations
+    n_trials = n_strikes * n_dips * n_rakes * n_isos * n_clvds * n_locations * n_freqs * n_durations
 
     strikes_out = Vector{Int32}(undef, n_trials)
     dips_out = Vector{Int32}(undef, n_trials)
     rakes_out = Vector{Int32}(undef, n_trials)
-    depth_idx_out = Vector{Int32}(undef, n_trials)
+    iso_idx_out = Vector{Int32}(undef, n_trials)
+    clvd_idx_out = Vector{Int32}(undef, n_trials)
+    location_idx_out = Vector{Int32}(undef, n_trials)
     freq_idx_out = Vector{Int32}(undef, n_trials)
     duration_idx_out = Vector{Int32}(undef, n_trials)
 
@@ -83,16 +86,22 @@ function _generate_trials(
     for s in strike_idxs
         for d in dip_idxs
             for r in rake_idxs
-                for didx in depth_idxs
-                    for fidx in freq_idxs
-                        for duidx in duration_idxs
-                            strikes_out[idx] = s
-                            dips_out[idx] = d
-                            rakes_out[idx] = r
-                            depth_idx_out[idx] = didx
-                            freq_idx_out[idx] = fidx
-                            duration_idx_out[idx] = duidx
-                            idx += 1
+                for iidx in iso_idxs
+                    for cidx in clvd_idxs
+                        for lidx in location_idxs
+                            for fidx in freq_idxs
+                                for duidx in duration_idxs
+                                    strikes_out[idx] = s
+                                    dips_out[idx] = d
+                                    rakes_out[idx] = r
+                                    iso_idx_out[idx] = iidx
+                                    clvd_idx_out[idx] = cidx
+                                    location_idx_out[idx] = lidx
+                                    freq_idx_out[idx] = fidx
+                                    duration_idx_out[idx] = duidx
+                                    idx += 1
+                                end
+                            end
                         end
                     end
                 end
@@ -104,7 +113,9 @@ function _generate_trials(
         strikes_out,
         dips_out,
         rakes_out,
-        depth_idx_out,
+        iso_idx_out,
+        clvd_idx_out,
+        location_idx_out,
         freq_idx_out,
         duration_idx_out,
     )

@@ -55,16 +55,12 @@ function make_synthetic_status()
 
     # ---- Strategy ----
     strategy = IO.Strategy(
-        0.0,
-        Int32(71),
-        5.0,      # not used below; see SDR round-trip test
-        0.0,
-        Int32(19),
-        5.0,
-        -90.0,
-        Int32(37),
-        5.0,
-        Int32[1, 2, 3],           # depth_indices
+        Int32.(1:72),             # strike_indices
+        Int32.(1:19),             # dip_indices
+        Int32.(1:37),             # rake_indices
+        Int32[1, 2],              # iso_indices
+        Int32[1, 2],              # clvd_indices
+        Int32[1, 2, 3],           # location_indices
         Int32[1],                 # freq_indices
         Int32[1, 2, 3],           # duration_indices
         Int32(3),                 # iteration
@@ -75,7 +71,9 @@ function make_synthetic_status()
         Int32.(1:11),               # strike_idx
         fill(Int32(2), 11),         # dip_idx
         Int32.(1:11),               # rake_idx
-        Int32.(1:11),               # depth_idx
+        Int32[mod1(i, 2) for i in 1:11],  # iso_idx
+        Int32[mod1(i + 1, 2) for i in 1:11],  # clvd_idx
+        Int32.(1:11),               # location_idx
         fill(Int32(1), 11),         # freq_idx
         Int32[mod1(i, 3) for i in 1:11],  # duration_idx
     )
@@ -134,9 +132,10 @@ function make_synthetic_database()
     channel_data = Dict(ch_id => rand(100))
 
     gf_data = Dict(
-        5.0 => Dict(ch_id => rand(100, 6)),
-        10.0 => Dict(ch_id => rand(100, 6)),
-        15.0 => Dict(ch_id => rand(100, 6)),
+        1 => Dict(ch_id => rand(100, 6)),
+        2 => Dict(ch_id => rand(100, 6)),
+        3 => Dict(ch_id => rand(100, 6)),
+        4 => Dict(ch_id => rand(100, 6)),
     )
 
 
@@ -164,7 +163,11 @@ function make_synthetic_database()
         "strike" => collect(0.0:5.0:355.0),
         "dip" => collect(0.0:5.0:90.0),
         "rake" => collect(-90.0:5.0:90.0),
-        "depth" => [5.0, 10.0, 15.0],
+        "iso" => [0.0, 0.2],
+        "clvd" => [0.0, -0.2],
+        "latitude" => [32.1, 32.1, 32.1, 32.2],
+        "longitude" => [118.5, 118.5, 118.5, 118.6],
+        "depth" => [5.0, 10.0, 15.0, 10.0],
         "frequency" => [0.05, 0.1, 0.5, 1.0],
         "duration" => [0.1, 0.2, 0.3],
     )
@@ -175,31 +178,26 @@ function make_synthetic_database()
         obs = Dict("1" => rand(1, 80)),
         obs_norm2 = Dict("1" => [1.0]),
         gf = Dict(
-            d => Dict("1" => Dict(string(du) => rand(1, 6, 80) for du in 1:3)) for
-            d in (5.0, 10.0, 15.0)
+            loc => Dict("1" => Dict(string(du) => rand(1, 6, 80) for du in 1:3)) for loc in 1:4
         ),
         synamp = Dict(
-            d => Dict("1" => Dict(string(du) => rand(6, 6, 1) for du in 1:3)) for
-            d in (5.0, 10.0, 15.0)
+            loc => Dict("1" => Dict(string(du) => rand(6, 6, 1) for du in 1:3)) for loc in 1:4
         ),
     )
     module_data["XcorrS"] = IO.ModuleData(
         obs = Dict("1" => rand(1, 60)),
         obs_norm2 = Dict("1" => [1.0]),
         gf = Dict(
-            d => Dict("1" => Dict(string(du) => rand(1, 6, 60) for du in 1:3)) for
-            d in (5.0, 10.0, 15.0)
+            loc => Dict("1" => Dict(string(du) => rand(1, 6, 60) for du in 1:3)) for loc in 1:4
         ),
         synamp = Dict(
-            d => Dict("1" => Dict(string(du) => rand(6, 6, 1) for du in 1:3)) for
-            d in (5.0, 10.0, 15.0)
+            loc => Dict("1" => Dict(string(du) => rand(6, 6, 1) for du in 1:3)) for loc in 1:4
         ),
     )
     module_data["Polarity"] = IO.ModuleData(
         obs = Dict("1" => reshape(Float64[1.0, -1.0], 2, 1)),
         gf = Dict(
-            d => Dict("1" => Dict(string(du) => rand(2, 6, 50) for du in 1:3)) for
-            d in (5.0, 10.0, 15.0)
+            loc => Dict("1" => Dict(string(du) => rand(2, 6, 50) for du in 1:3)) for loc in 1:4
         ),
     )
     IO.write_database(
@@ -319,9 +317,44 @@ end
 
         # Read strategy
         strat = IO.read_strategy(fn)
-        @test strat.depth_indices == Int32[1, 2, 3]
+        @test strat.strike_indices == Int32.(1:72)
+        @test strat.dip_indices == Int32.(1:19)
+        @test strat.rake_indices == Int32.(1:37)
+        @test strat.iso_indices == Int32[1, 2]
+        @test strat.clvd_indices == Int32[1, 2]
+        @test strat.location_indices == Int32[1, 2, 3]
         @test strat.duration_indices == Int32[1, 2, 3]
         @test strat.iteration == 3
+    end
+
+    @testset "read_strategy legacy fallback" begin
+        fn = tmpfile("test_legacy_strategy.h5")
+        HDF5.h5open(fn, "w") do f
+            gr = HDF5.create_group(f, "strategy")
+            write(gr, "strike0", 0.0)
+            write(gr, "dstrike", 10.0)
+            write(gr, "nstrike", Int32(4))
+            write(gr, "dip0", 0.0)
+            write(gr, "ddip", 15.0)
+            write(gr, "ndip", Int32(3))
+            write(gr, "rake0", -90.0)
+            write(gr, "drake", 45.0)
+            write(gr, "nrake", Int32(5))
+            write(gr, "depth_indices", Int32[2, 4])
+            write(gr, "freq_indices", Int32[1])
+            write(gr, "iteration", Int32(2))
+        end
+        strat = IO.read_strategy(fn)
+        @test strat.strike_indices == Int32[1, 2, 3, 4]
+        @test strat.dip_indices == Int32[1, 2, 3]
+        @test strat.rake_indices == Int32[1, 2, 3, 4, 5]
+        @test strat.iso_indices == Int32[1]
+        @test strat.clvd_indices == Int32[1]
+        @test strat.location_indices == Int32[2, 4]
+        @test strat.freq_indices == Int32[1]
+        @test strat.duration_indices == Int32[1]
+        @test strat.iteration == 2
+        rm(fn; force = true)
     end
 
     @testset "trials round-trip" begin
@@ -331,7 +364,9 @@ end
         @test trials.strike_idx[1] == 1
         @test trials.strike_idx[end] == 11
         @test trials.dip_idx == fill(Int32(2), 11)
-        @test trials.depth_idx isa Vector{Int32}
+        @test trials.iso_idx == Int32[mod1(i, 2) for i in 1:11]
+        @test trials.clvd_idx == Int32[mod1(i + 1, 2) for i in 1:11]
+        @test trials.location_idx isa Vector{Int32}
         @test all(trials.freq_idx .== 1)
         @test trials.duration_idx == Int32[mod1(i, 3) for i in 1:11]
     end
@@ -385,12 +420,19 @@ end
         @test haskey(ps, "rake")
         @test ps["rake"][1] ≈ -90.0
         @test ps["rake"][end] ≈ 90.0
-        @test ps["depth"] ≈ [5.0, 10.0, 15.0]
+        @test ps["iso"] ≈ [0.0, 0.2]
+        @test ps["clvd"] ≈ [0.0, -0.2]
+        @test ps["latitude"] ≈ [32.1, 32.1, 32.1, 32.2]
+        @test ps["longitude"] ≈ [118.5, 118.5, 118.5, 118.6]
+        @test ps["depth"] ≈ [5.0, 10.0, 15.0, 10.0]
         @test ps["frequency"] ≈ [0.05, 0.1, 0.5, 1.0]
         @test ps["duration"] ≈ [0.1, 0.2, 0.3]
         HDF5.h5open(fn, "r") do f
             @test size(read(f["/XcorrP/gf/1/1/2/gf"])) == (1, 6, 80)
             @test size(read(f["/XcorrS/gf/3/1/3/gf"])) == (1, 6, 60)
+            # Duplicate depth 10.0 at distinct epicenters stored separately under /gf/2 and /gf/4.
+            @test haskey(f, "/gf/2/$(ex.ch_id)") && haskey(f, "/gf/4/$(ex.ch_id)")
+            @test read(f["/gf/2/$(ex.ch_id)"]) != read(f["/gf/4/$(ex.ch_id)"])
         end
     end
 
@@ -504,48 +546,48 @@ end
             HDF5.create_group(f, "misfits")
         end
         strat = IO.Strategy(
-            10.0,
-            2.0,
-            Int32(5),
-            20.0,
-            2.0,
-            Int32(5),
-            0.0,
-            2.0,
-            Int32(5),
+            Int32.(1:5),
+            Int32.(2:6),
+            Int32.(1:4),
+            Int32[1],
+            Int32[1],
             Int32[1, 2, 3],
+            Int32[1],
             Int32[1],
             Int32(3),
         )
         # Write first time
         IO.write_strategy(fn, strat)
         r1 = IO.read_strategy(fn)
-        @test r1.depth_indices == Int32[1, 2, 3]
+        @test r1.strike_indices == Int32.(1:5)
+        @test r1.dip_indices == Int32.(2:6)
+        @test r1.rake_indices == Int32.(1:4)
+        @test r1.location_indices == Int32[1, 2, 3]
+        @test r1.iso_indices == Int32[1]
+        @test r1.clvd_indices == Int32[1]
         @test r1.iteration == 3
-        @test r1.strike0 == 10.0 && r1.dstrike == 2.0 && r1.nstrike == 5
-        @test r1.dip0 == 20.0 && r1.ddip == 2.0 && r1.ndip == 5
-        @test r1.rake0 == 0.0 && r1.drake == 2.0 && r1.nrake == 5
         @test r1.freq_indices == Int32[1]
         # Write second time (replacement)
         strat2 = IO.Strategy(
-            30.0,
-            1.0,
-            Int32(3),
-            40.0,
-            1.0,
-            Int32(3),
-            10.0,
-            1.0,
-            Int32(3),
+            Int32.(3:5),
+            Int32.(1:3),
+            Int32.(2:4),
+            Int32[1, 2],
+            Int32[2],
             Int32[3, 4],
+            Int32[1],
             Int32[1],
             Int32(5),
         )
         IO.write_strategy(fn, strat2)
         r2 = IO.read_strategy(fn)
-        @test r2.depth_indices == Int32[3, 4]
+        @test r2.strike_indices == Int32.(3:5)
+        @test r2.dip_indices == Int32.(1:3)
+        @test r2.rake_indices == Int32.(2:4)
+        @test r2.iso_indices == Int32[1, 2]
+        @test r2.clvd_indices == Int32[2]
+        @test r2.location_indices == Int32[3, 4]
         @test r2.iteration == 5
-        @test r2.strike0 == 30.0 && r2.dstrike == 1.0 && r2.nstrike == 3
         rm(fn; force = true)
     end
 

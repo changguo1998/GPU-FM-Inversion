@@ -47,7 +47,11 @@ include("test_util.jl")
                     @test read(ps["strike"]) == collect(0.0:5.0:355.0)
                     @test read(ps["dip"]) == collect(0.0:5.0:90.0)
                     @test read(ps["rake"]) == collect(-90.0:5.0:90.0)
-                    @test read(ps["depth"]) == [5.0, 10.0, 15.0]
+                    @test read(ps["iso"]) == [0.0, 0.2]
+                    @test read(ps["clvd"]) == [0.0, 0.2]
+                    @test read(ps["latitude"]) == [0.0, 0.0, 0.0, 0.05]
+                    @test read(ps["longitude"]) == [0.0, 0.0, 0.0, 0.05]
+                    @test read(ps["depth"]) == [5.0, 10.0, 15.0, 10.0]
                     @test read(ps["frequency"]) == [0.5, 2.0]
                     @test read(ps["duration"]) == [0.1, 0.2, 0.3]
                 end
@@ -91,9 +95,9 @@ include("test_util.jl")
 
                 @testset "/gf" begin
                     gf = f["/gf"]
-                    @test Set(string.(keys(gf))) == Set(["1", "2", "3"])
-                    for d in ("1", "2", "3")
-                        gd = gf[d]
+                    @test Set(string.(keys(gf))) == Set(["1", "2", "3", "4"])
+                    for loc in ("1", "2", "3", "4")
+                        gd = gf[loc]
                         @test length(keys(gd)) == 3 * nsta
                         for sta in 1:nsta
                             for c in ("E", "N", "Z")
@@ -102,6 +106,8 @@ include("test_util.jl")
                             end
                         end
                     end
+                    # Location #4 shares depth 10 km with #2 but shifts epicenter to (0.05, 0.05).
+                    @test read(gf["4"]["NET.ST1.Z"]) != read(gf["2"]["NET.ST1.Z"])
 
                     # Direct-wave GF must contract the six unique MT components
                     # exactly like the full symmetric tensor.
@@ -194,11 +200,11 @@ include("test_util.jl")
                         @test all(obs_norm2 .≈ vec(sum(abs2, obs; dims = 2)))
 
                         # per-lag shapes: L = 2*150 + 1 = 301
-                        for d in ("1", "2", "3")
+                        for loc in ("1", "2", "3", "4")
                             for duration_idx in ("1", "2", "3")
-                                sl = read(x["synamp_lag"][d]["1"][duration_idx])
+                                sl = read(x["synamp_lag"][loc]["1"][duration_idx])
                                 @test size(sl) == (n_entries, 6, 6, 301)
-                                gf_arr = read(x["gf"][d]["1"][duration_idx]["gf"])
+                                gf_arr = read(x["gf"][loc]["1"][duration_idx]["gf"])
                                 @test size(gf_arr) == (n_entries, 6, 501)
                             end
                         end
@@ -214,20 +220,83 @@ include("test_util.jl")
         @testset "status_0.h5 schema" begin
             h5open(status0, "r") do f
                 st = f["/strategy"]
-                @test read(st["strike0"]) ≈ 0.0
-                @test read(st["dstrike"]) ≈ 5.0
-                @test read(st["nstrike"]) == 72
-                @test read(st["dip0"]) ≈ 0.0
-                @test read(st["ddip"]) ≈ 5.0
-                @test read(st["ndip"]) == 19
-                @test read(st["rake0"]) ≈ -90.0
-                @test read(st["drake"]) ≈ 5.0
-                @test read(st["nrake"]) == 37
-                @test read(st["depth_indices"]) == [1, 2, 3]
+                @test read(st["strike_indices"]) == collect(1:72)
+                @test read(st["dip_indices"]) == collect(1:19)
+                @test read(st["rake_indices"]) == collect(1:37)
+                @test read(st["iso_indices"]) == [1, 2]
+                @test read(st["clvd_indices"]) == [1, 2]
+                @test read(st["location_indices"]) == [1, 2, 3, 4]
                 @test read(st["freq_indices"]) == [1]
                 @test read(st["duration_indices"]) == [1, 2, 3]
                 @test read(st["iteration"]) == 0
             end
+        end
+    end
+end
+
+@testset "input stage legacy depths() fallback" begin
+    mktempdir() do dir
+        make_synthetic(dir; nsta = 3)
+        config = write_test_config(dir)
+        cfg = read(config, String)
+        cfg = replace(cfg, r"Config\.locations\(\) = .*" => "Config.depths() = [5.0, 10.0, 15.0]")
+        cfg = replace(cfg, r"Config\.mt_grid\(\) =[\s\S]*?\)\n?" => "")
+        write(config, cfg)
+
+        r = run_stage_script(joinpath("scripts", "input.jl"), [config])
+        @test r.ok
+        h5open(joinpath(dir, "database.h5"), "r") do f
+            ps = f["/paraspace"]
+            @test read(ps["strike"]) == collect(0.0:5.0:355.0)
+            @test read(ps["dip"]) == collect(0.0:5.0:90.0)
+            @test read(ps["rake"]) == collect(-90.0:5.0:90.0)
+            @test read(ps["latitude"]) == [0.0, 0.0, 0.0]
+            @test read(ps["longitude"]) == [0.0, 0.0, 0.0]
+            @test read(ps["depth"]) == [5.0, 10.0, 15.0]
+            @test read(ps["iso"]) == [0.0]
+            @test read(ps["clvd"]) == [0.0]
+            @test Set(string.(keys(f["/gf"]))) == Set(["1", "2", "3"])
+        end
+        h5open(joinpath(dir, "status_0.h5"), "r") do f
+            st = f["/strategy"]
+            @test read(st["strike_indices"]) == collect(1:72)
+            @test read(st["dip_indices"]) == collect(1:19)
+            @test read(st["rake_indices"]) == collect(1:37)
+            @test read(st["location_indices"]) == [1, 2, 3]
+            @test read(st["iso_indices"]) == [1]
+            @test read(st["clvd_indices"]) == [1]
+        end
+    end
+end
+
+@testset "input stage custom mt_grid()" begin
+    mktempdir() do dir
+        make_synthetic(dir; nsta = 3)
+        config = write_test_config(dir)
+        cfg = read(config, String)
+        cfg = replace(
+            cfg,
+            r"Config\.mt_grid\(\) =[\s\S]*?\)\n?" => "Config.mt_grid() = (strike = 0:15:345, dip = 30:15:60, rake = [-45.0, 0.0, 45.0], iso = [-0.2, 0.2], clvd = [-0.1, 0.1])\n",
+        )
+        write(config, cfg)
+
+        r = run_stage_script(joinpath("scripts", "input.jl"), [config])
+        @test r.ok
+        h5open(joinpath(dir, "database.h5"), "r") do f
+            ps = f["/paraspace"]
+            @test read(ps["strike"]) == collect(0.0:15.0:345.0)
+            @test read(ps["dip"]) == collect(30.0:15.0:60.0)
+            @test read(ps["rake"]) == [-45.0, 0.0, 45.0]
+            @test read(ps["iso"]) == [-0.2, 0.2]
+            @test read(ps["clvd"]) == [-0.1, 0.1]
+        end
+        h5open(joinpath(dir, "status_0.h5"), "r") do f
+            st = f["/strategy"]
+            @test read(st["strike_indices"]) == collect(1:24)
+            @test read(st["dip_indices"]) == collect(1:3)
+            @test read(st["rake_indices"]) == collect(1:3)
+            @test read(st["iso_indices"]) == [1, 2]
+            @test read(st["clvd_indices"]) == [1, 2]
         end
     end
 end

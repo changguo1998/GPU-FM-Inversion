@@ -30,7 +30,7 @@ config_sample.jl   Template pipeline configuration
 `maxCC`/`lagCC`/`energy`/`rms`/`ampScale`/`signScale`。
 
 - 当前所有开发决策以 `examples/synthetic` 为准：改动必须保持 XCorr 全流程在该事例上端到端可跑，best 结果可复现。
-  - **当前验收基线（2026-09-21）**：候选 σ = `[0.1, 0.2, 0.3] s`，455,544 trials；分层求和 best = **(210,30,90) @ 10 km, σ=0.2 s, misfit ≈ 2.06561e-3**。该 SDR 是真值 `(30,60,90)` 的辅助节面，moment tensor 完全相同；P/S 全部 best lag = 0。
+  - **当前验收基线（2026-12-21）**：候选 `locations = [(0,0,5), (0,0,10), (0,0,15), (0.05,0.05,10)]`、`Config.mt_grid()`（5° SDR，`iso = [0.0, 0.2]`，`clvd = [0.0, 0.2]`）、σ = `[0.1, 0.2, 0.3] s`，2,429,568 trials；分层求和 best = **(lat=0.0, lon=0.0, depth=10.0 km, loc_idx=2), iso=0.0, clvd=0.0, σ=0.2 s, origin_time_shift=0.0 s, misfit ≈ 2.06253e-3**（`0.0020625275112775465`，`synthetic_data.jl` 与 `config.jl` 统一 `cos(avg_lat)` 后由 `2.06561e-3` 略降）。moment tensor 与真值 `(30,60,90,0,0)` 完全相同；P/S 全部 best lag = 0。
   - **历史警告**：2026-08-10 前所有 e2e 的 best #29522 (65,90,85, 0.15518) 均由 XCorr kernel 的 **MT 布局 bug**（kernel 列主读 `mt[trial + c*N]`、main 行主写 `mt[trial*6+c]`）产生，已作废。该 bug 与 trial 规模耦合（n_sub=1 时行列主等价掩盖），在 strike 72 网格（n_sub=50616）暴露为"misfit 错乱"；修复后 71/72 网格结果完全一致。
 - 基线 config 注册 XcorrP/S、LagP/S、Psr、PolarityP。XCorr/Lag 是基础计算目标；其余表达式编译为 `Expression`，从共享中间量通用求值。assess 将目标值按 channel → station → trial 逐级求和；signed Lag 仅在汇总时取绝对值。
 
@@ -55,7 +55,7 @@ scripts/input.jl  (一次) → database.h5 + status_0.h5
 ### `/paraspace`
 
 Stores expanded float arrays for parameter-space dimensions:
-strike/dip/rake (from grid expansion), depth, frequency, duration（Gaussian STF σ，秒）。
+strike/dip/rake/iso/clvd (from `Config.mt_grid()`), latitude/longitude/depth (3D location), frequency, duration（Gaussian STF σ，秒）。
 Per-module band selection uses `band_low`/`band_high` in `/config/{ModuleName}/` pointing into
 `/paraspace/frequency`. Integer indices live in `/config` (module params) and `/strategy` (search dimensions).
 See `doc/schema.md` for details.
@@ -63,8 +63,9 @@ See `doc/schema.md` for details.
 ## Domain concepts
 
 - **Moment tensor**: 6 components in NED: `[Mxx, Myy, Mzz, Mxy, Mxz, Myz]`
-- **Source params**: strike \[0,360), dip [0,90], rake [-90,90] (degrees)
-- **Green's functions**: 6-component waveforms per station, pre-computed externally
+- **Source params**: strike \[0,360), dip [0,90], rake [-90,90] (degrees), Zhu & Ben-Zion (2013) `iso` (ζ ∈ [-1,1]), `clvd` (χ ∈ [-0.5,0.5]), 3D location `(lat, lon, depth)`
+- **Origin time**: derived post-inversion in `output.jl` from best-trial signed phase lags (`mean(best_lag * dt)`), no grid search
+- **Green's functions**: 6-component waveforms per station, pre-computed externally, keyed by 1-based `location_idx`
 - **Misfit modules**: XcorrP/S、LagP/S、Psr、PolarityP active。PSR = `abs2(Δlog(rms(S)/rms(P)))`；PolarityP = 归一化 signed amplitude 的 L1 差。RelShift = Aggregate.StdDev composer（基线 config 未注册）。CAP — cancelled.
 - **Trial**: one combination of variable params (SDR, depth, frequency, STF duration)
 - **Phase** = station + channel + wave type (P/S) — channels subsumed by phases

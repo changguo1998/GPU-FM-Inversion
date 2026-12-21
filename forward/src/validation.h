@@ -12,15 +12,18 @@ struct TrialIndexView {
     const std::vector<int> *strike;
     const std::vector<int> *dip;
     const std::vector<int> *rake;
-    const std::vector<int> *depth;
+    const std::vector<int> *iso;
+    const std::vector<int> *clvd;
+    const std::vector<int> *location;
     const std::vector<int> *frequency;
     const std::vector<int> *duration;
 
     TrialIndexView(const std::vector<int> &strike_in, const std::vector<int> &dip_in,
-                   const std::vector<int> &rake_in, const std::vector<int> &depth_in,
+                   const std::vector<int> &rake_in, const std::vector<int> &iso_in,
+                   const std::vector<int> &clvd_in, const std::vector<int> &location_in,
                    const std::vector<int> &frequency_in, const std::vector<int> &duration_in)
-        : strike(&strike_in), dip(&dip_in), rake(&rake_in), depth(&depth_in),
-          frequency(&frequency_in), duration(&duration_in) {
+        : strike(&strike_in), dip(&dip_in), rake(&rake_in), iso(&iso_in), clvd(&clvd_in),
+          location(&location_in), frequency(&frequency_in), duration(&duration_in) {
     }
 };
 
@@ -28,7 +31,9 @@ struct ParaspaceSizes {
     size_t strike;
     size_t dip;
     size_t rake;
-    size_t depth;
+    size_t iso;
+    size_t clvd;
+    size_t location;
     size_t frequency;
     size_t duration;
 };

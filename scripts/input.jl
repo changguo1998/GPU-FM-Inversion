@@ -35,12 +35,29 @@ Config.compile_objectives!()
 # Read pipeline parameters from the configuration.
 misfit_modules = Config.misfit_modules()
 freq_bands = Config.freq_bands()
-depths = Config.depths()
+locations = Tuple{Float64, Float64, Float64}[
+    (Float64(lat), Float64(lon), Float64(d)) for (lat, lon, d) in Config.locations()
+]
+mt_grid = Config.resolve_mt_grid()
+strike_vals = mt_grid.strike
+dip_vals = mt_grid.dip
+rake_vals = mt_grid.rake
+isos = mt_grid.iso
+clvds = mt_grid.clvd
 durations = Config.durations()
 
 n_bands = length(freq_bands)
-n_depths = length(depths)
+n_locations = length(locations)
+n_strikes = length(strike_vals)
+n_dips = length(dip_vals)
+n_rakes = length(rake_vals)
+n_isos = length(isos)
+n_clvds = length(clvds)
 n_durations = length(durations)
+isempty(locations) && error("Config.locations() must contain at least one (lat, lon, depth) tuple")
+all(l -> all(isfinite, l), locations) || error("Config.locations() values must be finite")
+length(unique(locations)) == n_locations ||
+    error("Config.locations() must not contain duplicate (lat, lon, depth) entries")
 isempty(durations) && error("Config.durations() must contain at least one STF duration")
 all(durations .>= 0.0) || error("Config.durations() values must be non-negative")
 
@@ -50,7 +67,8 @@ freq_vals = sort(unique(Float64[v for (low, high) in freq_bands for v in (low, h
 @info "Config loaded"
 @info "  misfit_modules = $misfit_modules"
 @info "  freq_bands     = $freq_bands"
-@info "  depths         = $depths"
+@info "  locations      = $locations (lat, lon, depth)"
+@info "  mt_grid        = strike($n_strikes: $(first(strike_vals))..$(last(strike_vals))), dip($n_dips: $(first(dip_vals))..$(last(dip_vals))), rake($n_rakes: $(first(rake_vals))..$(last(rake_vals))), iso=$isos, clvd=$clvds"
 @info "  durations      = $durations s (Gaussian σ)"
 
 # === 4. Read external data (via Config.load_*()) ===
@@ -162,39 +180,38 @@ end
 
 @info "  $(length(channel_data)) channels loaded"
 
-# === 8. Load Green's functions -> /gf/{depth}/{channel_id} ===
+# === 8. Load Green's functions -> /gf/{location_idx}/{channel_id} ===
 # Config.load_gf() returns the requested component from the third dimension.
 @info "Loading Green's functions via Config.load_gf() ..."
 
-"""Load Green's functions for every station/depth pair and select each channel."""
-function load_greens_functions(stations, ch_map, event, depths)
-    gf_data = Dict{Float64, Dict{String, Matrix{Float64}}}()
+"""Load Green's functions for every station/location pair and select each channel."""
+function load_greens_functions(stations, ch_map, locations)
+    gf_data = Dict{Int, Dict{String, Matrix{Float64}}}()
     n_skip = 0
     n_load = 0
     for s in stations
         ch_id = "$(s.network).$(s.station).$(s.channel)"
         ch_idx = get(ch_map, s.channel, 3)
-        for depth_val in depths
-            result =
-                Config.load_gf(event.latitude, event.longitude, depth_val, s.latitude, s.longitude)
+        for (loc_idx, (src_lat, src_lon, src_depth)) in enumerate(locations)
+            result = Config.load_gf(src_lat, src_lon, src_depth, s.latitude, s.longitude)
             if result === nothing
-                @warn "No GF for $ch_id at depth $depth_val km, skipping"
+                @warn "No GF for $ch_id at location #$loc_idx ($src_lat, $src_lon, $src_depth km), skipping"
                 n_skip += 1
                 continue
             end
             gf_array, dt_gf, tp_gf, ts_gf = result
-            if !haskey(gf_data, depth_val)
-                gf_data[depth_val] = Dict{String, Matrix{Float64}}()
+            if !haskey(gf_data, loc_idx)
+                gf_data[loc_idx] = Dict{String, Matrix{Float64}}()
             end
-            gf_data[depth_val][ch_id] = gf_array[:, :, ch_idx]
+            gf_data[loc_idx][ch_id] = gf_array[:, :, ch_idx]
             n_load += 1
         end
     end
-    @info "  GF loaded: $n_load (ch,depth) pairs, $n_skip skipped"
+    @info "  GF loaded: $n_load (ch,location) pairs, $n_skip skipped"
     return gf_data
 end
 
-gf_data = load_greens_functions(stations, ch_map, event, depths)
+gf_data = load_greens_functions(stations, ch_map, locations)
 
 # === 9. Preprocess waveforms ===
 # Apply bandpass filtering, trimming, and GF preprocessing per module/band/phase.
@@ -227,7 +244,7 @@ for (_, mod) in module_instances
 end
 
 prepro_obs = Dict{Tuple{Float64, Float64}, Dict{String, Vector{Float64}}}()       # (lo,hi) -> ch_id -> wf
-prepro_gf = Dict{Tuple{Float64, Float64, Int}, Dict{Float64, Dict{String, Matrix{Float64}}}}()  # (lo,hi,duration_idx) -> depth -> ch_id -> gf
+prepro_gf = Dict{Tuple{Float64, Float64, Int}, Dict{Int, Dict{String, Matrix{Float64}}}}()  # (lo,hi,duration_idx) -> loc_idx -> ch_id -> gf
 for (lo, hi) in all_bands
     po = Dict{String, Vector{Float64}}()
     for (ch_id, wf_raw) in channel_data
@@ -235,32 +252,34 @@ for (lo, hi) in all_bands
     end
     prepro_obs[(lo, hi)] = po
     for (duration_idx, duration) in enumerate(durations)
-        pg = Dict{Float64, Dict{String, Matrix{Float64}}}()
-        for d in depths
+        pg = Dict{Int, Dict{String, Matrix{Float64}}}()
+        for loc_idx in 1:n_locations
             pd = Dict{String, Matrix{Float64}}()
-            for (ch_id, gf_raw) in gf_data[d]
-                g = copy(gf_raw)
-                for c in 1:size(g, 2)
-                    g[:, c] = Signal.convolve_gaussian_stf(g[:, c], duration, ch_dt[ch_id])
-                    g[:, c] = Signal.preprocess_waveform!(g[:, c], ch_dt[ch_id], lo, hi)
+            if haskey(gf_data, loc_idx)
+                for (ch_id, gf_raw) in gf_data[loc_idx]
+                    g = copy(gf_raw)
+                    for c in 1:size(g, 2)
+                        g[:, c] = Signal.convolve_gaussian_stf(g[:, c], duration, ch_dt[ch_id])
+                        g[:, c] = Signal.preprocess_waveform!(g[:, c], ch_dt[ch_id], lo, hi)
+                    end
+                    pd[ch_id] = g
                 end
-                pd[ch_id] = g
             end
-            pg[d] = pd
+            pg[loc_idx] = pd
         end
         prepro_gf[(lo, hi, duration_idx)] = pg
     end
 end
 
 # Polarity and PSR expressions reuse XCorr's preprocessed windows and reductions.
-@info "  Layer 0 complete: $(length(prepro_obs)) bands x $n_durations durations x $(length(channel_data)) channels"
+@info "  Layer 0 complete: $(length(prepro_obs)) bands x $n_durations durations x $n_locations locations x $(length(channel_data)) channels"
 
 # Shared preprocessing context (NamedTuple keeps helper signatures compact).
 ctx = (
     stations = stations,
     picks = picks,
     station_to_idx = station_to_idx,
-    depths = depths,
+    location_indices = collect(1:n_locations),
     freq_vals = freq_vals,
     pf = pf,
     prepro_obs = prepro_obs,
@@ -275,8 +294,8 @@ function merge_duration_result(prev, r, duration_idx)
             "channel_id" => r["channel_id"],
             "station_idx" => r["station_idx"],
             "obs" => Dict{Int, Any}(),
-            "gf" => Dict{Float64, Any}(),
-            "synamp_lag" => Dict{Float64, Any}(),
+            "gf" => Dict{Int, Any}(),
+            "synamp_lag" => Dict{Int, Any}(),
             "dot_obs_gf_lag" => Dict{Int, Any}(),
         )
     else
@@ -286,17 +305,17 @@ function merge_duration_result(prev, r, duration_idx)
     for (band_key, band_data) in r["obs"]
         get!(prev["obs"], band_key, band_data)
     end
-    for (d, bands) in r["gf"]
-        depth_out = get!(prev["gf"], d, Dict{Int, Any}())
+    for (loc_idx, bands) in r["gf"]
+        loc_out = get!(prev["gf"], loc_idx, Dict{Int, Any}())
         for (band_key, band_data) in bands
-            band_out = get!(depth_out, band_key, Dict{Int, Any}())
+            band_out = get!(loc_out, band_key, Dict{Int, Any}())
             band_out[duration_idx] = band_data
         end
     end
-    for (d, bands) in r["synamp_lag"]
-        depth_out = get!(prev["synamp_lag"], d, Dict{Int, Any}())
+    for (loc_idx, bands) in r["synamp_lag"]
+        loc_out = get!(prev["synamp_lag"], loc_idx, Dict{Int, Any}())
         for (band_key, band_data) in bands
-            band_out = get!(depth_out, band_key, Dict{Int, Any}())
+            band_out = get!(loc_out, band_key, Dict{Int, Any}())
             band_out[duration_idx] = band_data
         end
     end
@@ -327,7 +346,7 @@ function preprocess_module(mod, phases_pt, ptype, ctx, prev)
                     ctx.station_to_idx,
                     ctx.prepro_obs[(lo, hi)],
                     ctx.prepro_gf[(lo, hi, duration_idx)],
-                    ctx.depths,
+                    ctx.location_indices,
                     hi,
                     local_idx,
                     ctx.pf,
@@ -369,18 +388,15 @@ event_dict = Dict{String, Any}(
     "origintime" => event.origintime,
 )
 
-g0 = Search.default_grid()
-# Strike samples cover the full circle at 5° (0:5:355); dip/rake cover closed intervals.
-strike_vals = collect(g0.strike0:g0.dstrike:(360.0 - g0.dstrike))
-@assert length(strike_vals) == Int(g0.nstrike) "paraspace strike and strategy.nstrike differ"
-dip_vals = Search.expand_axis(g0.dip0, g0.ddip, g0.ndip)
-rake_vals = Search.expand_axis(g0.rake0, g0.drake, g0.nrake)
-
 paraspace = Dict{String, Any}(
     "strike" => strike_vals,
     "dip" => dip_vals,
     "rake" => rake_vals,
-    "depth" => Float64.(depths),
+    "iso" => isos,
+    "clvd" => clvds,
+    "latitude" => [loc[1] for loc in locations],
+    "longitude" => [loc[2] for loc in locations],
+    "depth" => [loc[3] for loc in locations],
     "frequency" => freq_vals,
     "duration" => Float64.(durations),
 )
@@ -458,21 +474,21 @@ function result_to_moduledata(result::Dict)::IO.ModuleData
         end
     end
 
-    gf_str = Dict{Float64, Dict{String, Dict{String, Array{Float64, 3}}}}()
-    syn_str = Dict{Float64, Dict{String, Dict{String, Array{Float64, 3}}}}()
+    gf_str = Dict{Int, Dict{String, Dict{String, Array{Float64, 3}}}}()
+    syn_str = Dict{Int, Dict{String, Dict{String, Array{Float64, 3}}}}()
     if haskey(result, "gf")
-        for (d, bands) in result["gf"]
-            gf_str[d] = Dict{String, Dict{String, Array{Float64, 3}}}()
-            syn_str[d] = Dict{String, Dict{String, Array{Float64, 3}}}()
+        for (loc_idx, bands) in result["gf"]
+            gf_str[loc_idx] = Dict{String, Dict{String, Array{Float64, 3}}}()
+            syn_str[loc_idx] = Dict{String, Dict{String, Array{Float64, 3}}}()
             for (bk, duration_data) in bands
                 k = string(bk)
-                gf_str[d][k] = Dict{String, Array{Float64, 3}}()
-                syn_str[d][k] = Dict{String, Array{Float64, 3}}()
+                gf_str[loc_idx][k] = Dict{String, Array{Float64, 3}}()
+                syn_str[loc_idx][k] = Dict{String, Array{Float64, 3}}()
                 for (duration_idx, bv) in duration_data
                     duration_key = string(duration_idx)
-                    gf_str[d][k][duration_key] = bv["gf"]
+                    gf_str[loc_idx][k][duration_key] = bv["gf"]
                     if haskey(bv, "synamp")
-                        syn_str[d][k][duration_key] = bv["synamp"]
+                        syn_str[loc_idx][k][duration_key] = bv["synamp"]
                     end
                 end
             end
@@ -480,15 +496,15 @@ function result_to_moduledata(result::Dict)::IO.ModuleData
     end
 
     # Xcorr per-lag reductions
-    synamp_lag_str = Dict{Float64, Dict{String, Dict{String, Array{Float64, 4}}}}()
+    synamp_lag_str = Dict{Int, Dict{String, Dict{String, Array{Float64, 4}}}}()
     if haskey(result, "synamp_lag")
-        for (d, bands) in result["synamp_lag"]
-            synamp_lag_str[d] = Dict{String, Dict{String, Array{Float64, 4}}}()
+        for (loc_idx, bands) in result["synamp_lag"]
+            synamp_lag_str[loc_idx] = Dict{String, Dict{String, Array{Float64, 4}}}()
             for (bk, duration_data) in bands
                 band_key = string(bk)
-                synamp_lag_str[d][band_key] = Dict{String, Array{Float64, 4}}()
+                synamp_lag_str[loc_idx][band_key] = Dict{String, Array{Float64, 4}}()
                 for (duration_idx, bv) in duration_data
-                    synamp_lag_str[d][band_key][string(duration_idx)] = bv
+                    synamp_lag_str[loc_idx][band_key][string(duration_idx)] = bv
                 end
             end
         end
@@ -513,8 +529,8 @@ function result_to_moduledata(result::Dict)::IO.ModuleData
         synamp_lag = synamp_lag_str,
         dot_obs_gf_lag = dog_lag_str,
         # Legacy standalone PSR fields remain empty; active PSR is an expression over XCorr data.
-        amp_P = Dict{Float64, Dict{String, Array{Float64, 3}}}(),
-        amp_S = Dict{Float64, Dict{String, Array{Float64, 3}}}(),
+        amp_P = Dict{Int, Dict{String, Array{Float64, 3}}}(),
+        amp_S = Dict{Int, Dict{String, Array{Float64, 3}}}(),
         obs_psr = Dict{String, Vector{Float64}}(),
         channel_id = result["channel_id"],
         station_idx = full_to_phys[result["station_idx"]],
@@ -549,20 +565,16 @@ mod_summary = join(
 @info "  phase metadata written ($mod_summary)"
 
 # === 12. Write status_0.h5 (initial strategy) ===
-# /strategy: full-space 5° SDR grid plus all depth/frequency/duration indices, iteration 0.
+# /strategy: full index ranges into /paraspace for all 8 axes, iteration 0.
 @info "Writing status_0.h5 ..."
 
 strategy = IO.Strategy(
-    g0.strike0,
-    g0.dstrike,
-    g0.nstrike,
-    g0.dip0,
-    g0.ddip,
-    g0.ndip,
-    g0.rake0,
-    g0.drake,
-    g0.nrake,
-    Int32.(1:n_depths),
+    Int32.(1:n_strikes),
+    Int32.(1:n_dips),
+    Int32.(1:n_rakes),
+    Int32.(1:n_isos),
+    Int32.(1:n_clvds),
+    Int32.(1:n_locations),
     Int32.(1:n_bands),
     Int32.(1:n_durations),
     Int32(0),
@@ -579,11 +591,11 @@ IO.write_strategy(status0_path, strategy)
 @info "Stage complete:"
 @info "  $(basename(db_path)) : /station ($n_phys_stations rows)"
 @info "  $(basename(db_path)) : /channel ($(length(channel_data)) channels)"
-@info "  $(basename(db_path)) : /gf ($(length(gf_data)) depths)"
+@info "  $(basename(db_path)) : /gf ($(length(gf_data)) locations)"
 mod_names_str = join(sort(collect(keys(module_data))), ", ")
 @info "  $(basename(db_path)) : /$mod_names_str (modules)"
 @info "  $(basename(db_path)) : /config, /event"
 @info "  $(basename(status0_path)) : /strategy (initial grid, no trials)"
-@info "  Phys stations: $n_phys_stations | Channels: $n_stations | Phases: $n_phases | Depths: $n_depths | Freq vals: $(length(freq_vals)) | Durations: $n_durations"
+@info "  Phys stations: $n_phys_stations | Channels: $n_stations | Phases: $n_phases | Strike: $n_strikes | Dip: $n_dips | Rake: $n_rakes | ISOs: $n_isos | CLVDs: $n_clvds | Locations: $n_locations | Freq vals: $(length(freq_vals)) | Durations: $n_durations"
 @info ""
 @info "="^70
