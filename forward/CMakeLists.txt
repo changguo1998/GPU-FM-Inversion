@@ -42,7 +42,9 @@ if(FM_ENABLE_CUDA)
     list(APPEND FORWARD_CORE_SOURCES
         src/backends/cuda_runtime.cu
         src/kernels/xcorr_kernel.cu
+        src/kernels/xcorr_kernel_f32.cu
         src/kernels/waveform_kernel.cu
+        src/kernels/waveform_kernel_f32.cu
     )
 else()
     list(APPEND FORWARD_CORE_SOURCES src/backends/cuda_runtime_stub.cpp)

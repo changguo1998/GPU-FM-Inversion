@@ -1,3 +1,4 @@
+#include "kernels/fp32_norm.h"
 #include "kernels/waveform_kernel.h"
 
 #include <cmath>
@@ -48,6 +49,63 @@ void test_simd_block_parity() {
     }
 }
 
+void test_fp32_normalized_parity_and_range() {
+    constexpr int n_phases = 2;
+    constexpr int n_trials = 21; // 16-trial SIMD block + 5-trial tail
+    constexpr int n_samples = 17;
+    const double scales[n_phases] = {1e25, 1e-25};
+
+    std::vector<double> gf(n_phases * n_samples * 6, 0.0);
+    for (int p = 0; p < n_phases; ++p)
+        for (int s = 0; s < n_samples; ++s)
+            for (int c = 0; c < 6; ++c)
+                gf[(static_cast<size_t>(p) * n_samples + s) * 6 + c] =
+                    std::sin(static_cast<double>(p * 19 + s * 7 + c * 3 + 1)) * scales[p];
+
+    std::vector<double> mt(n_trials * 6, 0.0);
+    for (int t = 0; t < n_trials; ++t)
+        for (int c = 0; c < 6; ++c)
+            mt[static_cast<size_t>(t) * 6 + c] = std::cos(static_cast<double>(t * 11 + c * 5 + 1));
+
+    const size_t out_count = static_cast<size_t>(n_phases) * n_trials;
+    std::vector<double> amp_f64(out_count, -1.0);
+    std::vector<int8_t> sign_f64(out_count, 9);
+    fm::launch_waveform_openmp(mt.data(), gf.data(), amp_f64.data(), sign_f64.data(), n_phases,
+                               n_trials, n_samples);
+
+    std::vector<float> mt_f32;
+    fm::pack_mt_fp32(mt.data(), n_trials, mt_f32);
+    const std::vector<double> dummy_cc(n_phases * 6, 0.0);
+    const std::vector<double> dummy_syn(n_phases * fm::XCORR_GRAM_SIZE, 1.0);
+    const double dummy_obs[n_phases] = {1.0, 1.0};
+    fm::NormalizedComboFP32 norm;
+    fm::normalize_combo_fp32(dummy_cc.data(), dummy_syn.data(), dummy_obs, gf.data(), n_phases, 1,
+                             n_samples, norm);
+
+    std::vector<double> amp_ref(out_count, -1.0);
+    std::vector<int8_t> sign_ref(out_count, 9);
+    for (int idx = 0; idx < static_cast<int>(out_count); ++idx) {
+        fm::waveform_scale_work_item_f32(mt_f32.data(), norm.gf.data(), norm.gf_scale.data(),
+                                         amp_ref.data(), sign_ref.data(), n_phases, n_trials,
+                                         n_samples, idx);
+    }
+
+    std::vector<double> amp_omp(out_count, -1.0);
+    std::vector<int8_t> sign_omp(out_count, 9);
+    fm::launch_waveform_openmp_f32(mt_f32.data(), norm.gf.data(), norm.gf_scale.data(),
+                                   amp_omp.data(), sign_omp.data(), n_phases, n_trials, n_samples);
+
+    for (size_t i = 0; i < out_count; ++i) {
+        require(amp_omp[i] == amp_ref[i], "OpenMP FP32 waveform SIMD block amp mismatch");
+        require(sign_omp[i] == sign_ref[i], "OpenMP FP32 waveform SIMD block sign mismatch");
+        const double rerr =
+            std::fabs(amp_omp[i] - amp_f64[i]) / std::max(1e-300, std::fabs(amp_f64[i]));
+        require(std::isfinite(amp_omp[i]) && rerr <= 1e-5,
+                "FP32 normalized amp_scale drifted from FP64");
+        require(sign_omp[i] == sign_f64[i], "FP32 normalized sign_scale mismatch");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -87,5 +145,6 @@ int main() {
     require(zero_amplitude == 0.0 && zero_sign == 0, "empty waveform must be neutral");
 
     test_simd_block_parity();
+    test_fp32_normalized_parity_and_range();
     return 0;
 }

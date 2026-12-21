@@ -23,8 +23,17 @@ void launch_xcorr_cuda(...); // implemented only in xcorr_kernel.cu
 } // namespace fm
 ```
 
-CUDA uses 128 threads/block and one thread per `(phase, trial)`. Both builds use
-FP contraction disabled (`-ffp-contract=off`, `--fmad=false`); no fast-math.
+CUDA FP64 uses 128 threads/block and one thread per `(phase, trial)`. Both
+builds use FP contraction disabled (`-ffp-contract=off`, `--fmad=false`); no
+fast-math.
+
+Opt-in normalized FP32 kernels (`kernels/fp32_norm.h`, `xcorr_kernel_f32.cu`,
+`waveform_kernel_f32.cu`) normalize `synamp`/`cc`/`gf` per phase in FP64 into
+`O(1)` `float` arrays and rescale `energy`/`amp_scale` back to `double`.
+OpenMP FP32 launchers use 16-trial blocking (without `std::fmaf`); CUDA FP32
+kernels use 2D `(trial, phase)` grids, shared-memory tiling (`32` lags for
+XCorr, `64` samples for waveform), explicit `fmaf`, and `rsqrtf` with
+`XCORR_F32_MIN_SYN_NORM2 = 1e-12f`.
 
 ## XCorr Kernel
 

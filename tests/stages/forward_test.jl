@@ -32,6 +32,10 @@ include("test_util.jl")
     @test !invalid_backend.ok
     @test occursin("invalid backend", invalid_backend.stderr)
 
+    invalid_precision = run_cmd(Cmd([exe, "--precision", "fp16", "database.h5", "status.h5"]))
+    @test !invalid_precision.ok
+    @test occursin("invalid precision", invalid_precision.stderr)
+
     for batch in ("0", "-1", "abc")
         invalid_batch = run_cmd(
             Cmd([
@@ -453,6 +457,40 @@ end
             @test max_dlag == 0
         end
 
+        @testset "CPU FP32 normalized parity" begin
+            cpu_f32_status = joinpath(dir, "status_cpu_fp32.h5")
+            cp(status_contiguous, cpu_f32_status)
+            cpu_f32_run = run_forward(db, cpu_f32_status; backend = "cpu", precision = "fp32")
+            @test cpu_f32_run.ok
+            @test isempty(cpu_f32_run.stderr)
+            @test occursin("selected backend=cpu, precision=fp32", cpu_f32_run.stdout)
+            h5open(cpu_f32_status, "r") do f
+                for key in ("XcorrP", "XcorrS")
+                    cc = read(f["/intermediates/$key/cc_max"])
+                    lag = read(f["/intermediates/$key/best_lag"])
+                    energy = read(f["/intermediates/$key/syn_energy"])
+                    amp = read(f["/intermediates/$key/amp_scale"])
+                    sgn = read(f["/intermediates/$key/sign_scale"])
+                    @test all(isfinite, cc) && all(-1.0 .<= cc .<= 1.0)
+                    @test maximum(abs.(cc[order, :] .- _INTERS[key]["cc_max"])) <= 1e-5
+                    @test isapprox(
+                        energy[order, :],
+                        _INTERS[key]["syn_energy"];
+                        rtol = 1e-5,
+                        atol = 1e-9,
+                    )
+                    @test isapprox(
+                        amp[order, :],
+                        _INTERS[key]["amp_scale"];
+                        rtol = 1e-5,
+                        atol = 1e-9,
+                    )
+                    @test count(lag[order, :] .!= _INTERS[key]["best_lag"]) <= 2
+                    @test count(sgn[order, :] .!= _INTERS[key]["sign_scale"]) <= 2
+                end
+            end
+        end
+
         if test_cuda
             @testset "CUDA parity" begin
                 parity_datasets = ("cc_max", "best_lag", "syn_energy", "amp_scale", "sign_scale")
@@ -600,6 +638,76 @@ end
                         @test sanitized.ok
                         sanitizer_output = sanitized.stdout * sanitized.stderr
                         @test occursin("ERROR SUMMARY: 0 errors", sanitizer_output)
+                    end
+                end
+
+                @testset "CUDA FP32 parity" begin
+                    for batch in (nothing, 7)
+                        f32_status =
+                            joinpath(dir, "status_cuda_fp32_$(something(batch, "auto")).h5")
+                        cp(status_contiguous, f32_status)
+                        f32_run = run_forward(
+                            db,
+                            f32_status;
+                            backend = "cuda",
+                            precision = "fp32",
+                            batch_trials = batch,
+                        )
+                        @test f32_run.ok
+                        @test isempty(f32_run.stderr)
+                        @test occursin("selected backend=cuda, precision=fp32", f32_run.stdout)
+                        @test occursin("streaming=1, shared_mt=1", f32_run.stdout)
+                        h5open(f32_status, "r") do f
+                            for key in ("XcorrP", "XcorrS")
+                                cc = read(f["/intermediates/$key/cc_max"])
+                                lag = read(f["/intermediates/$key/best_lag"])
+                                energy = read(f["/intermediates/$key/syn_energy"])
+                                amp = read(f["/intermediates/$key/amp_scale"])
+                                sgn = read(f["/intermediates/$key/sign_scale"])
+                                @test all(isfinite, cc) && all(-1.0 .<= cc .<= 1.0)
+                                @test maximum(abs.(cc[order, :] .- cpu_outputs[(key, "cc_max")])) <=
+                                      1e-5
+                                @test isapprox(
+                                    energy[order, :],
+                                    cpu_outputs[(key, "syn_energy")];
+                                    rtol = 1e-5,
+                                    atol = 1e-9,
+                                )
+                                @test isapprox(
+                                    amp[order, :],
+                                    cpu_outputs[(key, "amp_scale")];
+                                    rtol = 1e-5,
+                                    atol = 1e-9,
+                                )
+                                @test count(lag[order, :] .!= cpu_outputs[(key, "best_lag")]) <= 2
+                                @test count(sgn[order, :] .!= cpu_outputs[(key, "sign_scale")]) <= 2
+                            end
+                        end
+                    end
+
+                    if get(ENV, "FM_TEST_SANITIZER", "0") == "1"
+                        sanitized_f32_status = joinpath(dir, "status_cuda_fp32_memcheck.h5")
+                        cp(status_contiguous, sanitized_f32_status)
+                        sanitizer = get(ENV, "FM_COMPUTE_SANITIZER", "compute-sanitizer")
+                        sanitized_f32 = run_cmd(
+                            Cmd([
+                                sanitizer,
+                                "--tool",
+                                "memcheck",
+                                forward_executable(),
+                                "--backend",
+                                "cuda",
+                                "--precision",
+                                "fp32",
+                                "--cuda-batch-trials",
+                                "7",
+                                db,
+                                sanitized_f32_status,
+                            ]),
+                        )
+                        @test sanitized_f32.ok
+                        sanitizer_f32_output = sanitized_f32.stdout * sanitized_f32.stderr
+                        @test occursin("ERROR SUMMARY: 0 errors", sanitizer_f32_output)
                     end
                 end
             end

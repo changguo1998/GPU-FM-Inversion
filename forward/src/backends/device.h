@@ -6,4 +6,10 @@
 
 enum class Backend { OpenMP, CUDA };
 
+namespace fm {
+
+enum class ComputePrecision { FP64, FP32 };
+
+} // namespace fm
+
 #endif // FM_DEVICE_H

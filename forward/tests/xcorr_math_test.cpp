@@ -1,3 +1,4 @@
+#include "kernels/fp32_norm.h"
 #include "kernels/xcorr_kernel.h"
 
 #include <cmath>
@@ -100,6 +101,113 @@ void test_simd_block_parity() {
     }
 }
 
+void test_fp32_normalized_parity_and_range() {
+    constexpr int n_phases = 2;
+    constexpr int n_trials = 21; // 16-trial SIMD block + 5-trial tail
+    constexpr int maxlag = 2;
+    constexpr int cc_rows = 2 * maxlag + 1;
+
+    std::vector<double> mt(n_trials * 6, 0.0);
+    for (int t = 0; t < n_trials; ++t) {
+        const double phase = static_cast<double>(t + 1) * 0.29;
+        mt[static_cast<size_t>(t) * 6 + 0] = std::sin(phase);
+        mt[static_cast<size_t>(t) * 6 + 1] = std::cos(phase * 1.1);
+        mt[static_cast<size_t>(t) * 6 + 2] = std::sin(phase * 0.7) - 0.15;
+        mt[static_cast<size_t>(t) * 6 + 3] = 0.4 * std::cos(phase * 0.8);
+        mt[static_cast<size_t>(t) * 6 + 4] = -0.3 * std::sin(phase * 1.5);
+        mt[static_cast<size_t>(t) * 6 + 5] = 0.25 * std::cos(phase * 1.9);
+    }
+
+    std::vector<double> cc(n_phases * cc_rows * 6, 0.0);
+    std::vector<double> synamp(n_phases * cc_rows * fm::XCORR_GRAM_SIZE, 0.0);
+    const double obs_scales[n_phases] = {1e20, 1e-20};
+    const double gf_scales[n_phases] = {1e25, 1e-25};
+    double obs_norm2[n_phases] = {0.0, 0.0};
+
+    for (int p = 0; p < n_phases; ++p) {
+        const double os = obs_scales[p];
+        const double gs = gf_scales[p];
+        obs_norm2[p] = 12.5 * os * os;
+        for (int k = 0; k < cc_rows; ++k) {
+            const size_t base_cc = (static_cast<size_t>(p) * cc_rows + k) * 6;
+            const size_t base_syn = (static_cast<size_t>(p) * cc_rows + k) * fm::XCORR_GRAM_SIZE;
+            for (int c = 0; c < 6; ++c)
+                cc[base_cc + c] =
+                    0.3 * std::sin(static_cast<double>(p * 13 + k * 5 + c + 1)) * os * gs;
+
+            for (int s = 0; s < 8; ++s) {
+                double g[6];
+                for (int c = 0; c < 6; ++c)
+                    g[c] = std::cos(static_cast<double>(p * 7 + k * 11 + s * 3 + c + 1)) * gs;
+                int coeff = 0;
+                for (int a = 0; a < 6; ++a)
+                    for (int b = a; b < 6; ++b)
+                        synamp[base_syn + coeff++] += g[a] * g[b];
+            }
+        }
+    }
+
+    const size_t out_count = static_cast<size_t>(n_phases) * n_trials;
+    std::vector<double> cc_f64(out_count, 0.0);
+    std::vector<int32_t> lag_f64(out_count, 0);
+    std::vector<double> energy_f64(out_count, 0.0);
+    fm::launch_xcorr_openmp(mt.data(), cc.data(), synamp.data(), obs_norm2, cc_f64.data(),
+                            lag_f64.data(), energy_f64.data(), n_phases, n_trials, cc_rows, maxlag);
+
+    std::vector<float> mt_f32;
+    fm::pack_mt_fp32(mt.data(), n_trials, mt_f32);
+    fm::NormalizedComboFP32 norm;
+    fm::normalize_combo_fp32(cc.data(), synamp.data(), obs_norm2, nullptr, n_phases, cc_rows, 0,
+                             norm);
+
+    std::vector<double> cc_ref(out_count, -9.0);
+    std::vector<int32_t> lag_ref(out_count, -99);
+    std::vector<double> energy_ref(out_count, -9.0);
+    for (int idx = 0; idx < static_cast<int>(out_count); ++idx) {
+        fm::xcorr_work_item_f32(mt_f32.data(), norm.cc.data(), norm.synamp.data(),
+                                norm.syn_scale.data(), norm.obs_valid.data(), cc_ref.data(),
+                                lag_ref.data(), energy_ref.data(), n_phases, n_trials, cc_rows,
+                                maxlag, idx);
+    }
+
+    std::vector<double> cc_omp(out_count, -9.0);
+    std::vector<int32_t> lag_omp(out_count, -99);
+    std::vector<double> energy_omp(out_count, -9.0);
+    fm::launch_xcorr_openmp_f32(mt_f32.data(), norm.cc.data(), norm.synamp.data(),
+                                norm.syn_scale.data(), norm.obs_valid.data(), cc_omp.data(),
+                                lag_omp.data(), energy_omp.data(), n_phases, n_trials, cc_rows,
+                                maxlag);
+
+    for (size_t i = 0; i < out_count; ++i) {
+        require(cc_omp[i] == cc_ref[i], "OpenMP FP32 SIMD block cc_max mismatch");
+        require(lag_omp[i] == lag_ref[i], "OpenMP FP32 SIMD block best_lag mismatch");
+        require(energy_omp[i] == energy_ref[i], "OpenMP FP32 SIMD block energy mismatch");
+        require(std::isfinite(cc_omp[i]) && cc_omp[i] >= -1.0 && cc_omp[i] <= 1.0,
+                "FP32 cc_max out of bounds");
+        require(std::fabs(cc_omp[i] - cc_f64[i]) <= 1e-5,
+                "FP32 normalized cc_max drifted from FP64");
+        require(lag_omp[i] == lag_f64[i], "FP32 normalized best_lag mismatch");
+        const double erel =
+            std::fabs(energy_omp[i] - energy_f64[i]) / std::max(1e-300, std::fabs(energy_f64[i]));
+        require(erel <= 1e-5, "FP32 normalized energy drifted from FP64");
+    }
+
+    // Zero observation norm keeps valid synthetic energy.
+    obs_norm2[0] = 0.0;
+    fm::normalize_combo_fp32(cc.data(), synamp.data(), obs_norm2, nullptr, n_phases, cc_rows, 0,
+                             norm);
+    fm::launch_xcorr_openmp_f32(mt_f32.data(), norm.cc.data(), norm.synamp.data(),
+                                norm.syn_scale.data(), norm.obs_valid.data(), cc_omp.data(),
+                                lag_omp.data(), energy_omp.data(), n_phases, n_trials, cc_rows,
+                                maxlag);
+    for (int t = 0; t < n_trials; ++t) {
+        require(cc_omp[t] == 0.0 && lag_omp[t] == 0, "FP32 zero-obs must stay neutral");
+        const double erel =
+            std::fabs(energy_omp[t] - energy_f64[t]) / std::max(1e-300, std::fabs(energy_f64[t]));
+        require(erel <= 1e-5, "FP32 zero-obs energy must remain valid");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -125,5 +233,6 @@ int main() {
             "degenerate synthetic norm must be neutral");
 
     test_simd_block_parity();
+    test_fp32_normalized_parity_and_range();
     return 0;
 }

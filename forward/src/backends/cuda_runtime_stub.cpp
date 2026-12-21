@@ -11,7 +11,7 @@ CudaProbeResult probe_cuda_device() {
 struct CudaXcorrExecutor::Impl {};
 
 CudaXcorrExecutor::CudaXcorrExecutor(size_t, size_t, size_t, size_t, std::optional<size_t>, bool,
-                                     bool)
+                                     bool, ComputePrecision)
     : impl_(nullptr) {
     throw std::runtime_error("CUDA backend not compiled");
 }

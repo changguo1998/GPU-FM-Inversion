@@ -20,6 +20,7 @@
 #include "data_cache.h"
 #include "hdf5_io.h"
 #include "intermediates_transaction.h"
+#include "kernels/fp32_norm.h"
 #include "kernels/waveform_kernel.h"
 #include "kernels/xcorr_kernel.h"
 #include "mt_utils.h"
@@ -103,6 +104,7 @@ enum class BackendRequest { Auto, Cpu, Cuda };
 
 struct CommandLineOptions {
     BackendRequest backend;
+    fm::ComputePrecision precision;
     std::optional<size_t> cuda_batch_trials;
     std::string database_path;
     std::string status_path;
@@ -114,8 +116,20 @@ struct BackendSelection {
     double cuda_context_ms;
 };
 
-constexpr const char *USAGE = "Usage: forward [--backend auto|cpu|cuda] [--cuda-batch-trials N] "
-                              "<database.h5> <status_N.h5>";
+constexpr const char *USAGE = "Usage: forward [--backend auto|cpu|cuda] [--precision fp64|fp32] "
+                              "[--cuda-batch-trials N] <database.h5> <status_N.h5>";
+
+fm::ComputePrecision parse_precision(const std::string &value) {
+    if (value == "fp64")
+        return fm::ComputePrecision::FP64;
+    if (value == "fp32")
+        return fm::ComputePrecision::FP32;
+    throw std::runtime_error("invalid precision: " + value);
+}
+
+const char *precision_name(fm::ComputePrecision precision) {
+    return precision == fm::ComputePrecision::FP32 ? "fp32" : "fp64";
+}
 
 BackendRequest parse_backend(const std::string &value) {
     if (value == "auto")
@@ -149,6 +163,9 @@ CommandLineOptions parse_command_line(int argc, char *argv[]) {
     std::string backend_value = "auto";
     if (const char *environment = std::getenv("FM_FORWARD_BACKEND"))
         backend_value = environment;
+    std::string precision_value = "fp64";
+    if (const char *environment = std::getenv("FM_FORWARD_PRECISION"))
+        precision_value = environment;
     std::optional<std::string> batch_value;
     if (const char *environment = std::getenv("FM_CUDA_BATCH_TRIALS"))
         batch_value = environment;
@@ -160,6 +177,10 @@ CommandLineOptions parse_command_line(int argc, char *argv[]) {
             if (++index >= argc)
                 throw std::runtime_error("--backend requires a value");
             backend_value = argv[index];
+        } else if (argument == "--precision") {
+            if (++index >= argc)
+                throw std::runtime_error("--precision requires a value");
+            precision_value = argv[index];
         } else if (argument == "--cuda-batch-trials") {
             if (++index >= argc)
                 throw std::runtime_error("--cuda-batch-trials requires a value");
@@ -176,7 +197,8 @@ CommandLineOptions parse_command_line(int argc, char *argv[]) {
     std::optional<size_t> batch_trials;
     if (batch_value)
         batch_trials = parse_positive_size(*batch_value, "--cuda-batch-trials");
-    return {parse_backend(backend_value), batch_trials, positional[0], positional[1]};
+    return {parse_backend(backend_value), parse_precision(precision_value), batch_trials,
+            positional[0], positional[1]};
 }
 
 BackendSelection select_backend(BackendRequest request) {
@@ -325,7 +347,8 @@ int main(int argc, char *argv[]) {
             throw std::runtime_error("--cuda-batch-trials requires CUDA backend");
 
         std::cout << "fm_forward: requested backend=" << backend_name(options.backend)
-                  << ", selected backend=" << (selection.backend == Backend::CUDA ? "cuda" : "cpu");
+                  << ", selected backend=" << (selection.backend == Backend::CUDA ? "cuda" : "cpu")
+                  << ", precision=" << precision_name(options.precision);
         if (selection.backend == Backend::CUDA)
             std::cout << ", device=0 (" << selection.device_name << ")";
         std::cout << std::endl;
@@ -612,10 +635,19 @@ int main(int argc, char *argv[]) {
         if (selection.backend == Backend::CUDA) {
             cuda_executor = std::make_unique<fm::CudaXcorrExecutor>(
                 phase_count, cache.max_cc_rows(), cache.max_samples(), max_group_trials,
-                options.cuda_batch_trials, need_psr, need_waveform_scale);
+                options.cuda_batch_trials, need_psr, need_waveform_scale, options.precision);
             std::cout << "fm_forward: CUDA batch capacity=" << cuda_executor->batch_capacity()
                       << std::endl;
         }
+
+        // Reusable FP32 host scratch buffers for CPU FP32 path.
+        const bool is_cpu_f32 = (selection.backend == Backend::OpenMP &&
+                                 options.precision == fm::ComputePrecision::FP32);
+        fm::NormalizedComboFP32 norm_f32;
+        std::vector<float> mt_shared_f32;
+        std::vector<float> mt_combo_f32;
+        if (is_cpu_f32 && shared_mt_grid && !groups.empty())
+            fm::pack_mt_fp32(mt_shared.data(), mt_shared.size() / 6, mt_shared_f32);
 
         // Reusable per-combo row-major [N_phases × n_sub] output scratch buffers.
         std::vector<double> cc_max_sub;
@@ -684,6 +716,30 @@ int main(int argc, char *argv[]) {
                     static_cast<size_t>(n_sub), static_cast<size_t>(cc_pp),
                     need_waveform_scale ? static_cast<size_t>(entry.waveform.n_samples) : 0,
                     maxlag_e, combo_context, shared_mt_grid);
+            } else if (is_cpu_f32) {
+                const float *mt_f32_ptr = nullptr;
+                if (shared_mt_grid) {
+                    mt_f32_ptr = mt_shared_f32.data();
+                } else {
+                    fm::pack_mt_fp32(mt_ptr, static_cast<size_t>(n_sub), mt_combo_f32);
+                    mt_f32_ptr = mt_combo_f32.data();
+                }
+                fm::normalize_combo_fp32(
+                    entry.xcorr.cc.data(), entry.xcorr.synamp.data(), entry.xcorr.obs_norm2,
+                    need_waveform_scale ? entry.waveform.gf.data() : nullptr, phase_count,
+                    static_cast<size_t>(cc_pp),
+                    need_waveform_scale ? static_cast<size_t>(entry.waveform.n_samples) : 0,
+                    norm_f32);
+                fm::launch_xcorr_openmp_f32(mt_f32_ptr, norm_f32.cc.data(), norm_f32.synamp.data(),
+                                            norm_f32.syn_scale.data(), norm_f32.obs_valid.data(),
+                                            cc_max_sub.data(), best_lag_sub.data(),
+                                            need_psr ? energy_sub.data() : nullptr, N_phases, n_sub,
+                                            cc_pp, maxlag_e);
+                if (need_waveform_scale)
+                    fm::launch_waveform_openmp_f32(mt_f32_ptr, norm_f32.gf.data(),
+                                                   norm_f32.gf_scale.data(), amp_scale_sub.data(),
+                                                   sign_scale_sub.data(), N_phases, n_sub,
+                                                   entry.waveform.n_samples);
             } else {
                 fm::launch_xcorr_openmp(mt_ptr, entry.xcorr.cc.data(), entry.xcorr.synamp.data(),
                                         entry.xcorr.obs_norm2, cc_max_sub.data(),

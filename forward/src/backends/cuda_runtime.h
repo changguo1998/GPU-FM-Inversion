@@ -1,6 +1,8 @@
 #ifndef FM_CUDA_RUNTIME_H
 #define FM_CUDA_RUNTIME_H
 
+#include "backends/device.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -30,7 +32,8 @@ CudaProbeResult probe_cuda_device();
 class CudaXcorrExecutor {
   public:
     CudaXcorrExecutor(size_t n_phases, size_t max_cc_rows, size_t max_samples, size_t total_trials,
-                      std::optional<size_t> batch_limit, bool need_energy, bool need_amplitude);
+                      std::optional<size_t> batch_limit, bool need_energy, bool need_amplitude,
+                      ComputePrecision precision = ComputePrecision::FP64);
     ~CudaXcorrExecutor();
     CudaXcorrExecutor(const CudaXcorrExecutor &) = delete;
     CudaXcorrExecutor &operator=(const CudaXcorrExecutor &) = delete;

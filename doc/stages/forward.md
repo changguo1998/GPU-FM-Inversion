@@ -11,11 +11,12 @@ compose) are produced by `assess.jl` — this stage never writes `/misfits`.
 ## Usage
 
 ```bash
-forward/build/forward [--backend auto|cpu|cuda] [--cuda-batch-trials N] \
-    <database.h5> <status_N.h5>
+forward/build/forward [--backend auto|cpu|cuda] [--precision fp64|fp32] \
+    [--cuda-batch-trials N] <database.h5> <status_N.h5>
 ```
 
-环境变量 `FM_FORWARD_BACKEND`、`FM_CUDA_BATCH_TRIALS` 提供相同默认值，CLI 优先。
+环境变量 `FM_FORWARD_BACKEND`、`FM_FORWARD_PRECISION`、`FM_CUDA_BATCH_TRIALS`
+提供相同默认值（默认 `auto` / `fp64`），CLI 优先。
 `driver.sh` 可用 `FM_FORWARD_EXE` 选择 binary。Exit code 0 on success。
 
 ### Backend 选择
@@ -65,6 +66,13 @@ cc_max       = max_lag cc_norm[lag]                     (signed Float64)
 每个 `(phase, trial)` work item 在 lag 循环前预计算 `mᵀAm` 的 21 个上三角系数，lag 内只读取紧凑的 21 元上三角 `synamp`，并用有符号平方分值 `(cc_syn/‖obs‖)·|cc_syn/‖obs‖ / syn_norm²` 比较大小，仅在循环结束后计算 1 次 `sqrt`；CPU OpenMP 路径采用 8-trial SIMD 分块（余数回退 `*_work_item`）。CPU 和 CUDA 调用同一份 work-item 公式。
 
 `DataCache` 采用单 combo 流式复用：`prepare()` 按唯一 `freq_idx` 仅读并缓存一次 `obs`/`obs_norm2`，并对全部 combo 的 GF 数据集做元数据形状预检；`load_combo()` 复写同一组扁平缓冲，用正向前缀和（`lag ≥ 0`）与反向后缀和（`lag < 0`）以 `O(N + maxlag)` 计算 `synamp`（纯加法零抵消），`cc` 按 `(phase, lag)` OpenMP 无分支归约。
+
+可选归一化 FP32 路径（`--precision fp32` / `FM_FORWARD_PRECISION=fp32`）在 host
+侧以 FP64 按震相对 `synamp`/`cc`/`gf` 做最大值归一化（`O(1)` 量级）后转为 `float`，
+防止大/小振幅波形溢出或下溢；`energy` 与 `amp_scale` 输出乘回 FP64 尺度因子，
+HDF5 schema 仍保持 `Float64`。OpenMP FP32 使用 16-trial 分块；CUDA FP32
+使用 `(trial, phase)` 二维网格、共享内存分块（lag tile=32，sample tile=64）、
+`fmaf` 与 `rsqrtf`，消费级 GPU 上可避开 1:64 的 FP64 算力瓶颈。
 
 The per-lag `synamp` uses the **same shift direction as the dot products**
 (GF shifted by −lag), so the normalization obeys Cauchy–Schwarz and `cc ≤ 1`.

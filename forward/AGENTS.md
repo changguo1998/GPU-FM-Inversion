@@ -51,6 +51,13 @@ forward/
   trial-fastest outputs `[N_phases × N_trials]`. XCorr avoids per-lag `sqrt` via
   signed squared score comparison; OpenMP launchers use 8-trial SIMD blocking;
   CUDA writes back pitched slices via `cudaMemcpy2D`.
+- Optional normalized FP32 compute path (`--precision fp64|fp32` or
+  `FM_FORWARD_PRECISION`, default `fp64`): host normalizes `cc`/`synamp`/`gf`
+  per phase in FP64 into `O(1)` FP32 arrays (`kernels/fp32_norm.h`) and
+  rescales `energy`/`amp_scale` back to FP64. OpenMP uses 16-trial blocking;
+  CUDA kernels (`*_kernel_f32.cu`) use 2D `(trial, phase)` grids, shared-memory
+  tiling (`32` lags / `64` samples), `fmaf`, and `rsqrtf` while HDF5 outputs
+  remain `Float64`.
 - maxlag derived from the validated common XcorrP/XcorrS config, clamped to
   `(window_len-1)/2` in DataCache; reduction loop uses the clamped stride.
 - station indices 0-based internally, 1-based in HDF5.
@@ -71,13 +78,14 @@ cmake --build forward/build -j8
 CUDACXX=/path/to/nvcc cmake -S forward -B forward/build-cuda \
     -DFM_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120
 cmake --build forward/build-cuda -j8
-./forward/build-cuda/forward --backend cuda --cuda-batch-trials 10000 \
-    <database.h5> <status_N.h5>
+./forward/build-cuda/forward --backend cuda --precision fp32 \
+    --cuda-batch-trials 10000 <database.h5> <status_N.h5>
 ```
 
-CLI `--backend` overrides `FM_FORWARD_BACKEND`; `--cuda-batch-trials` overrides
-`FM_CUDA_BATCH_TRIALS`. `auto` selects CUDA when available, falls back only for
-not-compiled/no-device, and propagates other initialization errors.
+CLI `--backend` overrides `FM_FORWARD_BACKEND`; `--precision` overrides
+`FM_FORWARD_PRECISION` (`fp64` default, `fp32` opt-in); `--cuda-batch-trials`
+overrides `FM_CUDA_BATCH_TRIALS`. `auto` selects CUDA when available, falls
+back only for not-compiled/no-device, and propagates other initialization errors.
 
 Exact-match contract vs Julia reference is covered by
 `tests/stages/forward_test.jl` (independent P+S Julia recomputation, ≤1e-9).

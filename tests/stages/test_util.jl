@@ -33,19 +33,21 @@ function forward_executable()
 end
 
 """
-    run_forward(database, status; backend, batch_trials, env) -> result
+    run_forward(database, status; backend, precision, batch_trials, env) -> result
 
-Run the selected forward binary with optional backend and CUDA batch arguments.
+Run the selected forward binary with optional backend, precision, and CUDA batch arguments.
 """
 function run_forward(
     database::AbstractString,
     status::AbstractString;
     backend = nothing,
+    precision = nothing,
     batch_trials = nothing,
     env = nothing,
 )
     args = String[forward_executable()]
     backend === nothing || append!(args, ["--backend", string(backend)])
+    precision === nothing || append!(args, ["--precision", string(precision)])
     batch_trials === nothing || append!(args, ["--cuda-batch-trials", string(batch_trials)])
     append!(args, [database, status])
     cmd = Cmd(args)
