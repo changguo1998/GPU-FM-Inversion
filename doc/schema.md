@@ -291,8 +291,8 @@ Julia `assess.jl`). Grouped by canonical key `{Operator}{Phase}[_{channel}]`
 | `Xcorr{P,S}` | `cc_max` | Float64 | `[N_phases × N_trials]` | signed max normalized CC value |
 | `Xcorr{P,S}` | `best_lag` | Int32 | `[N_phases × N_trials]` | best-lag offset (samples, relative to maxlag) |
 | `Xcorr{P,S}` | `syn_energy` | Float64 | `[N_phases × N_trials]` | center-lag `mᵀGᵀGm`; written when PSR is active |
-| `XcorrP` | `amp_scale` | Float64 | `[N_phases × N_trials]` | half peak-to-peak synthetic amplitude |
-| `XcorrP` | `sign_scale` | Int8 | `[N_phases × N_trials]` | sign of the earlier min/max extremum |
+| `Xcorr{P,S}` | `amp_scale` | Float64 | `[N_phases × N_trials]` | half peak-to-peak synthetic amplitude |
+| `Xcorr{P,S}` | `sign_scale` | Int8 | `[N_phases × N_trials]` | sign of the earlier min/max extremum |
 
 `assess.jl` transforms these into final misfits via Output extractors
 (Level 1) and Composers (Level 2). See `doc/misfit-decomposition.md`.

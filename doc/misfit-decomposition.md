@@ -45,7 +45,7 @@ C++ forward (kernel 重计算) ──HDF5──▶ /intermediates/  ──HDF5�
 database.h5 (obs, gf, synamp, obs_norm2, ...)
    ▼
 C++ forward：按 (operator, phase, channel) 去重跑 kernel → /intermediates/
-   XcorrP/S:  cc_max, best_lag, syn_energy; XcorrP: amp_scale, sign_scale
+   XcorrP/S:  cc_max, best_lag, syn_energy, amp_scale, sign_scale
    ▼
 Julia assess：
    Output Extractor:  cc_max → 1.0-cc_max；best_lag → best_lag*dt
@@ -63,8 +63,8 @@ Julia assess：
 | `Xcorr{P,S}` | `cc_max` | Float64 | `[N_phases × N_trials]` | 最大归一化 CC 值 |
 | `Xcorr{P,S}` | `best_lag` | Int32 | `[N_phases × N_trials]` | 相对 maxlag 偏移（采样点；extractor ×dt 转秒） |
 | `Xcorr{P,S}` | `syn_energy` | Float64 | `[N_phases × N_trials]` | 中心 lag 二次型能量（PSR 按需） |
-| `XcorrP` | `amp_scale` | Float64 | `[N_phases × N_trials]` | 半峰峰值（极性按需） |
-| `XcorrP` | `sign_scale` | Int8 | `[N_phases × N_trials]` | 较早 min/max 极值的符号 |
+| `Xcorr{P,S}` | `amp_scale` | Float64 | `[N_phases × N_trials]` | 半峰峰值（极性/波形尺度按需，P/S 均输出） |
+| `Xcorr{P,S}` | `sign_scale` | Int8 | `[N_phases × N_trials]` | 较早 min/max 极值的符号（P/S 均输出） |
 
 kernel 同时记录 signed CC 最大值的 `best_k`，输出 `cc_max_out` 与
 `best_lag_out = best_k - maxlag`（不再写 `1.0 - cc_max`）。性能开销可忽略。

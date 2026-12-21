@@ -146,6 +146,32 @@ function reference_cc(
     return best, bestl
 end
 
+"""
+    reference_waveform_scale(gf_mat, m) -> (energy, amp_scale, sign_scale)
+
+Recompute center-lag synthetic energy, half peak-to-peak amplitude, and the sign
+of the earlier extremum in exact component order `c = 1:6`.
+"""
+function reference_waveform_scale(gf_mat::Matrix{Float64}, m::Vector{Float64})
+    n_samples = size(gf_mat, 2)
+    syn = Vector{Float64}(undef, n_samples)
+    energy = 0.0
+    for t in 1:n_samples
+        val = 0.0
+        for c in 1:6
+            val += gf_mat[c, t] * m[c]
+        end
+        syn[t] = val
+        energy += val * val
+    end
+    xmin, imin = findmin(syn)
+    xmax, imax = findmax(syn)
+    amp_scale = (xmax - xmin) / 2.0
+    extreme = imin <= imax ? xmin : xmax
+    sign_scale = extreme > 0.0 ? Int8(1) : (extreme < 0.0 ? Int8(-1) : Int8(0))
+    return (energy = energy, amp_scale = amp_scale, sign_scale = sign_scale)
+end
+
 function replace_dataset!(path::AbstractString, dataset::AbstractString, value)
     h5open(path, "r+") do f
         delete_object(f, dataset)
@@ -180,6 +206,9 @@ end
             Int32(0),
         )
         generated_trials = Search.generate_trials(strat)
+        status_contiguous = joinpath(status_dir, "status_contiguous.h5")
+        cp(status0, status_contiguous)
+        IO.write_trials(status_contiguous, generated_trials)
         order =
             vcat(2:2:length(generated_trials.strike_idx), 1:2:length(generated_trials.strike_idx))
         trials = IO.TrialSet(
@@ -240,6 +269,12 @@ end
         h5open(status0, "r") do f
             global _CC = read(f["/intermediates/XcorrS/cc_max"])
             global _LAG = read(f["/intermediates/XcorrS/best_lag"])
+            global _INTERS = Dict(
+                key => Dict(
+                    ds => read(f["/intermediates/$key/$ds"]) for
+                    ds in ("cc_max", "best_lag", "syn_energy", "amp_scale", "sign_scale")
+                ) for key in ("XcorrP", "XcorrS")
+            )
             global _TS = read(f["/trials/strike_idx"])
             global _TD = read(f["/trials/dip_idx"])
             global _TR = read(f["/trials/rake_idx"])
@@ -249,41 +284,75 @@ end
             global _TDURATION = read(f["/trials/duration_idx"])
         end
 
+        @testset "contiguous vs shuffled parity" begin
+            fwd_contig = run_forward(db, status_contiguous; backend = test_cuda ? "cpu" : nothing)
+            @test fwd_contig.ok
+            @test isempty(fwd_contig.stderr)
+            h5open(status_contiguous, "r") do f
+                for key in ("XcorrP", "XcorrS"),
+                    ds in ("cc_max", "best_lag", "syn_energy", "amp_scale", "sign_scale")
+
+                    contig = read(f["/intermediates/$key/$ds"])
+                    @test contig[order, :] == _INTERS[key][ds]
+                end
+            end
+        end
+
         @testset "output shapes" begin
             @test size(_CC) == (N_trials, _NENT)  # HDF5.jl reads C-order [N,phases]
             @test size(_LAG) == (N_trials, _NENT)
             @test all(-1.0 .<= _CC .<= 1.0)
             @test all(-150 .<= _LAG .<= 150)
+            for key in ("XcorrP", "XcorrS")
+                n_ent = length(_XCORR_INPUTS[key].obs_norm2)
+                @test size(_INTERS[key]["syn_energy"]) == (N_trials, n_ent)
+                @test size(_INTERS[key]["amp_scale"]) == (N_trials, n_ent)
+                @test size(_INTERS[key]["sign_scale"]) == (N_trials, n_ent)
+                @test eltype(_INTERS[key]["syn_energy"]) == Float64
+                @test eltype(_INTERS[key]["amp_scale"]) == Float64
+                @test eltype(_INTERS[key]["sign_scale"]) == Int8
+            end
         end
 
         @testset "reference match (kernel math + MT layout + non-DC + shifted epicenter)" begin
             max_dcc = 0.0
             max_dlag = 0
-            xcorr_s = _XCORR_INPUTS["XcorrS"]
-            for t in 1:N_trials
-                loc = Int(_TLOC[t])
-                gf3 = xcorr_s.gfs[(loc, Int(_TDURATION[t]))]
-                m = sdr_to_mt(
-                    _STRIKE[_TS[t]],
-                    _DIP[_TD[t]],
-                    _RAKE[_TR[t]],
-                    _ISO[_TISO[t]],
-                    _CLVD[_TCLVD[t]],
-                )
-                for ph in 1:_NENT
-                    rb, rl = reference_cc(
-                        vec(xcorr_s.obs[ph, :]),
-                        gf3[ph, :, :],
-                        m,
-                        xcorr_s.obs_norm2[ph],
-                        150,
+            for key in ("XcorrP", "XcorrS")
+                inputs = _XCORR_INPUTS[key]
+                inters = _INTERS[key]
+                n_ent = length(inputs.obs_norm2)
+                for t in 1:N_trials
+                    loc = Int(_TLOC[t])
+                    gf3 = inputs.gfs[(loc, Int(_TDURATION[t]))]
+                    m = sdr_to_mt(
+                        _STRIKE[_TS[t]],
+                        _DIP[_TD[t]],
+                        _RAKE[_TR[t]],
+                        _ISO[_TISO[t]],
+                        _CLVD[_TCLVD[t]],
                     )
-                    fb = _CC[t, ph]
-                    fl = _LAG[t, ph]
-                    @test rb ≈ fb atol = 1e-9
-                    @test rl == fl
-                    max_dcc = max(max_dcc, abs(rb - fb))
-                    max_dlag = max(max_dlag, abs(rl - fl))
+                    for ph in 1:n_ent
+                        gf_mat = gf3[ph, :, :]
+                        rb, rl = reference_cc(
+                            vec(inputs.obs[ph, :]),
+                            gf_mat,
+                            m,
+                            inputs.obs_norm2[ph],
+                            150,
+                        )
+                        fb = inters["cc_max"][t, ph]
+                        fl = inters["best_lag"][t, ph]
+                        @test rb ≈ fb atol = 1e-9
+                        @test rl == fl
+                        if key == "XcorrS"
+                            max_dcc = max(max_dcc, abs(rb - fb))
+                            max_dlag = max(max_dlag, abs(rl - fl))
+                        end
+                        ws = reference_waveform_scale(gf_mat, m)
+                        @test inters["syn_energy"][t, ph] ≈ ws.energy rtol = 1e-9 atol = 1e-9
+                        @test inters["amp_scale"][t, ph] ≈ ws.amp_scale rtol = 1e-9 atol = 1e-9
+                        @test inters["sign_scale"][t, ph] == ws.sign_scale
+                    end
                 end
             end
             @test max_dcc < 1e-9
@@ -292,10 +361,11 @@ end
 
         if test_cuda
             @testset "CUDA parity" begin
+                parity_datasets = ("cc_max", "best_lag", "syn_energy", "amp_scale", "sign_scale")
                 cpu_outputs = h5open(status0, "r") do f
                     Dict(
                         (key, dataset) => read(f["/intermediates/$key/$dataset"]) for
-                        key in ("XcorrP", "XcorrS") for dataset in ("cc_max", "best_lag")
+                        key in ("XcorrP", "XcorrS") for dataset in parity_datasets
                     )
                 end
                 for batch in (nothing, 1, 7, 8)
@@ -308,12 +378,34 @@ end
                         for key in ("XcorrP", "XcorrS")
                             cc = read(f["/intermediates/$key/cc_max"])
                             lag = read(f["/intermediates/$key/best_lag"])
+                            energy = read(f["/intermediates/$key/syn_energy"])
+                            amp = read(f["/intermediates/$key/amp_scale"])
+                            sgn = read(f["/intermediates/$key/sign_scale"])
                             @test eltype(cc) == Float64
                             @test eltype(lag) == Int32
+                            @test eltype(energy) == Float64
+                            @test eltype(amp) == Float64
+                            @test eltype(sgn) == Int8
                             @test size(cc) == size(cpu_outputs[(key, "cc_max")])
                             @test size(lag) == size(cpu_outputs[(key, "best_lag")])
+                            @test size(energy) == size(cpu_outputs[(key, "syn_energy")])
+                            @test size(amp) == size(cpu_outputs[(key, "amp_scale")])
+                            @test size(sgn) == size(cpu_outputs[(key, "sign_scale")])
                             @test maximum(abs.(cc .- cpu_outputs[(key, "cc_max")])) <= 1e-9
                             @test lag == cpu_outputs[(key, "best_lag")]
+                            @test isapprox(
+                                energy,
+                                cpu_outputs[(key, "syn_energy")];
+                                rtol = 1e-9,
+                                atol = 1e-9,
+                            )
+                            @test isapprox(
+                                amp,
+                                cpu_outputs[(key, "amp_scale")];
+                                rtol = 1e-9,
+                                atol = 1e-9,
+                            )
+                            @test sgn == cpu_outputs[(key, "sign_scale")]
 
                             inputs = _XCORR_INPUTS[key]
                             for t in 1:N_trials
@@ -335,6 +427,10 @@ end
                                     )
                                     @test cc[t, ph] ≈ rb atol = 1e-9
                                     @test lag[t, ph] == rl
+                                    ws = reference_waveform_scale(gf[ph, :, :], m)
+                                    @test energy[t, ph] ≈ ws.energy rtol = 1e-9 atol = 1e-9
+                                    @test amp[t, ph] ≈ ws.amp_scale rtol = 1e-9 atol = 1e-9
+                                    @test sgn[t, ph] == ws.sign_scale
                                 end
                             end
                         end
@@ -346,7 +442,7 @@ end
                         h5open(cuda_status, "r") do f
                             @test !haskey(f, "/intermediates.__tmp__")
                             @test !haskey(f, "/intermediates.__backup__")
-                            for key in ("XcorrP", "XcorrS"), dataset in ("cc_max", "best_lag")
+                            for key in ("XcorrP", "XcorrS"), dataset in parity_datasets
                                 @test read(f["/intermediates/$key/$dataset"]) ==
                                       cpu_outputs[(key, dataset)]
                             end

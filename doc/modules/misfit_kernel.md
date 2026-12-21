@@ -8,7 +8,7 @@ OpenMP and CUDA. PSR and normalized polarity semantics are evaluated by Julia.
 
 ## Used By
 
-- `main.cpp` — launched per `(freq_idx, depth_idx, duration_idx)` combo
+- `main.cpp` — launched per `(freq_idx, location_idx, duration_idx)` combo
 
 ## XCorr shared formula and launchers
 
@@ -65,66 +65,20 @@ energy_out   // optional [N_phases × N_trials] center-lag energy
 `waveform_scale_work_item` forms `Gm` sample by sample, then returns
 `amp_scale=(maximum-minimum)/2` and `sign_scale`, the sign of whichever global
 minimum/maximum occurs first. One work item handles one `(phase, trial)` pair;
-OpenMP and CUDA call the same implementation.
+OpenMP and CUDA call the same implementation. Both `XcorrP` and `XcorrS`
+outputs are written when waveform scaling is active.
 
-## Legacy standalone Polarity kernel
-
-**Outputs (intermediate products):**
-
-```
-dot_value = Σᵢ pol_vec[station][i] · mt[trial][i]     // raw dot product → dot_value_out
-syn_sign  = sign(dot_value)                            // → syn_sign_out (Int8)
-```
-
-Misfit is derived in Julia assess: `misfit = (syn_sign == obs_pol) ? 0.0 : 1.0`.
-Missing polarity (obs_pol is NaN, or obs_pol == 0.0 with zero pol_vec) returns
-NaN to signal "not applicable".
-
-**Signature (matches polarity_kernel.h):**
-
-```cpp
-namespace fm {
-template <Backend B>
-void launch_polarity_kernel(const double *mt,        // N_trials × 6, column-major
-                            const double *pol_vec,   // N_stations × 6, column-major
-                            int8_t *syn_sign_out,    // N_stations × N_trials
-                            double *dot_value_out,   // N_stations × N_trials
-                            int N_stations, int N_trials);
-}
-```
-
-## Legacy standalone PSR kernel
-
-Header-only template exists in `psr_kernel.h`; `launch_psr_kernel` is defined
-but **never called** in the current pipeline (PSR input reductions are not
-precomputed in `database.h5`). Signature retained for reference:
-
-```cpp
-namespace fm {
-template <Backend B>
-void launch_psr_kernel(
-    const double *mt,      // N_trials × 6, column-major
-    const double *amp_P,   // N_stations × 6 × 6, column-major
-    const double *amp_S,   // N_stations × 6 × 6, column-major
-    const double *obs_psr, // N_stations
-    double *misfit,        // N_stations × N_trials, column-major
-    int N_stations, int N_trials);
-}
-```
-
-Missing stations (obs_psr is NaN, or amplitude near zero) returns NaN.
-
-The active PSR path does not call this legacy kernel. Julia assess evaluates:
-
-```
-misfit = (log(rms(S_obs)/rms(P_obs)) - log(rms(S_syn)/rms(P_syn)))²
-```
+Legacy standalone Polarity (`polarity_kernel.h`) and PSR (`psr_kernel.h`) kernel
+headers have been removed from `forward/src/kernels/`; active PSR and polarity
+objectives are evaluated by Julia `assess.jl` from the shared XCorr intermediates.
 
 ## Launch Strategy (per combo in main.cpp)
 
-XCorr reductions are uploaded once per combo. CPU evaluates the combo directly;
-CUDA packs original (possibly shuffled) trial order into reusable batch buffers,
-then scatters returned columns to the full host output:
+XCorr reductions are uploaded once per combo. Single-pass grouping detects
+contiguous `(freq_idx, location_idx, duration_idx)` ranges in `/trials` and
+passes a zero-copy slice of `mt_xcorr_host` directly to CPU/CUDA; shuffled
+inputs fall back to a reusable gather scratch buffer. CUDA packs trials into
+reusable batch buffers and scatters returned columns to the full host output:
 
 ```cpp
 fm::launch_xcorr_openmp(...);

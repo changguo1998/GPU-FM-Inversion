@@ -6,11 +6,11 @@
 #include <hdf5.h>
 #include <iostream>
 #include <limits>
-#include <map>
 #include <memory>
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -19,7 +19,6 @@
 #include "data_cache.h"
 #include "hdf5_io.h"
 #include "intermediates_transaction.h"
-#include "kernels/polarity_kernel.h"
 #include "kernels/waveform_kernel.h"
 #include "kernels/xcorr_kernel.h"
 #include "mt_utils.h"
@@ -32,7 +31,7 @@
 // Per-module config metadata read from database.h5:/config/{Module}/
 struct ModuleConfig {
     std::string name;
-    std::string op;      // "Xcorr" / "Polarity"
+    std::string op;      // "Xcorr" / "Expression"
     std::string phase;   // "P" / "S"
     std::string channel; // "" or "H"/"V"
     bool is_composed;
@@ -45,6 +44,14 @@ struct XCorrConfigContract {
     std::vector<int> band_low;
     std::vector<int> band_high;
     std::vector<double> trim;
+};
+
+struct ComboGroup {
+    CacheKey key;
+    bool is_contiguous = true;
+    int begin = 0;
+    int count = 0;
+    std::vector<int> indices; // populated only when !is_contiguous
 };
 
 enum class BackendRequest { Auto, Cpu, Cuda };
@@ -153,7 +160,7 @@ std::string intermediate_key(const ModuleConfig &module) {
 
 void validate_intermediates_group(Hdf5Handle &file, const std::string &root,
                                   const std::vector<ModuleConfig> &modules, int n_p, int n_s,
-                                  int n_stations, int n_trials, bool need_psr, bool need_polarity) {
+                                  int n_trials, bool need_psr, bool need_waveform_scale) {
     if (!file.group_exists(root.c_str()))
         throw std::runtime_error(root + ": group does not exist");
 
@@ -174,7 +181,7 @@ void validate_intermediates_group(Hdf5Handle &file, const std::string &root,
             if (need_psr)
                 file.validate_dataset_2d((group + "/syn_energy").c_str(), H5T_NATIVE_DOUBLE, n_p,
                                          n_trials);
-            if (need_polarity) {
+            if (need_waveform_scale) {
                 file.validate_dataset_2d((group + "/amp_scale").c_str(), H5T_NATIVE_DOUBLE, n_p,
                                          n_trials);
                 file.validate_dataset_2d((group + "/sign_scale").c_str(), H5T_NATIVE_INT8, n_p,
@@ -187,15 +194,21 @@ void validate_intermediates_group(Hdf5Handle &file, const std::string &root,
             if (need_psr)
                 file.validate_dataset_2d((group + "/syn_energy").c_str(), H5T_NATIVE_DOUBLE, n_s,
                                          n_trials);
-        } else if (module.op == "Polarity") {
-            file.validate_dataset_2d((group + "/syn_sign").c_str(), H5T_NATIVE_INT8, n_stations,
-                                     n_trials);
-            file.validate_dataset_2d((group + "/dot_value").c_str(), H5T_NATIVE_DOUBLE, n_stations,
-                                     n_trials);
+            if (need_waveform_scale) {
+                file.validate_dataset_2d((group + "/amp_scale").c_str(), H5T_NATIVE_DOUBLE, n_s,
+                                         n_trials);
+                file.validate_dataset_2d((group + "/sign_scale").c_str(), H5T_NATIVE_INT8, n_s,
+                                         n_trials);
+            }
         } else {
             throw std::runtime_error("unsupported intermediate module: " + module.name);
         }
     }
+}
+
+void release_vector(std::vector<int> &values) {
+    values.clear();
+    values.shrink_to_fit();
 }
 
 int main(int argc, char *argv[]) {
@@ -215,15 +228,14 @@ int main(int argc, char *argv[]) {
         const std::string &database_path = options.database_path;
         const std::string &status_path = options.status_path;
 
-        // 1. Read trials from status_N.h5
+        // 1. Read trials from status_N.h5 and physical axes from database.h5:/paraspace
         Hdf5Handle status_file;
         status_file.open(status_path.c_str(), H5F_ACC_RDWR);
 
-        // Physical axis values from /paraspace (sole authority); trials carry indices
         Hdf5Handle db_reader;
         db_reader.open(database_path.c_str(), H5F_ACC_RDONLY);
 
-        int N_trials = status_file.read_int_scalar("/trials/N_trials");
+        const int N_trials = status_file.read_int_scalar("/trials/N_trials");
 
         auto s_idx_host = status_file.read_int_1d("/trials/strike_idx");
         auto d_idx_host = status_file.read_int_1d("/trials/dip_idx");
@@ -234,16 +246,16 @@ int main(int argc, char *argv[]) {
         auto f_idx_host = status_file.read_int_1d("/trials/freq_idx");
         auto duration_idx_host = status_file.read_int_1d("/trials/duration_idx");
 
-        auto strike_vals = db_reader.read_double_1d("/paraspace/strike");
-        auto dip_vals = db_reader.read_double_1d("/paraspace/dip");
-        auto rake_vals = db_reader.read_double_1d("/paraspace/rake");
-        auto iso_vals = db_reader.read_double_1d("/paraspace/iso");
-        auto clvd_vals = db_reader.read_double_1d("/paraspace/clvd");
-        auto lat_vals = db_reader.read_double_1d("/paraspace/latitude");
-        auto lon_vals = db_reader.read_double_1d("/paraspace/longitude");
-        auto depth_vals = db_reader.read_double_1d("/paraspace/depth");
-        auto frequency_vals = db_reader.read_double_1d("/paraspace/frequency");
-        auto duration_vals = db_reader.read_double_1d("/paraspace/duration");
+        const auto strike_vals = db_reader.read_double_1d("/paraspace/strike");
+        const auto dip_vals = db_reader.read_double_1d("/paraspace/dip");
+        const auto rake_vals = db_reader.read_double_1d("/paraspace/rake");
+        const auto iso_vals = db_reader.read_double_1d("/paraspace/iso");
+        const auto clvd_vals = db_reader.read_double_1d("/paraspace/clvd");
+        const auto lat_vals = db_reader.read_double_1d("/paraspace/latitude");
+        const auto lon_vals = db_reader.read_double_1d("/paraspace/longitude");
+        const auto depth_vals = db_reader.read_double_1d("/paraspace/depth");
+        const auto frequency_vals = db_reader.read_double_1d("/paraspace/frequency");
+        const auto duration_vals = db_reader.read_double_1d("/paraspace/duration");
 
         if (depth_vals.empty() || lat_vals.size() != depth_vals.size() ||
             lon_vals.size() != depth_vals.size()) {
@@ -278,76 +290,109 @@ int main(int argc, char *argv[]) {
                 throw std::runtime_error("/paraspace/clvd value out of range [-0.5, 0.5]");
         }
 
+        // 2. SDR + ISO/CLVD → MT conversion directly into row-major [6 × N_trials]
+        //    and single-pass combo grouping with contiguous-slice fast path.
         const size_t trial_count = static_cast<size_t>(N_trials);
-        std::vector<Trial> trials(trial_count);
-        for (int i = 0; i < N_trials; ++i) {
-            int32_t si = static_cast<int32_t>(s_idx_host[i]);
-            int32_t di = static_cast<int32_t>(d_idx_host[i]);
-            int32_t ri = static_cast<int32_t>(r_idx_host[i]);
-            int32_t isoi = static_cast<int32_t>(iso_idx_host[i]);
-            int32_t clvdi = static_cast<int32_t>(clvd_idx_host[i]);
-            int32_t loci = static_cast<int32_t>(loc_idx_host[i]);
-            int32_t fi = static_cast<int32_t>(f_idx_host[i]);
-            int32_t dui = static_cast<int32_t>(duration_idx_host[i]);
-            trials[i] = Trial {si,
-                               di,
-                               ri,
-                               isoi,
-                               clvdi,
-                               loci,
-                               fi,
-                               dui,
-                               strike_vals[static_cast<size_t>(si - 1)],
-                               dip_vals[static_cast<size_t>(di - 1)],
-                               rake_vals[static_cast<size_t>(ri - 1)],
-                               iso_vals[static_cast<size_t>(isoi - 1)],
-                               clvd_vals[static_cast<size_t>(clvdi - 1)]};
-        }
-
-        // 2. SDR + ISO/CLVD → MT conversion (host-side, degrees to radians)
-        // XCorr uses [6 × N_trials] (LayoutLeft), Polarity uses [N_trials × 6]
         const size_t mt_count = fm::checked_mul(trial_count, 6, "moment tensor");
         std::vector<double> mt_xcorr_host(mt_count);
-        std::vector<double> mt_pol_host(mt_count);
 
         const double deg2rad = M_PI / 180.0;
+        std::vector<ComboGroup> groups;
+        std::unordered_map<CacheKey, size_t, CacheKeyHash> group_of_key;
+        size_t last_group = 0;
         for (int t = 0; t < N_trials; ++t) {
-            MomentTensor mt = sdr_to_mt(trials[t].strike * deg2rad, trials[t].dip * deg2rad,
-                                        trials[t].rake * deg2rad, trials[t].iso, trials[t].clvd);
-            double comps[6] = {mt.Mxx, mt.Myy, mt.Mzz, mt.Mxy, mt.Mxz, mt.Myz};
-            for (int c = 0; c < 6; ++c)
-                mt_xcorr_host[c + t * 6] = comps[c];
-            for (int c = 0; c < 6; ++c)
-                mt_pol_host[t + c * N_trials] = comps[c];
+            const MomentTensor mt =
+                sdr_to_mt(strike_vals[static_cast<size_t>(s_idx_host[t] - 1)] * deg2rad,
+                          dip_vals[static_cast<size_t>(d_idx_host[t] - 1)] * deg2rad,
+                          rake_vals[static_cast<size_t>(r_idx_host[t] - 1)] * deg2rad,
+                          iso_vals[static_cast<size_t>(iso_idx_host[t] - 1)],
+                          clvd_vals[static_cast<size_t>(clvd_idx_host[t] - 1)]);
+            double *dst = mt_xcorr_host.data() + static_cast<size_t>(t) * 6;
+            dst[0] = mt.Mxx;
+            dst[1] = mt.Myy;
+            dst[2] = mt.Mzz;
+            dst[3] = mt.Mxy;
+            dst[4] = mt.Mxz;
+            dst[5] = mt.Myz;
+
+            const CacheKey key {f_idx_host[t], loc_idx_host[t], duration_idx_host[t]};
+            size_t group_index = 0;
+            if (!groups.empty() && groups[last_group].key == key) {
+                group_index = last_group;
+            } else {
+                const auto it = group_of_key.find(key);
+                if (it == group_of_key.end()) {
+                    group_index = groups.size();
+                    groups.push_back(ComboGroup {key, true, t, 1, {}});
+                    group_of_key.emplace(key, group_index);
+                    last_group = group_index;
+                    continue;
+                }
+                group_index = it->second;
+            }
+
+            ComboGroup &group = groups[group_index];
+            if (group.is_contiguous && t == group.begin + group.count) {
+                ++group.count;
+            } else {
+                if (group.is_contiguous) {
+                    group.indices.reserve(static_cast<size_t>(group.count) + 1);
+                    for (int k = 0; k < group.count; ++k)
+                        group.indices.push_back(group.begin + k);
+                    group.is_contiguous = false;
+                }
+                group.indices.push_back(t);
+                ++group.count;
+            }
+            last_group = group_index;
         }
 
-        // 3. Read module config from database.h5:/config (db_reader open above)
-        auto module_names = db_reader.read_string_1d("/config/misfit_modules");
+        // Release trial index vectors once MT buffer and combo groups are built.
+        release_vector(s_idx_host);
+        release_vector(d_idx_host);
+        release_vector(r_idx_host);
+        release_vector(iso_idx_host);
+        release_vector(clvd_idx_host);
+        release_vector(loc_idx_host);
+        release_vector(f_idx_host);
+        release_vector(duration_idx_host);
+
+        std::vector<CacheKey> combos;
+        combos.reserve(groups.size());
+        for (const auto &group : groups)
+            combos.push_back(group.key);
+
+        // 3. Read module config from database.h5:/config
+        const auto module_names = db_reader.read_string_1d("/config/misfit_modules");
         std::vector<ModuleConfig> modules;
         for (const auto &m : module_names) {
             ModuleConfig mc;
             mc.name = m;
-            std::string base = "/config/" + m + "/";
+            const std::string base = "/config/" + m + "/";
             mc.op = db_reader.read_string_scalar((base + "operator").c_str());
             mc.is_composed = db_reader.read_int_scalar((base + "is_composed").c_str()) != 0;
             if (!mc.is_composed) {
+                if (mc.op != "Xcorr")
+                    throw std::runtime_error("unsupported base operator: " + mc.op + " (module " +
+                                             mc.name + ")");
                 mc.phase = db_reader.read_string_scalar((base + "phase").c_str());
                 mc.channel = db_reader.read_string_scalar((base + "channel").c_str());
             } else if (db_reader.group_exists((base + "primitives").c_str())) {
                 mc.primitives = db_reader.read_string_1d((base + "primitives").c_str());
             }
-            modules.push_back(mc);
+            modules.push_back(std::move(mc));
         }
 
         bool need_psr = false;
-        bool need_polarity = false;
+        bool need_waveform_scale = false;
         for (const auto &module : modules) {
             need_psr = need_psr || (module.is_composed && module.op == "Psr");
-            need_polarity = need_polarity || (module.is_composed && module.op == "Polarity");
+            need_waveform_scale =
+                need_waveform_scale || (module.is_composed && module.op == "Polarity");
             for (const auto &primitive : module.primitives) {
                 need_psr = need_psr || primitive == "energy" || primitive == "rms";
-                need_polarity =
-                    need_polarity || primitive == "amp_scale" || primitive == "sign_scale";
+                need_waveform_scale =
+                    need_waveform_scale || primitive == "amp_scale" || primitive == "sign_scale";
             }
         }
 
@@ -386,13 +431,6 @@ int main(int argc, char *argv[]) {
         if (!has_xcorr_config)
             throw std::runtime_error("no active XCorr module configured");
 
-        if (selection.backend == Backend::CUDA) {
-            for (const auto &module : modules) {
-                if (!module.is_composed && module.op != "Xcorr")
-                    throw std::runtime_error("CUDA backend supports only active XCorr operators");
-            }
-        }
-
         // Read P/S station indices from the first base XCorr module per phase.
         std::string p_data_module, s_data_module;
         for (const auto &module : modules) {
@@ -425,30 +463,16 @@ int main(int argc, char *argv[]) {
             fm::checked_add(static_cast<size_t>(n_p), static_cast<size_t>(n_s), "phase count");
         if (phase_count > static_cast<size_t>(std::numeric_limits<int>::max()))
             throw std::runtime_error("phase count exceeds INT_MAX");
-        int N_phases = static_cast<int>(phase_count);
+        const int N_phases = static_cast<int>(phase_count);
 
         int N_stations = 0;
         for (int s : st_idx_vec)
             if (s + 1 > N_stations)
                 N_stations = s + 1;
 
-        // P-phase -> station, S-phase -> station maps (for polarity)
-        std::vector<int> p_phase_of_station(N_stations, -1);
-        std::vector<int> s_phase_of_station(N_stations, -1);
-        for (int ph = 0; ph < n_p; ++ph) {
-            int s = st_idx_vec[ph];
-            if (s >= 0 && s < N_stations && p_phase_of_station[s] < 0)
-                p_phase_of_station[s] = ph;
-        }
-        for (int ph = 0; ph < n_s; ++ph) {
-            int s = st_idx_vec[n_p + ph];
-            if (s >= 0 && s < N_stations && s_phase_of_station[s] < 0)
-                s_phase_of_station[s] = n_p + ph;
-        }
-
         auto validate_intermediates = [&](const std::string &root) {
-            validate_intermediates_group(status_file, root, modules, n_p, n_s, N_stations, N_trials,
-                                         need_psr, need_polarity);
+            validate_intermediates_group(status_file, root, modules, n_p, n_s, N_trials, need_psr,
+                                         need_waveform_scale);
         };
         fm::recover_intermediates(status_file, validate_intermediates);
 
@@ -461,7 +485,7 @@ int main(int argc, char *argv[]) {
                 throw std::runtime_error("XCorr band_high index out of range");
         const double band_high_freq =
             frequency_vals[static_cast<size_t>(xcorr_config.band_high[0] - 1)];
-        auto dt_arr = db_reader.read_double_1d("/station/dt");
+        const auto dt_arr = db_reader.read_double_1d("/station/dt");
         fm::validate_finite(dt_arr.data(), dt_arr.size(), "/station/dt");
         if (dt_arr.empty() || band_high_freq <= 0.0)
             throw std::runtime_error("invalid XCorr sampling or frequency configuration");
@@ -480,14 +504,8 @@ int main(int argc, char *argv[]) {
         db_reader.close();
 
         // 4. Initialize DataCache, load preprocessed data
-        DataCache cache(maxlag, need_polarity, p_data_module, s_data_module);
-        cache.load_from_database(database_path, trials);
-
-        // Collect unique (freq_idx, location_idx, duration_idx) combos from trials
-        std::set<CacheKey> combo_set;
-        for (const auto &t : trials)
-            combo_set.insert({t.freq_idx, t.location_idx, t.duration_idx});
-        std::vector<CacheKey> combos(combo_set.begin(), combo_set.end());
+        DataCache cache(maxlag, need_waveform_scale, p_data_module, s_data_module);
+        cache.load_from_database(database_path, combos);
 
         size_t max_cc_rows = 0;
         size_t max_samples = 0;
@@ -511,7 +529,7 @@ int main(int argc, char *argv[]) {
             fm::validate_finite(entry->xcorr.synamp, synamp_count, "XCorr synamp");
             fm::validate_finite(entry->xcorr.obs_norm2, phase_count, "XCorr obs_norm2");
             max_cc_rows = std::max(max_cc_rows, static_cast<size_t>(entry->xcorr.cc_rows));
-            if (need_polarity) {
+            if (need_waveform_scale) {
                 if (!entry->waveform.gf || entry->waveform.n_phases != N_phases ||
                     entry->waveform.n_samples <= 0)
                     throw std::runtime_error("invalid waveform cache shape for combo");
@@ -523,178 +541,181 @@ int main(int argc, char *argv[]) {
         if (selection.backend == Backend::CUDA) {
             cuda_executor = std::make_unique<fm::CudaXcorrExecutor>(
                 phase_count, max_cc_rows, max_samples, trial_count, options.cuda_batch_trials,
-                need_psr, need_polarity);
+                need_psr, need_waveform_scale);
             std::cout << "fm_forward: CUDA batch capacity=" << cuda_executor->batch_capacity()
                       << std::endl;
         }
 
         // 5. Allocate intermediate output arrays (accumulated across combos)
-        bool has_xcorr_p = n_p > 0;
-        bool has_xcorr_s = n_s > 0;
-        bool has_polarity = N_stations > 0;
-
         const size_t p_output_count =
-            has_xcorr_p ? fm::checked_mul(static_cast<size_t>(n_p), trial_count, "P output") : 0;
+            n_p > 0 ? fm::checked_mul(static_cast<size_t>(n_p), trial_count, "P output") : 0;
         const size_t s_output_count =
-            has_xcorr_s ? fm::checked_mul(static_cast<size_t>(n_s), trial_count, "S output") : 0;
-        const size_t station_output_count =
-            has_polarity
-                ? fm::checked_mul(static_cast<size_t>(N_stations), trial_count, "station output")
-                : 0;
+            n_s > 0 ? fm::checked_mul(static_cast<size_t>(n_s), trial_count, "S output") : 0;
         std::vector<double> cc_max_p(p_output_count, 0.0);
         std::vector<int32_t> best_lag_p(p_output_count, 0);
         std::vector<double> cc_max_s(s_output_count, 0.0);
         std::vector<int32_t> best_lag_s(s_output_count, 0);
         std::vector<double> syn_energy_p(need_psr ? p_output_count : 0, 0.0);
         std::vector<double> syn_energy_s(need_psr ? s_output_count : 0, 0.0);
-        std::vector<double> amp_scale_p(need_polarity ? p_output_count : 0, 0.0);
-        std::vector<int8_t> sign_scale_p(need_polarity ? p_output_count : 0, 0);
-        std::vector<int8_t> syn_sign(station_output_count, 0);
-        std::vector<double> dot_value(station_output_count,
-                                      std::numeric_limits<double>::quiet_NaN());
+        std::vector<double> amp_scale_p(need_waveform_scale ? p_output_count : 0, 0.0);
+        std::vector<int8_t> sign_scale_p(need_waveform_scale ? p_output_count : 0, 0);
+        std::vector<double> amp_scale_s(need_waveform_scale ? s_output_count : 0, 0.0);
+        std::vector<int8_t> sign_scale_s(need_waveform_scale ? s_output_count : 0, 0);
         std::vector<uint8_t> completed(trial_count, 0);
+
+        // Reusable per-combo scratch buffers (mt_xcorr_sub used only when !is_contiguous).
+        std::vector<double> mt_xcorr_sub;
+        std::vector<double> cc_max_sub;
+        std::vector<int32_t> best_lag_sub;
+        std::vector<double> energy_sub;
+        std::vector<double> amp_scale_sub;
+        std::vector<int8_t> sign_scale_sub;
 
         // 6. Launch kernels per combo, accumulate into intermediate arrays
         const auto evaluation_started = std::chrono::steady_clock::now();
-        for (const auto &combo : combos) {
-            const auto [f_idx, loc_idx, duration_idx] = combo;
-
-            std::vector<int> trial_indices;
-            for (int t = 0; t < N_trials; ++t)
-                if (trials[t].freq_idx == f_idx && trials[t].location_idx == loc_idx &&
-                    trials[t].duration_idx == duration_idx)
-                    trial_indices.push_back(t);
-            if (trial_indices.empty())
+        for (const auto &group : groups) {
+            const auto [f_idx, loc_idx, duration_idx] = group.key;
+            const int n_sub = group.count;
+            if (n_sub <= 0)
                 throw std::runtime_error("empty trial combo");
 
-            int n_sub = static_cast<int>(trial_indices.size());
             const CacheEntry *entry = cache.get_or_compute(f_idx, loc_idx, duration_idx);
             if (!entry || !entry->valid())
                 throw std::runtime_error("invalid cache entry during combo evaluation");
+            if (entry->xcorr.cc == nullptr || N_phases <= 0)
+                throw std::runtime_error("XCorr cache missing during combo evaluation");
 
-            // ── Build MT sub-views for this combo's trials ──
-            const size_t mt_sub_count =
-                fm::checked_mul(static_cast<size_t>(n_sub), 6, "combo moment tensor");
-            std::vector<double> mt_xcorr_sub(mt_sub_count);
-            std::vector<double> mt_pol_sub(mt_sub_count);
-            for (int si = 0; si < n_sub; ++si) {
-                int ti = trial_indices[si];
-                for (int c = 0; c < 6; ++c) {
-                    mt_xcorr_sub[c + si * 6] = mt_xcorr_host[c + ti * 6];
-                    mt_pol_sub[si + c * n_sub] = mt_pol_host[ti + c * N_trials];
+            // Zero-copy slice when this combo occupies a contiguous range in /trials.
+            const double *mt_ptr = nullptr;
+            if (group.is_contiguous) {
+                mt_ptr = mt_xcorr_host.data() + static_cast<size_t>(group.begin) * 6;
+            } else {
+                const size_t mt_sub_count =
+                    fm::checked_mul(static_cast<size_t>(n_sub), 6, "combo moment tensor");
+                mt_xcorr_sub.resize(mt_sub_count);
+                for (int si = 0; si < n_sub; ++si) {
+                    const double *src =
+                        mt_xcorr_host.data() + static_cast<size_t>(group.indices[si]) * 6;
+                    double *dst = mt_xcorr_sub.data() + static_cast<size_t>(si) * 6;
+                    for (int c = 0; c < 6; ++c)
+                        dst[c] = src[c];
                 }
+                mt_ptr = mt_xcorr_sub.data();
             }
 
-            // ── XCorr: cc_max + best_lag per (phase, trial) ──
-            if (entry->xcorr.cc != nullptr && N_phases > 0) {
-                // Per-lag synamp lives in the cache entry already (see data_cache.h).
-                const int cc_pp = entry->xcorr.cc_rows;   // 2*maxlag+1
-                const int maxlag_e = entry->xcorr.maxlag; // window-clamped half-width
+            const int cc_pp = entry->xcorr.cc_rows;   // 2*maxlag+1
+            const int maxlag_e = entry->xcorr.maxlag; // window-clamped half-width
+            const size_t combo_output_count =
+                fm::checked_mul(phase_count, static_cast<size_t>(n_sub), "combo XCorr output");
+            if (combo_output_count > static_cast<size_t>(std::numeric_limits<int>::max()))
+                throw std::runtime_error("combo XCorr work-item count exceeds INT_MAX");
+            cc_max_sub.resize(combo_output_count);
+            best_lag_sub.resize(combo_output_count);
+            if (need_psr)
+                energy_sub.resize(combo_output_count);
+            if (need_waveform_scale) {
+                amp_scale_sub.resize(combo_output_count);
+                sign_scale_sub.resize(combo_output_count);
+            }
 
-                const size_t combo_output_count =
-                    fm::checked_mul(phase_count, static_cast<size_t>(n_sub), "combo XCorr output");
-                if (combo_output_count > static_cast<size_t>(std::numeric_limits<int>::max()))
-                    throw std::runtime_error("combo XCorr work-item count exceeds INT_MAX");
-                std::vector<double> cc_max_sub(combo_output_count);
-                std::vector<int32_t> best_lag_sub(combo_output_count);
-                std::vector<double> energy_sub(need_psr ? combo_output_count : 0);
-                std::vector<double> amp_scale_sub(need_polarity ? combo_output_count : 0);
-                std::vector<int8_t> sign_scale_sub(need_polarity ? combo_output_count : 0);
+            if (selection.backend == Backend::CUDA) {
+                const std::string combo_context = "combo freq=" + std::to_string(f_idx) +
+                                                  " location=" + std::to_string(loc_idx) +
+                                                  " duration=" + std::to_string(duration_idx);
+                cuda_executor->evaluate(
+                    mt_ptr, entry->xcorr.cc, entry->xcorr.synamp, entry->xcorr.obs_norm2,
+                    need_waveform_scale ? entry->waveform.gf : nullptr, cc_max_sub.data(),
+                    best_lag_sub.data(), need_psr ? energy_sub.data() : nullptr,
+                    need_waveform_scale ? amp_scale_sub.data() : nullptr,
+                    need_waveform_scale ? sign_scale_sub.data() : nullptr,
+                    static_cast<size_t>(n_sub), static_cast<size_t>(cc_pp),
+                    need_waveform_scale ? static_cast<size_t>(entry->waveform.n_samples) : 0,
+                    maxlag_e, combo_context);
+            } else {
+                fm::launch_xcorr_openmp(mt_ptr, entry->xcorr.cc, entry->xcorr.synamp,
+                                        entry->xcorr.obs_norm2, cc_max_sub.data(),
+                                        best_lag_sub.data(), need_psr ? energy_sub.data() : nullptr,
+                                        N_phases, n_sub, cc_pp, maxlag_e);
+                if (need_waveform_scale)
+                    fm::launch_waveform_openmp(mt_ptr, entry->waveform.gf, amp_scale_sub.data(),
+                                               sign_scale_sub.data(), N_phases, n_sub,
+                                               entry->waveform.n_samples);
+            }
 
-                if (selection.backend == Backend::CUDA) {
-                    const std::string combo_context = "combo freq=" + std::to_string(f_idx) +
-                                                      " location=" + std::to_string(loc_idx) +
-                                                      " duration=" + std::to_string(duration_idx);
-                    cuda_executor->evaluate(
-                        mt_xcorr_sub.data(), entry->xcorr.cc, entry->xcorr.synamp,
-                        entry->xcorr.obs_norm2, need_polarity ? entry->waveform.gf : nullptr,
-                        cc_max_sub.data(), best_lag_sub.data(),
-                        need_psr ? energy_sub.data() : nullptr,
-                        need_polarity ? amp_scale_sub.data() : nullptr,
-                        need_polarity ? sign_scale_sub.data() : nullptr, static_cast<size_t>(n_sub),
-                        static_cast<size_t>(cc_pp),
-                        need_polarity ? static_cast<size_t>(entry->waveform.n_samples) : 0,
-                        maxlag_e, combo_context);
-                } else {
-                    fm::launch_xcorr_openmp(
-                        mt_xcorr_sub.data(), entry->xcorr.cc, entry->xcorr.synamp,
-                        entry->xcorr.obs_norm2, cc_max_sub.data(), best_lag_sub.data(),
-                        need_psr ? energy_sub.data() : nullptr, N_phases, n_sub, cc_pp, maxlag_e);
-                    if (need_polarity)
-                        fm::launch_waveform_openmp(mt_xcorr_sub.data(), entry->waveform.gf,
-                                                   amp_scale_sub.data(), sign_scale_sub.data(),
-                                                   N_phases, n_sub, entry->waveform.n_samples);
-                }
-
-                // Write back: split P (rows 0..n_p) and S (rows n_p..N_phases)
-                for (int ph = 0; ph < N_phases; ++ph)
-                    for (int si = 0; si < n_sub; ++si) {
-                        double v = cc_max_sub[ph + si * N_phases];
-                        int32_t lag = best_lag_sub[ph + si * N_phases];
-                        if (ph < n_p) {
-                            const size_t output_index =
-                                static_cast<size_t>(ph) * trial_count + trial_indices[si];
-                            cc_max_p[output_index] = v;
-                            best_lag_p[output_index] = lag;
+            // Write back: split P (rows 0..n_p) and S (rows n_p..N_phases)
+            if (group.is_contiguous) {
+                const size_t begin = static_cast<size_t>(group.begin);
+                for (int ph = 0; ph < N_phases; ++ph) {
+                    if (ph < n_p) {
+                        const size_t row_base = static_cast<size_t>(ph) * trial_count + begin;
+                        for (int si = 0; si < n_sub; ++si) {
+                            const size_t src =
+                                static_cast<size_t>(ph) + static_cast<size_t>(si) * N_phases;
+                            const size_t dst = row_base + static_cast<size_t>(si);
+                            cc_max_p[dst] = cc_max_sub[src];
+                            best_lag_p[dst] = best_lag_sub[src];
                             if (need_psr)
-                                syn_energy_p[output_index] = energy_sub[ph + si * N_phases];
-                            if (need_polarity) {
-                                amp_scale_p[output_index] = amp_scale_sub[ph + si * N_phases];
-                                sign_scale_p[output_index] = sign_scale_sub[ph + si * N_phases];
+                                syn_energy_p[dst] = energy_sub[src];
+                            if (need_waveform_scale) {
+                                amp_scale_p[dst] = amp_scale_sub[src];
+                                sign_scale_p[dst] = sign_scale_sub[src];
                             }
-                        } else {
-                            int sp = ph - n_p;
-                            const size_t output_index =
-                                static_cast<size_t>(sp) * trial_count + trial_indices[si];
-                            cc_max_s[output_index] = v;
-                            best_lag_s[output_index] = lag;
+                        }
+                    } else {
+                        const size_t row_base = static_cast<size_t>(ph - n_p) * trial_count + begin;
+                        for (int si = 0; si < n_sub; ++si) {
+                            const size_t src =
+                                static_cast<size_t>(ph) + static_cast<size_t>(si) * N_phases;
+                            const size_t dst = row_base + static_cast<size_t>(si);
+                            cc_max_s[dst] = cc_max_sub[src];
+                            best_lag_s[dst] = best_lag_sub[src];
                             if (need_psr)
-                                syn_energy_s[output_index] = energy_sub[ph + si * N_phases];
+                                syn_energy_s[dst] = energy_sub[src];
+                            if (need_waveform_scale) {
+                                amp_scale_s[dst] = amp_scale_sub[src];
+                                sign_scale_s[dst] = sign_scale_sub[src];
+                            }
                         }
                     }
-                for (int trial_index : trial_indices)
-                    fm::mark_trial_completed(completed, static_cast<size_t>(trial_index));
+                }
+                for (int si = 0; si < n_sub; ++si)
+                    fm::mark_trial_completed(completed, begin + static_cast<size_t>(si));
             } else {
-                throw std::runtime_error("XCorr cache missing during combo evaluation");
-            }
-
-            // ── Polarity: syn_sign + dot_value per (station, trial) ──
-            if (entry->polarity.pol_vec != nullptr && N_stations > 0) {
-                const size_t polarity_vector_count =
-                    fm::checked_mul(static_cast<size_t>(N_stations), 6, "polarity vector");
-                const size_t polarity_output_count =
-                    fm::checked_mul(static_cast<size_t>(N_stations), static_cast<size_t>(n_sub),
-                                    "combo polarity output");
-                if (polarity_output_count > static_cast<size_t>(std::numeric_limits<int>::max()))
-                    throw std::runtime_error("combo polarity work-item count exceeds INT_MAX");
-                std::vector<double> pol_vec_s(polarity_vector_count);
-                const double *pol_src = entry->polarity.pol_vec;
-                int n_phases_pol = entry->polarity.n_phases;
-
-                for (int s = 0; s < N_stations; ++s) {
-                    int pp = p_phase_of_station[s];
-                    if (pp >= 0) {
-                        for (int c = 0; c < 6; ++c)
-                            pol_vec_s[s + c * N_stations] = pol_src[pp + c * n_phases_pol];
+                for (int ph = 0; ph < N_phases; ++ph) {
+                    if (ph < n_p) {
+                        const size_t row_base = static_cast<size_t>(ph) * trial_count;
+                        for (int si = 0; si < n_sub; ++si) {
+                            const size_t src =
+                                static_cast<size_t>(ph) + static_cast<size_t>(si) * N_phases;
+                            const size_t dst = row_base + static_cast<size_t>(group.indices[si]);
+                            cc_max_p[dst] = cc_max_sub[src];
+                            best_lag_p[dst] = best_lag_sub[src];
+                            if (need_psr)
+                                syn_energy_p[dst] = energy_sub[src];
+                            if (need_waveform_scale) {
+                                amp_scale_p[dst] = amp_scale_sub[src];
+                                sign_scale_p[dst] = sign_scale_sub[src];
+                            }
+                        }
                     } else {
-                        for (int c = 0; c < 6; ++c)
-                            pol_vec_s[s + c * N_stations] = 0.0;
+                        const size_t row_base = static_cast<size_t>(ph - n_p) * trial_count;
+                        for (int si = 0; si < n_sub; ++si) {
+                            const size_t src =
+                                static_cast<size_t>(ph) + static_cast<size_t>(si) * N_phases;
+                            const size_t dst = row_base + static_cast<size_t>(group.indices[si]);
+                            cc_max_s[dst] = cc_max_sub[src];
+                            best_lag_s[dst] = best_lag_sub[src];
+                            if (need_psr)
+                                syn_energy_s[dst] = energy_sub[src];
+                            if (need_waveform_scale) {
+                                amp_scale_s[dst] = amp_scale_sub[src];
+                                sign_scale_s[dst] = sign_scale_sub[src];
+                            }
+                        }
                     }
                 }
-
-                std::vector<int8_t> syn_sign_sub(polarity_output_count);
-                std::vector<double> dot_sub(polarity_output_count);
-
-                fm::launch_polarity_kernel<Backend::OpenMP>(mt_pol_sub.data(), pol_vec_s.data(),
-                                                            syn_sign_sub.data(), dot_sub.data(),
-                                                            N_stations, n_sub);
-
-                for (int s = 0; s < N_stations; ++s)
-                    for (int si = 0; si < n_sub; ++si) {
-                        syn_sign[s * N_trials + trial_indices[si]] =
-                            syn_sign_sub[s + si * N_stations];
-                        dot_value[s * N_trials + trial_indices[si]] = dot_sub[s + si * N_stations];
-                    }
+                for (int trial_index : group.indices)
+                    fm::mark_trial_completed(completed, static_cast<size_t>(trial_index));
             }
         }
         const double evaluation_ms = std::chrono::duration<double, std::milli>(
@@ -739,19 +760,12 @@ int main(int argc, char *argv[]) {
                     continue;
                 if (module.op == "Xcorr" && module.phase == "P")
                     write_xcorr_inter(key, cc_max_p, best_lag_p, need_psr ? &syn_energy_p : nullptr,
-                                      need_polarity ? &amp_scale_p : nullptr,
-                                      need_polarity ? &sign_scale_p : nullptr, n_p);
+                                      need_waveform_scale ? &amp_scale_p : nullptr,
+                                      need_waveform_scale ? &sign_scale_p : nullptr, n_p);
                 else if (module.op == "Xcorr" && module.phase == "S")
                     write_xcorr_inter(key, cc_max_s, best_lag_s, need_psr ? &syn_energy_s : nullptr,
-                                      nullptr, nullptr, n_s);
-                else if (module.op == "Polarity") {
-                    const std::string group = root + "/" + key;
-                    status_file.create_group(group.c_str());
-                    status_file.write_int8_2d((group + "/syn_sign").c_str(), syn_sign.data(),
-                                              N_stations, N_trials);
-                    status_file.write_double_2d((group + "/dot_value").c_str(), dot_value.data(),
-                                                N_stations, N_trials);
-                }
+                                      need_waveform_scale ? &amp_scale_s : nullptr,
+                                      need_waveform_scale ? &sign_scale_s : nullptr, n_s);
             }
         };
         fm::commit_intermediates(status_file, write_intermediates, validate_intermediates);

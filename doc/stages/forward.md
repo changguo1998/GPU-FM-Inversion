@@ -95,8 +95,8 @@ orphan temporary groups are removed. Failed preflight or compute never changes f
 | `cc_max` | Float64 | `[N_phases × N_trials]` | max normalized CC per (phase, trial) |
 | `best_lag` | Int32 | `[N_phases × N_trials]` | best-lag offset in samples (∈ [−maxlag, maxlag]) |
 | `syn_energy` | Float64 | `[N_phases × N_trials]` | center-lag synthetic energy; conditional on PSR |
-| `amp_scale` | Float64 | `[N_P × N_trials]` | half peak-to-peak P amplitude; conditional on polarity |
-| `sign_scale` | Int8 | `[N_P × N_trials]` | sign of earlier P extremum; conditional on polarity |
+| `amp_scale` | Float64 | `[N_phases × N_trials]` | half peak-to-peak synthetic amplitude; written to both `XcorrP` and `XcorrS`, conditional on waveform scale |
+| `sign_scale` | Int8 | `[N_phases × N_trials]` | sign of earlier extremum; written to both `XcorrP` and `XcorrS`, conditional on waveform scale |
 
 Storage is C-order `[N_phases × N_trials]`; `HDF5.jl` reads it as
 `(N_trials, N_phases)` (reversed dims) — account for this in consumers.
@@ -106,7 +106,11 @@ Storage is C-order `[N_phases × N_trials]`; `HDF5.jl` reads it as
 - `H5Lexists` probes of optional groups (`/XcorrP/...`) are silenced with
   `H5E_BEGIN_TRY`; forward produces no `HDF5-DIAG` noise on stderr.
 - `Expression.primitives` 含 `energy`/`rms` 时输出中心 lag 能量；含
-  `amp_scale`/`sign_scale` 时保留并计算 XCorr P 窗口波形。组合目标不恢复独立预处理路径。
+  `amp_scale`/`sign_scale` 时保留并计算 XCorr P/S 窗口波形，在 `XcorrP` 和 `XcorrS` 均输出
+  `amp_scale`/`sign_scale`。组合目标不恢复独立预处理路径。
+- 单次扫描 `/trials` 按 `(freq_idx, location_idx, duration_idx)` 分组；当某 combo 在 `/trials`
+  中占据连续区间时直接零拷贝切片 `mt_xcorr_host`，仅乱序/非连续输入回退 gather 拷贝。
+- 遗留独立 `Polarity` / `PSR` kernel 与对应冗余缓冲已移除；非组合模块仅接受 `Xcorr`。
 - Active XcorrP/XcorrS modules must use identical band, trim, max-lag, dt and
   window length. Mismatch is a preflight error.
 
