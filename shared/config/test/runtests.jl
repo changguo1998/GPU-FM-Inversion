@@ -1,10 +1,58 @@
 using Config
+using IO
 using Misfit
 using Test
 
-@testset "duration interface" begin
+@testset "duration, location, and mt_grid interface" begin
     @test isdefined(Config, :durations)
     @test_throws Config.ConfigError Config.durations()
+
+    default_mt = Config.resolve_mt_grid()
+    @test default_mt.strike == collect(0.0:5.0:355.0)
+    @test default_mt.dip == collect(0.0:5.0:90.0)
+    @test default_mt.rake == collect(-90.0:5.0:90.0)
+    @test default_mt.iso == [0.0]
+    @test default_mt.clvd == [0.0]
+
+    partial_mt = Config.resolve_mt_grid((iso = [-0.2, 0.0, 0.2], clvd = [-0.1, 0.0, 0.1]))
+    @test partial_mt.strike == collect(0.0:5.0:355.0)
+    @test partial_mt.dip == collect(0.0:5.0:90.0)
+    @test partial_mt.rake == collect(-90.0:5.0:90.0)
+    @test partial_mt.iso == [-0.2, 0.0, 0.2]
+    @test partial_mt.clvd == [-0.1, 0.0, 0.1]
+
+    custom_mt = Config.resolve_mt_grid((
+        strike = 0:15:345,
+        dip = 30:15:60,
+        rake = [-45.0, 0.0, 170.0],
+        iso = [-0.2, 0.2],
+        clvd = [-0.1, 0.1],
+    ))
+    @test custom_mt.strike == collect(0.0:15.0:345.0)
+    @test custom_mt.dip == collect(30.0:15.0:60.0)
+    @test custom_mt.rake == [-45.0, 0.0, 170.0]
+    @test custom_mt.iso == [-0.2, 0.2]
+    @test custom_mt.clvd == [-0.1, 0.1]
+
+    @test_throws ArgumentError Config.resolve_mt_grid([0.0])
+    @test_throws ArgumentError Config.resolve_mt_grid((unknown = [0.0],))
+    @test_throws ArgumentError Config.resolve_mt_grid((strike = Float64[],))
+    @test_throws ArgumentError Config.resolve_mt_grid((strike = [0.0, 0.0],))
+    @test_throws ArgumentError Config.resolve_mt_grid((strike = [360.0],))
+    @test_throws ArgumentError Config.resolve_mt_grid((dip = [95.0],))
+    @test_throws ArgumentError Config.resolve_mt_grid((rake = [185.0],))
+    @test_throws ArgumentError Config.resolve_mt_grid((iso = [1.1],))
+    @test_throws ArgumentError Config.resolve_mt_grid((clvd = [0.6],))
+
+    Config.load_event() = IO.EventInfo(120.5, 31.2, 10.0, 4.0, "2024-01-01T00:00:00")
+    Config.depths() = [5.0, 10.0, 15.0]
+    @test Config.locations() == [(31.2, 120.5, 5.0), (31.2, 120.5, 10.0), (31.2, 120.5, 15.0)]
+
+    Config.locations() = [(31.2, 120.5, 10.0), (31.3, 120.6, 12.0)]
+    @test Config.locations() == [(31.2, 120.5, 10.0), (31.3, 120.6, 12.0)]
+    Config.mt_grid() = (iso = [-0.2, 0.0, 0.2], clvd = [-0.1, 0.0, 0.1])
+    @test Config.resolve_mt_grid().iso == [-0.2, 0.0, 0.2]
+    @test Config.resolve_mt_grid().clvd == [-0.1, 0.0, 0.1]
 end
 
 @testset "objective expression registration" begin

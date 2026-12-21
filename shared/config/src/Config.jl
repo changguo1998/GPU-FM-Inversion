@@ -15,7 +15,7 @@ import Misfit
 # Stage scripts include the user's config file and call interface functions.
 
 export misfit_modules, minimum_stations, phase_type
-export freq_bands, depths, durations
+export freq_bands, depths, locations, mt_grid, resolve_mt_grid, durations
 export use_misfit!, phase_fields, polarity_fields
 export operator_module, output_field, bases_of, is_composed, channel_of, primitive_requirements
 export @objective, compile_objectives!, objective, objective!, objectives
@@ -419,6 +419,74 @@ Return list of source depths (km) for Green's function lookup, e.g. `[5.0, 10.0,
 """
 function depths()::Vector{Float64}
     throw(ConfigError("depths", "-> Vector{Float64}  (e.g. return [5.0, 10.0, 15.0])"))
+end
+
+"""
+    locations() -> Vector{Tuple{Float64, Float64, Float64}}
+
+Return 3D candidate hypocenters `(latitude, longitude, depth)` in `(deg, deg, km)`.
+Defaults to combining `load_event()` epicenter with `depths()` for backward compatibility.
+"""
+function locations()::Vector{Tuple{Float64, Float64, Float64}}
+    ev = load_event()
+    return [(Float64(ev.latitude), Float64(ev.longitude), Float64(d)) for d in depths()]
+end
+
+"""
+    mt_grid() -> NamedTuple
+
+Return candidate moment-tensor axes `(strike, dip, rake, iso, clvd)` where SDR are in
+degrees and `iso`/`clvd` are Zhu & Ben-Zion (2013) dimensionless parameters. Defaults to
+a 5° pure double-couple grid.
+"""
+function mt_grid()
+    return (
+        strike = 0.0:5.0:355.0,
+        dip = 0.0:5.0:90.0,
+        rake = -90.0:5.0:90.0,
+        iso = [0.0],
+        clvd = [0.0],
+    )
+end
+
+const _MT_GRID_DEFAULTS =
+    (strike = 0.0:5.0:355.0, dip = 0.0:5.0:90.0, rake = -90.0:5.0:90.0, iso = [0.0], clvd = [0.0])
+
+function _validate_mt_axis(name::Symbol, raw, check_domain::Function)::Vector{Float64}
+    raw isa AbstractVector{<:Real} ||
+        throw(ArgumentError("mt_grid().$name must be a vector or range of real numbers"))
+    vals = Float64.(collect(raw))
+    isempty(vals) && throw(ArgumentError("mt_grid().$name must not be empty"))
+    all(isfinite, vals) || throw(ArgumentError("mt_grid().$name values must be finite"))
+    length(unique(vals)) == length(vals) ||
+        throw(ArgumentError("mt_grid().$name must not contain duplicate values"))
+    for v in vals
+        check_domain(v) || throw(ArgumentError("mt_grid().$name value out of domain: $v"))
+    end
+    return vals
+end
+
+"""
+    resolve_mt_grid(grid = mt_grid()) -> NamedTuple
+
+Validate a partial or full `mt_grid()` NamedTuple, fill omitted axes from the 5° pure-DC
+defaults, and return `Vector{Float64}` arrays for `(strike, dip, rake, iso, clvd)`.
+"""
+function resolve_mt_grid(grid = mt_grid())
+    grid isa NamedTuple || throw(ArgumentError("mt_grid() must return a NamedTuple"))
+    allowed = (:strike, :dip, :rake, :iso, :clvd)
+    for k in keys(grid)
+        k in allowed ||
+            throw(ArgumentError("unknown key :$k in mt_grid(); expected subset of $allowed"))
+    end
+    get_axis(k) = haskey(grid, k) ? getfield(grid, k) : getfield(_MT_GRID_DEFAULTS, k)
+    return (
+        strike = _validate_mt_axis(:strike, get_axis(:strike), v -> 0.0 <= v < 360.0),
+        dip = _validate_mt_axis(:dip, get_axis(:dip), v -> 0.0 <= v <= 90.0),
+        rake = _validate_mt_axis(:rake, get_axis(:rake), v -> -180.0 <= v <= 180.0),
+        iso = _validate_mt_axis(:iso, get_axis(:iso), v -> -1.0 <= v <= 1.0),
+        clvd = _validate_mt_axis(:clvd, get_axis(:clvd), v -> -0.5 <= v <= 0.5),
+    )
 end
 
 """

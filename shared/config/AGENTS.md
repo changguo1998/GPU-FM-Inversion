@@ -17,7 +17,10 @@ Used by: `input.jl` (via `include(config_jl)` which defines the functions).
 |---------------------|-----------------------------------|-----------------------------------------------------------------|
 | `misfit_modules()` | `Vector{String}` | Auto-detected from compiled objectives or `use_misfit!()` calls |
 | `freq_bands()` | `Vector{Tuple{Float64, Float64}}` | `[(0.5, 2.0)]` |
-| `depths()` | `Vector{Float64}` | `[5.0, 10.0, 15.0]` |
+| `depths()` | `Vector{Float64}` | `[5.0, 10.0, 15.0]`（向后兼容 fallback） |
+| `locations()` | `Vector{Tuple{Float64, Float64, Float64}}` | `[(lat, lon, depth), ...]`；默认结合 `load_event()` 震中与 `depths()` |
+| `mt_grid()` | `NamedTuple` | `(strike, dip, rake, iso, clvd)` 候选网格；默认 5° 纯 DC（允许部分覆盖） |
+| `resolve_mt_grid(grid)` | `NamedTuple` | 校验并补齐 `mt_grid()`，返回各轴 `Vector{Float64}` |
 | `durations()` | `Vector{Float64}` | Gaussian STF σ candidates in seconds, e.g. `[0.1, 0.2, 0.3]` |
 | `phase_fields()` | `Dict{String, Symbol}` | `Dict("P" => :P_time, "S" => :S_time)` |
 | `polarity_fields()` | `Dict{String, Symbol}` | `Dict("P" => :P_polarity)` |
@@ -100,7 +103,9 @@ Config.@objective XcorrP = 1 - maxCC(p_obs, p_syn; maxlag = 0.5)
 Config.@objective XcorrS = 1 - maxCC(s_obs, s_syn; maxlag = 0.5)
 
 Config.freq_bands() = [(0.5, 2.0)]
-Config.depths() = [5.0, 10.0, 15.0]
+Config.locations() = [(30.0, 120.0, 5.0), (30.0, 120.0, 10.0), (30.0, 120.0, 15.0)]
+Config.mt_grid() =
+    (strike = 0:5:355, dip = 0:5:90, rake = -90:5:90, iso = [0.0], clvd = [0.0])
 Config.durations() = [0.1, 0.2, 0.3]
 Config.phase_fields() = Dict("P" => :P_time, "S" => :S_time)
 Config.polarity_fields() = Dict("P" => :P_polarity)
