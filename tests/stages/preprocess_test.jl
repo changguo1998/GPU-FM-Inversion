@@ -2,7 +2,7 @@
 #
 # Runs `scripts/preprocess.jl` against a prepared `status_0.h5` (strategy
 # written like input.jl) and asserts `/trials`: index-only Cartesian product
-# of strike × dip × rake × iso × clvd × location × freq × duration,
+# of location × freq × duration × strike × dip × rake × iso × clvd,
 # 1-based into /paraspace axes.
 #
 # Usage:
@@ -82,11 +82,12 @@ include("test_util.jl")
                 @test all(freq_idx .== 1)
                 @test all(1 .<= duration_idx .<= 3)
 
-                # uniformity: strike is outermost, each value repeated n/72 times
+                # uniformity: location is outermost, each value forms a contiguous block of n/3 trials
                 @test all(count(==(s), strike_idx) == expected ÷ 72 for s in 1:72)
                 @test count(==(1), iso_idx) == expected ÷ 2
                 @test count(==(1), clvd_idx) == expected ÷ 2
                 @test count(==(1), location_idx) == expected ÷ 3
+                @test location_idx[1:(expected ÷ 3)] == fill(Int32(1), expected ÷ 3)
                 @test all(sort(unique(location_idx)) == [1, 2, 3])
 
                 # full Cartesian coverage: every combination exactly once

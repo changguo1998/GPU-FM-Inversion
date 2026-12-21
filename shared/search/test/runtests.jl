@@ -45,14 +45,42 @@ end
 
 @testset "generate_trials count and nesting" begin
     trials = Search.generate_trials(full_strategy())
-    n_trials = 72 * 19 * 37 * 2 * 2 * 3 * 1 * 3
+    n_mt = 72 * 19 * 37 * 2 * 2
+    n_trials = 3 * 1 * 3 * n_mt
     @test length(trials.strike_idx) == n_trials
-    @test trials.strike_idx[1] == 1 && trials.strike_idx[n_trials] == 72
+    @test trials.location_idx[1] == 1 &&
+          trials.location_idx[3 * n_mt] == 1 &&
+          trials.location_idx[3 * n_mt + 1] == 2 &&
+          trials.location_idx[n_trials] == 3
     @test trials.freq_idx[1] == 1
-    @test trials.iso_idx[1:18] == vcat(fill(Int32(1), 9), fill(Int32(1), 9))
-    @test trials.clvd_idx[1:18] == vcat(fill(Int32(1), 9), fill(Int32(2), 9))
-    @test trials.location_idx[1:9] == Int32[1, 1, 1, 2, 2, 2, 3, 3, 3]
-    @test trials.duration_idx[1:9] == Int32[1, 2, 3, 1, 2, 3, 1, 2, 3]
+    @test trials.duration_idx[1] == 1 &&
+          trials.duration_idx[n_mt] == 1 &&
+          trials.duration_idx[n_mt + 1] == 2
+    @test trials.strike_idx[1] == 1 && trials.strike_idx[n_mt] == 72
+    @test trials.iso_idx[1:4] == Int32[1, 1, 2, 2]
+    @test trials.clvd_idx[1:4] == Int32[1, 2, 1, 2]
+
+    compact = IO.Strategy(
+        Int32[1, 2],
+        Int32[1, 2],
+        Int32[1, 2],
+        Int32[1, 2],
+        Int32[1, 2],
+        Int32[1, 2],
+        Int32[1, 2],
+        Int32[1, 2],
+        Int32(0),
+    )
+    ct = Search.generate_trials(compact)
+    @test length(ct.strike_idx) == 256
+    @test ct.clvd_idx[1:4] == Int32[1, 2, 1, 2]
+    @test ct.iso_idx[1:4] == Int32[1, 1, 2, 2]
+    @test ct.rake_idx[1:8] == Int32[1, 1, 1, 1, 2, 2, 2, 2]
+    @test ct.dip_idx[1:16] == vcat(fill(Int32(1), 8), fill(Int32(2), 8))
+    @test ct.strike_idx[1:32] == vcat(fill(Int32(1), 16), fill(Int32(2), 16))
+    @test ct.duration_idx[1:64] == vcat(fill(Int32(1), 32), fill(Int32(2), 32))
+    @test ct.freq_idx[1:128] == vcat(fill(Int32(1), 64), fill(Int32(2), 64))
+    @test ct.location_idx == vcat(fill(Int32(1), 128), fill(Int32(2), 128))
 end
 
 @testset "generate_trials empty indices default to [1]" begin

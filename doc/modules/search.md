@@ -9,19 +9,25 @@ and is no longer active.
 
 ## Input
 
-- SDR grid start, step, and count
-- `depth_indices`
+`IO.Strategy` carries 1-based global index vectors for all 8 search axes plus the
+iteration number:
+
+- `strike_indices`, `dip_indices`, `rake_indices`
+- `iso_indices`, `clvd_indices`
+- `location_indices`
 - `freq_indices`
 - `duration_indices`
-- iteration number
+- `iteration`
 
 ## Output
 
 `generate_trials(strategy)` returns `IO.TrialSet` with 1-based parameter-space
-indices. Trial order is strike × dip × rake × depth × frequency × duration.
+indices. Trial order is
+`location × freq × duration × strike × dip × rake × iso × clvd` (`location`
+outermost, `clvd` innermost), keeping each `(location, freq, duration)`
+forward-cache combo contiguous.
 
-An axis with a non-positive count contributes its start value once. Empty
-depth, frequency, or duration index vectors default to index `1`.
+Empty index vectors on any axis default to index `1`.
 
 ## Budget-constrained planning
 

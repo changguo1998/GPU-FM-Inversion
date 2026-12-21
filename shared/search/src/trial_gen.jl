@@ -24,7 +24,7 @@ end
 
 """generate_trials(strategy) -> H5IO.TrialSet
 
-Cartesian product of varying axes — strike → dip → rake → iso → clvd → location → freq → duration.
+Cartesian product of varying axes — location → freq → duration → strike → dip → rake → iso → clvd.
 Discrete parameters use the strategy's index subsets. Trials carry index-only fields
 (1-based into `/paraspace`); physical values resolved on forward/output.
 """
@@ -83,14 +83,14 @@ function _generate_trials(
     duration_idx_out = Vector{Int32}(undef, n_trials)
 
     idx = 1
-    for s in strike_idxs
-        for d in dip_idxs
-            for r in rake_idxs
-                for iidx in iso_idxs
-                    for cidx in clvd_idxs
-                        for lidx in location_idxs
-                            for fidx in freq_idxs
-                                for duidx in duration_idxs
+    for lidx in location_idxs
+        for fidx in freq_idxs
+            for duidx in duration_idxs
+                for s in strike_idxs
+                    for d in dip_idxs
+                        for r in rake_idxs
+                            for iidx in iso_idxs
+                                for cidx in clvd_idxs
                                     strikes_out[idx] = s
                                     dips_out[idx] = d
                                     rakes_out[idx] = r

@@ -5,7 +5,7 @@
 Runs once per iteration in the main pipeline loop (preprocess → forward → assess).
 Reads the current strategy from `status_N.h5`, plans a deterministic set of trial
 parameters within the configured budget, and generates their Cartesian product of per-axis **indices**
-(strike × dip × rake × iso × clvd × location × freq × duration — all 1-based indices into `/paraspace`),
+(location × freq × duration × strike × dip × rake × iso × clvd — all 1-based indices into `/paraspace`),
 and writes them into `/trials` in the same `status_N.h5`. The forward stage
 then reads `/trials` and resolves physical values from `/paraspace`.
 
