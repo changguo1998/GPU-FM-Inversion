@@ -20,3 +20,4 @@ tmp/
 .pi-subagents/
 .pi-glla/
 forward/.cache/
+.hypa/
