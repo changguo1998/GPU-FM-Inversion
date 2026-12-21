@@ -3,6 +3,7 @@
 *.jld2
 *.o
 build/
+build-cuda/
 Manifest.toml
 forward/tests/test_mt_to_csv
 progress.md
