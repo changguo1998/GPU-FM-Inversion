@@ -1,9 +1,9 @@
 #ifndef MT_UTILS_H
 #define MT_UTILS_H
 
-// Moment tensor double-couple SDR → 6-component conversion.
-// Formulas match the legacy JuliaSourceMechanism.jl dc2ts() implementation.
-// All angles in RADIANS. Uses double precision throughout.
+// Moment tensor SDR (+ optional Zhu & Ben-Zion 2013 ISO/CLVD) → 6-component conversion.
+// Formulas match Julia shared/mt/src/MT.jl.
+// All angles in RADIANS; iso ∈ [-1, 1], clvd ∈ [-0.5, 0.5] are dimensionless.
 
 // GPU-compatible attributes — no Kokkos dependency required.
 #ifdef __CUDACC__
@@ -16,10 +16,13 @@ struct MomentTensor {
     double Mxx, Myy, Mzz, Mxy, Mxz, Myz;
 };
 
-// Host function: converts SDR (radians) → MomentTensor.
+// Host functions: convert SDR (radians) [+ optional ISO/CLVD] → MomentTensor.
 MomentTensor sdr_to_mt(double strike_rad, double dip_rad, double rake_rad);
+MomentTensor sdr_to_mt(double strike_rad, double dip_rad, double rake_rad, double iso, double clvd);
 
-// GPU device function (also callable from host).
+// GPU device functions (also callable from host).
 MT_HOST_DEVICE MomentTensor sdr_to_mt_device(double strike_rad, double dip_rad, double rake_rad);
+MT_HOST_DEVICE MomentTensor sdr_to_mt_device(double strike_rad, double dip_rad, double rake_rad,
+                                             double iso, double clvd);
 
 #endif // MT_UTILS_H
