@@ -10,11 +10,216 @@
 #                      (topologically ordered by bases).
 
 using HDF5
+using StageLog
 
 using IO, Config, Aggregate, Misfit
 
+const _TILE_TRIALS = 64
+
+function parse_chunk_trials()::Int
+    raw = strip(get(ENV, "FM_ASSESS_CHUNK_TRIALS", ""))
+    isempty(raw) && return 16_384
+    chunk = try
+        parse(Int, raw)
+    catch
+        error("FM_ASSESS_CHUNK_TRIALS must be a positive integer, got '$raw'")
+    end
+    chunk > 0 || error("FM_ASSESS_CHUNK_TRIALS must be a positive integer, got '$raw'")
+    return chunk
+end
+
+function gather_chunk(
+    raw::AbstractMatrix,
+    rows::Vector{Int},
+    t_range::UnitRange{Int},
+)::Matrix{Float64}
+    n_rows = length(rows)
+    n_cols = length(t_range)
+    t0 = first(t_range) - 1
+    dst = Matrix{Float64}(undef, n_rows, n_cols)
+    @inbounds for j0 in 1:_TILE_TRIALS:n_cols
+        j1 = min(j0 + _TILE_TRIALS - 1, n_cols)
+        for i in 1:n_rows
+            r = rows[i]
+            for j in j0:j1
+                dst[i, j] = Float64(raw[t0 + j, r])
+            end
+        end
+    end
+    return dst
+end
+
+function gather_chunk_scaled(
+    raw::AbstractMatrix,
+    rows::Vector{Int},
+    t_range::UnitRange{Int},
+    scales::Vector{Float64},
+)::Matrix{Float64}
+    n_rows = length(rows)
+    n_cols = length(t_range)
+    t0 = first(t_range) - 1
+    dst = Matrix{Float64}(undef, n_rows, n_cols)
+    @inbounds for j0 in 1:_TILE_TRIALS:n_cols
+        j1 = min(j0 + _TILE_TRIALS - 1, n_cols)
+        for i in 1:n_rows
+            r = rows[i]
+            s = scales[i]
+            for j in j0:j1
+                dst[i, j] = Float64(raw[t0 + j, r]) * s
+            end
+        end
+    end
+    return dst
+end
+
+function gather_chunk_rms(
+    raw::AbstractMatrix,
+    rows::Vector{Int},
+    t_range::UnitRange{Int},
+    n_samples::Float64,
+)::Matrix{Float64}
+    n_rows = length(rows)
+    n_cols = length(t_range)
+    t0 = first(t_range) - 1
+    dst = Matrix{Float64}(undef, n_rows, n_cols)
+    @inbounds for j0 in 1:_TILE_TRIALS:n_cols
+        j1 = min(j0 + _TILE_TRIALS - 1, n_cols)
+        for i in 1:n_rows
+            r = rows[i]
+            for j in j0:j1
+                dst[i, j] = sqrt(Float64(raw[t0 + j, r]) / n_samples)
+            end
+        end
+    end
+    return dst
+end
+
+function gather_chunk_rms_multiband(
+    raw::AbstractMatrix,
+    rows::Vector{Int},
+    t_range::UnitRange{Int},
+    freq_idx::Vector{Int32},
+    n_samples_by_f::Vector{Float64},
+)::Matrix{Float64}
+    n_rows = length(rows)
+    n_cols = length(t_range)
+    t0 = first(t_range) - 1
+    dst = Matrix{Float64}(undef, n_rows, n_cols)
+    @inbounds for j0 in 1:_TILE_TRIALS:n_cols
+        j1 = min(j0 + _TILE_TRIALS - 1, n_cols)
+        for i in 1:n_rows
+            r = rows[i]
+            for j in j0:j1
+                t = t0 + j
+                dst[i, j] = sqrt(Float64(raw[t, r]) / n_samples_by_f[Int(freq_idx[t])])
+            end
+        end
+    end
+    return dst
+end
+
+function transpose_raw_matrix(raw::AbstractMatrix)
+    n_trials, n_entries = size(raw)
+    dst = Matrix{eltype(raw)}(undef, n_entries, n_trials)
+    n_tiles = cld(n_trials, _TILE_TRIALS)
+    Base.Threads.@threads :static for tile in 1:n_tiles
+        j0 = (tile - 1) * _TILE_TRIALS + 1
+        j1 = min(j0 + _TILE_TRIALS - 1, n_trials)
+        @inbounds for i in 1:n_entries
+            for j in j0:j1
+                dst[i, j] = raw[j, i]
+            end
+        end
+    end
+    return dst
+end
+
+function chunk_output_rows(value, chunk_len::Int, name::String)::Int
+    if value isa Number
+        return 1
+    elseif value isa AbstractVector && length(value) == chunk_len
+        return 1
+    elseif value isa AbstractMatrix && (size(value, 2) == chunk_len || size(value, 2) == 1)
+        return size(value, 1)
+    end
+    error("assess: objective $name produced invalid shape $(size(value))")
+end
+
+function write_chunk_result!(
+    result::Matrix{Float64},
+    t_range::UnitRange{Int},
+    value,
+    name::String,
+)::Int
+    chunk_len = length(t_range)
+    t0 = first(t_range) - 1
+    n_rows = size(result, 1)
+    nonfinite = 0
+    if value isa Number
+        v = Float64(value)
+        n_rows == 1 || error("assess: objective $name chunk shape mismatch")
+        if !isfinite(v)
+            nonfinite = chunk_len
+        end
+        @inbounds for j in 1:chunk_len
+            result[1, t0 + j] = v
+        end
+    elseif value isa AbstractVector && length(value) == chunk_len
+        n_rows == 1 || error("assess: objective $name chunk shape mismatch")
+        @inbounds for j in 1:chunk_len
+            v = Float64(value[j])
+            nonfinite += !isfinite(v)
+            result[1, t0 + j] = v
+        end
+    elseif value isa AbstractMatrix && size(value, 2) == chunk_len
+        size(value, 1) == n_rows || error("assess: objective $name chunk shape mismatch")
+        @inbounds for j in 1:chunk_len, i in 1:n_rows
+            v = Float64(value[i, j])
+            nonfinite += !isfinite(v)
+            result[i, t0 + j] = v
+        end
+    elseif value isa AbstractMatrix && size(value, 2) == 1
+        size(value, 1) == n_rows || error("assess: objective $name chunk shape mismatch")
+        @inbounds for i in 1:n_rows
+            v = Float64(value[i, 1])
+            if !isfinite(v)
+                nonfinite += chunk_len
+            end
+            for j in 1:chunk_len
+                result[i, t0 + j] = v
+            end
+        end
+    else
+        error("assess: objective $name produced invalid shape $(size(value))")
+    end
+    return nonfinite
+end
+
+function intermediate_key(mcfg)
+    key = string(mcfg["operator"], mcfg["phase"])
+    mcfg["channel"] != "" && (key *= "_" * mcfg["channel"])
+    return key
+end
+
+function primitive_intermediate_field(op)::String
+    op isa Misfit.MaxCCOp && return "cc_max"
+    op isa Misfit.LagCCOp && return "best_lag"
+    op isa Misfit.EnergyOp && return "syn_energy"
+    op isa Misfit.RMSOp && return "syn_energy"
+    op isa Misfit.AmpScaleOp && return "amp_scale"
+    op isa Misfit.SignScaleOp && return "sign_scale"
+    error("assess: unsupported primitive $(typeof(op))")
+end
+
+t_start = time_ns()
 db_path = ARGS[1]
 status_path = ARGS[2]
+
+if haskey(ENV, "DATA_DIR")
+    StageLog.setup_logger!("assess", joinpath(ENV["DATA_DIR"], "assess.log"))
+end
+
+chunk_trials = parse_chunk_trials()
 
 # === 1. Read /config metadata ===
 cfg = IO.read_config(db_path)
@@ -24,65 +229,51 @@ modules = cfg["misfit_modules"]
 stations = IO.read_stations(db_path)
 N_stations = length(stations)
 trials = IO.read_trials(status_path)
+trial_freq_idx = Int32.(trials.freq_idx)
 N_trials = length(trials.strike_idx)
 N_trials > 0 || error("assess: status has no trials")
-unique_freqs = sort!(unique(Int.(trials.freq_idx)))
+unique_freqs = sort!(unique(Int.(trial_freq_idx)))
 all(>=(1), unique_freqs) || error("assess: trial freq_idx must be >= 1")
+max_freq_idx = maximum(unique_freqs)
+chunk_ranges = [t:min(t + chunk_trials - 1, N_trials) for t in 1:chunk_trials:N_trials]
 
-# station_idx per module (from database.h5 /{Module}/station_idx, 1-based Int32)
 module_station_idx = Dict{String, Vector{Int32}}()
-for m_name in modules
-    grp = "/" * m_name * "/station_idx"
-    h5open(
-        f -> haskey(f, grp) ? (module_station_idx[m_name] = Int32.(read(f[grp]))) : nothing,
-        db_path,
-        "r",
-    )
-end
+intermediate_store = Dict{Tuple{String, String}, AbstractMatrix}()
+obs_store = Dict{Tuple{String, Int}, Matrix{Float64}}()
+misfits = Dict{String, Matrix{Float64}}()
+misfit_channel_id = Dict{String, Vector{String}}()
+misfit_station_idx = Dict{String, Vector{Int32}}()
+level2 = String[]
+dsl_names = haskey(cfg, "objectives") ? Set(String.(keys(cfg["objectives"]))) : Set{String}()
 
-# Cache intermediates by canonical key and transpose C-order (N_trials, N_entries)
-# unconditionally to [N_entries × N_trials].
-intermediate_store = Dict{String, Dict{String, Any}}()
-function read_intermediate(status_path, key, expected_entries = nothing)
-    cached = get(intermediate_store, key, nothing)
+function read_intermediate_field(
+    h5::HDF5.File,
+    key::String,
+    field::String,
+    expected_entries = nothing,
+)::AbstractMatrix
+    cached = get(intermediate_store, (key, field), nothing)
     if cached === nothing
-        grp = "/intermediates/$key"
-        cached = h5open(status_path, "r") do f
-            !haskey(f, grp) && return Dict{String, Any}()
-            d = Dict{String, Any}()
-            for k in keys(f[grp])
-                a = read(f[grp][k])
-                if a isa AbstractMatrix
-                    size(a, 1) == N_trials ||
-                        error("assess: $grp/$k row count $(size(a, 1)) != N_trials ($N_trials)")
-                    d[k] = permutedims(a)
-                else
-                    d[k] = a
-                end
-            end
-            return d
-        end
-        intermediate_store[key] = cached
+        path = "/intermediates/$key/$field"
+        haskey(h5, path) || error("assess: missing intermediate dataset $path")
+        a = read(h5[path])
+        a isa AbstractMatrix || error("assess: $path is not a 2D matrix")
+        size(a, 1) == N_trials ||
+            error("assess: $path row count $(size(a, 1)) != N_trials ($N_trials)")
+        cached = a
+        intermediate_store[(key, field)] = cached
     end
     if expected_entries !== nothing
-        for (k, v) in cached
-            v isa AbstractMatrix || continue
-            size(v, 1) == expected_entries || error(
-                "assess: /intermediates/$key/$k entry count $(size(v, 1)) != expected ($expected_entries)",
-            )
-        end
+        size(cached, 2) == expected_entries || error(
+            "assess: /intermediates/$key/$field entry count $(size(cached, 2)) != expected ($expected_entries)",
+        )
     end
     return cached
 end
 
-function read_database_dataset(path)
-    return h5open(f -> read(f[path]), db_path, "r")
-end
-
-obs_store = Dict{Tuple{String, Int}, Matrix{Float64}}()
-function read_obs(base::String, fidx::Int, expected_entries::Int)::Matrix{Float64}
+function read_obs(h5::HDF5.File, base::String, fidx::Int, expected_entries::Int)::Matrix{Float64}
     mat = get!(obs_store, (base, fidx)) do
-        Float64.(read_database_dataset("/$base/obs/$fidx/obs"))
+        Float64.(read(h5["/$base/obs/$fidx/obs"]))
     end
     size(mat, 1) == expected_entries || error(
         "assess: /$base/obs/$fidx/obs entry count $(size(mat, 1)) != expected ($expected_entries)",
@@ -103,19 +294,13 @@ function entry_dt_vector(base::String, rows::AbstractVector{<:Integer})::Vector{
     return dts
 end
 
-function intermediate_key(mcfg)
-    key = string(mcfg["operator"], mcfg["phase"])
-    mcfg["channel"] != "" && (key *= "_" * mcfg["channel"])
-    return key
-end
-
-function evaluate_dsl_objective(name)
+function evaluate_dsl_objective(name::String, db_h5::HDF5.File, status_r::HDF5.File)
     mcfg = cfg[name]
     expr = Misfit.decode_expression(cfg["objectives"][name])
     bases = Int8(mcfg["is_composed"]) == 1 ? String.(mcfg["bases"]) : [name]
     isempty(bases) && error("assess: objective $name has no waveform bases")
 
-    base_ids = Dict(base => String.(read_database_dataset("/$base/channel_id")) for base in bases)
+    base_ids = Dict(base => String.(read(db_h5["/$base/channel_id"])) for base in bases)
     target_ids = copy(base_ids[first(bases)])
     for base in Iterators.drop(bases, 1)
         available = Set(base_ids[base])
@@ -128,13 +313,9 @@ function evaluate_dsl_objective(name)
             [row_of[id] for id in target_ids]
         end for base in bases
     )
-    intermediate_cache = Dict(
-        base =>
-            read_intermediate(status_path, intermediate_key(cfg[base]), length(base_ids[base]))
-        for base in bases
-    )
+    base_keys = Dict(base => intermediate_key(cfg[base]) for base in bases)
 
-    function waveform_base(node)
+    function waveform_base(node)::String
         target_channel = something(node.channel, "")
         candidates = filter(bases) do base
             bcfg = cfg[base]
@@ -145,86 +326,154 @@ function evaluate_dsl_objective(name)
         return only(candidates)
     end
 
-    function observed_values_for_trials(per_freq::Dict{Int, Vector{Float64}})
-        if length(unique_freqs) == 1
-            return reshape(per_freq[only(unique_freqs)], :, 1)
+    raw_cache = Dict{Tuple{String, String}, AbstractMatrix}()
+    dt_cache = Dict{String, Vector{Float64}}()
+    obs_prim_cache = Dict{Tuple{String, DataType}, Dict{Int, Vector{Float64}}}()
+    n_samples_cache = Dict{String, Vector{Float64}}()
+
+    # Main-thread pre-pass: load only required HDF5 datasets and precompute observed primitives.
+    function preload_primitives!(node)
+        node isa Misfit.CallNode || return nothing
+        op = node.op
+        if op isa Union{Misfit.MaxCCOp, Misfit.LagCCOp}
+            wf = node.args[1]
+            base = waveform_base(wf)
+            field = primitive_intermediate_field(op)
+            raw_cache[(base, field)] =
+                read_intermediate_field(status_r, base_keys[base], field, length(base_ids[base]))
+            if op isa Misfit.LagCCOp && !haskey(dt_cache, base)
+                dt_cache[base] = entry_dt_vector(base, base_rows[base])
+            end
+            return nothing
+        elseif op isa Union{Misfit.AmpScaleOp, Misfit.SignScaleOp} || (
+            op isa Union{Misfit.EnergyOp, Misfit.RMSOp} && only(node.args) isa Misfit.WaveformNode
+        )
+            wf = only(node.args)
+            base = waveform_base(wf)
+            rows = base_rows[base]
+            if wf.role == :observed
+                cache_key = (base, typeof(op))
+                if !haskey(obs_prim_cache, cache_key)
+                    per_freq = Dict{Int, Vector{Float64}}()
+                    for fidx in unique_freqs
+                        obs = view(read_obs(db_h5, base, fidx, length(base_ids[base])), rows, :)
+                        if op isa Misfit.EnergyOp
+                            per_freq[fidx] = Float64.(vec(sum(abs2, obs; dims = 2)))
+                        elseif op isa Misfit.RMSOp
+                            per_freq[fidx] =
+                                Float64.(sqrt.(vec(sum(abs2, obs; dims = 2)) ./ size(obs, 2)))
+                        elseif op isa Misfit.AmpScaleOp
+                            per_freq[fidx] =
+                                Float64[Misfit.ampScale(view(obs, row, :)) for row in axes(obs, 1)]
+                        elseif op isa Misfit.SignScaleOp
+                            per_freq[fidx] =
+                                Float64[Misfit.signScale(view(obs, row, :)) for row in axes(obs, 1)]
+                        else
+                            error("assess: objective $name has unsupported primitive $(typeof(op))")
+                        end
+                    end
+                    obs_prim_cache[cache_key] = per_freq
+                end
+            else
+                field = primitive_intermediate_field(op)
+                raw_cache[(base, field)] = read_intermediate_field(
+                    status_r,
+                    base_keys[base],
+                    field,
+                    length(base_ids[base]),
+                )
+                if op isa Misfit.RMSOp && !haskey(n_samples_cache, base)
+                    ns = Vector{Float64}(undef, max_freq_idx)
+                    for fidx in unique_freqs
+                        ns[fidx] =
+                            Float64(size(read_obs(db_h5, base, fidx, length(base_ids[base])), 2))
+                    end
+                    n_samples_cache[base] = ns
+                end
+            end
+            return nothing
         end
-        n_rows = length(first(values(per_freq)))
-        out = Matrix{Float64}(undef, n_rows, N_trials)
-        for t in 1:N_trials
-            out[:, t] = per_freq[Int(trials.freq_idx[t])]
+        for arg in node.args
+            preload_primitives!(arg)
         end
-        return out
+        return nothing
     end
 
-    function resolve_primitive(call)
+    preload_primitives!(expr)
+    single_band = length(unique_freqs) == 1
+    single_fidx = single_band ? only(unique_freqs) : 0
+
+    function resolve_chunk(call, t_range::UnitRange{Int})
         op = call.op
         node = op isa Union{Misfit.MaxCCOp, Misfit.LagCCOp} ? call.args[1] : only(call.args)
         base = waveform_base(node)
         rows = base_rows[base]
-        inter = intermediate_cache[base]
         if op isa Misfit.MaxCCOp
-            return Float64.(inter["cc_max"][rows, :])
+            return gather_chunk(raw_cache[(base, "cc_max")], rows, t_range)
         elseif op isa Misfit.LagCCOp
-            return Float64.(inter["best_lag"][rows, :]) .* entry_dt_vector(base, rows)
+            return gather_chunk_scaled(raw_cache[(base, "best_lag")], rows, t_range, dt_cache[base])
         end
-
         if node.role == :observed
-            per_freq = Dict{Int, Vector{Float64}}()
-            for fidx in unique_freqs
-                obs = view(read_obs(base, fidx, length(base_ids[base])), rows, :)
-                if op isa Misfit.EnergyOp
-                    per_freq[fidx] = Float64.(vec(sum(abs2, obs; dims = 2)))
-                elseif op isa Misfit.RMSOp
-                    per_freq[fidx] = Float64.(sqrt.(vec(sum(abs2, obs; dims = 2)) ./ size(obs, 2)))
-                elseif op isa Misfit.AmpScaleOp
-                    per_freq[fidx] =
-                        Float64[Misfit.ampScale(view(obs, row, :)) for row in axes(obs, 1)]
-                elseif op isa Misfit.SignScaleOp
-                    per_freq[fidx] =
-                        Float64[Misfit.signScale(view(obs, row, :)) for row in axes(obs, 1)]
-                else
-                    error("assess: objective $name has unsupported primitive $(typeof(op))")
+            per_freq = obs_prim_cache[(base, typeof(op))]
+            if single_band
+                return reshape(per_freq[single_fidx], :, 1)
+            end
+            n_rows = length(rows)
+            n_cols = length(t_range)
+            t0 = first(t_range) - 1
+            out = Matrix{Float64}(undef, n_rows, n_cols)
+            @inbounds for j in 1:n_cols
+                col = per_freq[Int(trial_freq_idx[t0 + j])]
+                for i in 1:n_rows
+                    out[i, j] = col[i]
                 end
             end
-            return observed_values_for_trials(per_freq)
+            return out
         else
             if op isa Misfit.EnergyOp
-                return Float64.(inter["syn_energy"][rows, :])
+                return gather_chunk(raw_cache[(base, "syn_energy")], rows, t_range)
             elseif op isa Misfit.RMSOp
-                if length(unique_freqs) == 1
-                    n_samples = size(read_obs(base, only(unique_freqs), length(base_ids[base])), 2)
-                    return sqrt.(Float64.(inter["syn_energy"][rows, :]) ./ n_samples)
+                ns = n_samples_cache[base]
+                if single_band
+                    return gather_chunk_rms(
+                        raw_cache[(base, "syn_energy")],
+                        rows,
+                        t_range,
+                        ns[single_fidx],
+                    )
                 end
-                n_samples_by_f = Dict(
-                    fidx => size(read_obs(base, fidx, length(base_ids[base])), 2) for
-                    fidx in unique_freqs
+                return gather_chunk_rms_multiband(
+                    raw_cache[(base, "syn_energy")],
+                    rows,
+                    t_range,
+                    trial_freq_idx,
+                    ns,
                 )
-                n_samples_row =
-                    reshape(Float64[n_samples_by_f[Int(f)] for f in trials.freq_idx], 1, N_trials)
-                return sqrt.(Float64.(inter["syn_energy"][rows, :]) ./ n_samples_row)
             elseif op isa Misfit.AmpScaleOp
-                return Float64.(inter["amp_scale"][rows, :])
+                return gather_chunk(raw_cache[(base, "amp_scale")], rows, t_range)
             elseif op isa Misfit.SignScaleOp
-                return Float64.(inter["sign_scale"][rows, :])
+                return gather_chunk(raw_cache[(base, "sign_scale")], rows, t_range)
             end
         end
         error("assess: objective $name has unsupported primitive $(typeof(op))")
     end
 
-    value = Misfit.evaluate_pipeline(expr, resolve_primitive)
-    result = if value isa Number
-        fill(Float64(value), 1, N_trials)
-    elseif value isa AbstractVector && length(value) == N_trials
-        reshape(Float64.(value), 1, N_trials)
-    elseif value isa AbstractMatrix && size(value, 2) == N_trials
-        Float64.(value)
-    elseif value isa AbstractMatrix && size(value, 2) == 1
-        repeat(Float64.(value), 1, N_trials)
-    else
-        error("assess: objective $name produced invalid shape $(size(value))")
+    # Evaluate chunk 1 on main thread to size output, then parallelize remaining chunks.
+    r1 = chunk_ranges[1]
+    v1 = Misfit.evaluate_pipeline(expr, call -> resolve_chunk(call, r1))
+    n_out_rows = chunk_output_rows(v1, length(r1), name)
+    result = Matrix{Float64}(undef, n_out_rows, N_trials)
+    chunk_nonfinite = zeros(Int, length(chunk_ranges))
+    chunk_nonfinite[1] = write_chunk_result!(result, r1, v1, name)
+    if length(chunk_ranges) > 1
+        Base.Threads.@threads :static for ci in 2:length(chunk_ranges)
+            rc = chunk_ranges[ci]
+            vc = Misfit.evaluate_pipeline(expr, call -> resolve_chunk(call, rc))
+            chunk_nonfinite[ci] = write_chunk_result!(result, rc, vc, name)
+        end
     end
-    n_nonfinite = count(!isfinite, result)
+
+    n_nonfinite = sum(chunk_nonfinite)
     if n_nonfinite > 0
         n_nonfinite == length(result) &&
             error("assess: objective $name produced only non-finite values")
@@ -234,48 +483,73 @@ function evaluate_dsl_objective(name)
     return (values = result, channel_id = target_ids, station_idx = station_idx)
 end
 
-# === 3. Level 1: extract (non-DSL) ===
-misfits = Dict{String, Matrix{Float64}}()
-misfit_channel_id = Dict{String, Vector{String}}()
-misfit_station_idx = Dict{String, Vector{Int32}}()
-level2 = String[]
-dsl_names = haskey(cfg, "objectives") ? Set(String.(keys(cfg["objectives"]))) : Set{String}()
-for m_name in modules
-    m_name in dsl_names && continue
-    mcfg = cfg[m_name]
-    is_composed = Int8(mcfg["is_composed"]) == 1
-    if is_composed
-        push!(level2, m_name)
-        continue
+t_eval_start = time_ns()
+db_h5 = h5open(db_path, "r")
+status_r = h5open(status_path, "r")
+try
+    for m_name in modules
+        grp = "/" * m_name * "/station_idx"
+        haskey(db_h5, grp) && (module_station_idx[m_name] = Int32.(read(db_h5[grp])))
     end
-    op = Symbol(mcfg["operator"])
-    out = Symbol(mcfg["output"])
-    key = intermediate_key(mcfg)
-    expected_entries =
-        haskey(module_station_idx, m_name) ? length(module_station_idx[m_name]) : nothing
-    inter = read_intermediate(status_path, key, expected_entries)
-    isempty(inter) && continue
-    ctx = if op == :Xcorr && out == :best_lag
-        (dt = entry_dt_vector(m_name, eachindex(module_station_idx[m_name])),)
-    else
-        (;)
-    end
-    misfits[m_name] = EXTRACTORS[(op, out)](inter, ctx)
-    if haskey(module_station_idx, m_name)
-        misfit_channel_id[m_name] = String.(read_database_dataset("/$m_name/channel_id"))
-        misfit_station_idx[m_name] = module_station_idx[m_name]
-    end
-end
 
-# === 4. DSL objectives: evaluate stored expression trees from primitive intermediates ===
-for m_name in modules
-    m_name in dsl_names || continue
-    evaluated = evaluate_dsl_objective(m_name)
-    misfits[m_name] = evaluated.values
-    misfit_channel_id[m_name] = evaluated.channel_id
-    misfit_station_idx[m_name] = evaluated.station_idx
-end
+    # === 3. Level 1: extract (non-DSL) ===
+    for m_name in modules
+        m_name in dsl_names && continue
+        mcfg = cfg[m_name]
+        is_composed = Int8(mcfg["is_composed"]) == 1
+        if is_composed
+            push!(level2, m_name)
+            continue
+        end
+        op = Symbol(mcfg["operator"])
+        out = Symbol(mcfg["output"])
+        key = intermediate_key(mcfg)
+        grp = "/intermediates/$key"
+        haskey(status_r, grp) || continue
+        expected_entries =
+            haskey(module_station_idx, m_name) ? length(module_station_idx[m_name]) : nothing
+        inter = Dict{String, Any}()
+        for field in keys(status_r[grp])
+            obj = status_r["$grp/$field"]
+            if obj isa HDF5.Dataset && ndims(obj) == 2
+                raw = read_intermediate_field(status_r, key, field, expected_entries)
+                inter[field] = transpose_raw_matrix(raw)
+            else
+                inter[field] = read(obj)
+            end
+        end
+        isempty(inter) && continue
+        ctx = if op == :Xcorr && out == :best_lag
+            (dt = entry_dt_vector(m_name, eachindex(module_station_idx[m_name])),)
+        else
+            (;)
+        end
+        misfits[m_name] = EXTRACTORS[(op, out)](inter, ctx)
+        if haskey(module_station_idx, m_name)
+            misfit_channel_id[m_name] = String.(read(db_h5["/$m_name/channel_id"]))
+            misfit_station_idx[m_name] = module_station_idx[m_name]
+        end
+    end
 
+    # === 4. DSL objectives: evaluate stored expression trees from primitive intermediates ===
+    for m_name in modules
+        m_name in dsl_names || continue
+        evaluated = evaluate_dsl_objective(m_name, db_h5, status_r)
+        misfits[m_name] = evaluated.values
+        misfit_channel_id[m_name] = evaluated.channel_id
+        misfit_station_idx[m_name] = evaluated.station_idx
+    end
+finally
+    close(status_r)
+    close(db_h5)
+end
+eval_ms = (time_ns() - t_eval_start) / 1.0e6
+
+# Release raw intermediates and obs before Level 2 / aggregation allocations.
+empty!(intermediate_store)
+empty!(obs_store)
+
+t_agg_start = time_ns()
 # === 5. Level 2: compose (topological: bases must be computed first) ===
 remaining = copy(level2)
 while !isempty(remaining)
@@ -307,24 +581,7 @@ misfit_levels = Dict(
     m_name in keys(misfits)
 )
 
-# === 6. Write channel/native-entry misfits and their indices ===
-h5open(status_path, "r+") do f
-    !haskey(f, "misfits") && create_group(f, "misfits")
-    for (m_name, m) in misfits
-        haskey(f["misfits"], m_name) && delete_object(f["misfits"], m_name)
-        f["misfits"][m_name] = m
-    end
-    haskey(f, "misfit_index") && delete_object(f["misfit_index"])
-    index_group = create_group(f, "misfit_index")
-    for m_name in sort(collect(keys(misfit_channel_id)))
-        module_group = create_group(index_group, m_name)
-        write(module_group, "channel_id", misfit_channel_id[m_name])
-        write(module_group, "station_idx", misfit_station_idx[m_name])
-        write(module_group, "level", string(misfit_levels[m_name]))
-    end
-end
-
-# === 7. Hierarchical sum: channel → station → trial ===
+# === 6. Hierarchical sum: channel → station → trial ===
 absolute_modules = Set{String}()
 for m_name in keys(misfits)
     mcfg = cfg[m_name]
@@ -342,8 +599,26 @@ hierarchy = Aggregate.hierarchical_sum(
     N_stations;
     absolute_modules = absolute_modules,
 )
+aggregate_ms = (time_ns() - t_agg_start) / 1.0e6
+
+# === 7. Write misfits, indices, and aggregate hierarchy in one transaction ===
+t_write_start = time_ns()
 h5open(status_path, "r+") do f
-    haskey(f, "aggregate") && delete_object(f["aggregate"])
+    !haskey(f, "misfits") && create_group(f, "misfits")
+    for (m_name, m) in misfits
+        haskey(f["misfits"], m_name) && delete_object(f["misfits"], m_name)
+        f["misfits"][m_name] = m
+    end
+    haskey(f, "misfit_index") && delete_object(f, "misfit_index")
+    index_group = create_group(f, "misfit_index")
+    for m_name in sort(collect(keys(misfit_channel_id)))
+        module_group = create_group(index_group, m_name)
+        write(module_group, "channel_id", misfit_channel_id[m_name])
+        write(module_group, "station_idx", misfit_station_idx[m_name])
+        write(module_group, "level", string(misfit_levels[m_name]))
+    end
+
+    haskey(f, "aggregate") && delete_object(f, "aggregate")
     aggregate_group = create_group(f, "aggregate")
 
     channel_group = create_group(aggregate_group, "channel")
@@ -360,12 +635,15 @@ h5open(status_path, "r+") do f
 
     write(aggregate_group, "total", hierarchy.total)
 end
+write_ms = (time_ns() - t_write_start) / 1.0e6
+total_ms = (time_ns() - t_start) / 1.0e6
 
 @info "assess: wrote $(length(misfits)) misfit matrices to $status_path"
 for (m_name, m) in sort(collect(misfits), by = first)
     level = haskey(misfit_channel_id, m_name) ? "channel" : "station"
     @info "  $m_name : level=$level, shape=$(size(m))"
 end
+@info "assess: timing ms: total=$(round(total_ms; digits = 1)) eval=$(round(eval_ms; digits = 1)) aggregate=$(round(aggregate_ms; digits = 1)) write=$(round(write_ms; digits = 1)) threads=$(Threads.nthreads())"
 
 # Convergence decision: write $DATA_DIR/.decision.txt for driver.sh.
 # An empty file means convergence; multi-iteration refinement is not active yet.

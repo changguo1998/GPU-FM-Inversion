@@ -122,6 +122,20 @@ end
     @test size(result) == (2, 3)
     @test result[:, 1] ≈ zeros(2)
     @test all(isfinite, result)
+
+    # CSE: round-tripped expression must resolve each duplicated primitive once.
+    decoded_expr = Misfit.decode_expression(Misfit.encode_expression(expr))
+    counts = Dict{Tuple{DataType, Symbol}, Int}()
+    counting_resolver = function (call)
+        node = only(call.args)
+        key = (typeof(call.op), node.role)
+        counts[key] = get(counts, key, 0) + 1
+        return resolver(call)
+    end
+    decoded_result = Misfit.evaluate_pipeline(decoded_expr, counting_resolver)
+    @test decoded_result ≈ result
+    @test length(counts) == 4
+    @test all(==(1), values(counts))
 end
 
 @testset "Waveform source nodes" begin

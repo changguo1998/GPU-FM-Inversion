@@ -32,9 +32,10 @@ bash driver.sh --data-dir <dir> [--trial-budget <N>]
 
 `FM_FORWARD_EXE` 可指定 CPU-only 或 CUDA build。`FM_FORWARD_BACKEND`、
 `FM_CUDA_BATCH_TRIALS` 由 forward 解析，详见 `doc/stages/forward.md`。
+`FM_JULIA_THREADS` 控制传给 Julia 阶段的 `--threads`（默认 `auto`）。
 
 ## Outputs
 
 - `database.h5`、`status/status_0.h5`、`output.h5`
 - `result.toml`、`report.md`、`.decision.txt`
-- `driver.log` 及各 Julia stage 日志
+- `driver.log` 及各 Julia stage 日志（含 `assess.log`）

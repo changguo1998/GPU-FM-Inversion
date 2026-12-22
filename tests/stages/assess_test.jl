@@ -71,6 +71,7 @@ end
         )
         @testset "run" begin
             @test a.ok
+            @test isfile(joinpath(dir, "assess.log"))
             @test isfile(joinpath(dir, ".decision.txt"))
             @test isempty(read(joinpath(dir, ".decision.txt"), String))  # converged
         end
@@ -324,6 +325,32 @@ end
             _replace_h5_dataset!(st_all_nf, "/intermediates/XcorrP/syn_energy", zeros(size(ep)))
             r_all_nf = run_stage_script(joinpath("scripts", "assess.jl"), [db, st_all_nf])
             @test !r_all_nf.ok
+        end
+
+        @testset "multi-chunk and multi-threaded equivalence" begin
+            st_mt = joinpath(status_dir, "status_mt.h5")
+            cp(status0, st_mt; force = true)
+            mt_cmd = addenv(
+                `$(Base.julia_cmd()) --threads=2 --project=$PROJECT_ROOT $(joinpath(PROJECT_ROOT, "scripts", "assess.jl")) $db $st_mt`,
+                "FM_ASSESS_CHUNK_TRIALS" => "17",
+            )
+            r_mt = run_cmd(mt_cmd)
+            @test r_mt.ok
+            h5open(status0, "r") do f_ref
+                h5open(st_mt, "r") do f_mt
+                    for name in
+                        ("XcorrP", "XcorrS", "LagP", "LagS", "Psr", "PolarityP", "CombinedP")
+                        @test read(f_mt["/misfits/$name"]) ≈ read(f_ref["/misfits/$name"]) atol =
+                            1e-12
+                    end
+                    @test read(f_mt["/aggregate/channel/total"]) ≈
+                          read(f_ref["/aggregate/channel/total"]) atol = 1e-12
+                    @test read(f_mt["/aggregate/station/total"]) ≈
+                          read(f_ref["/aggregate/station/total"]) atol = 1e-12
+                    @test read(f_mt["/aggregate/total"]) ≈ read(f_ref["/aggregate/total"]) atol =
+                        1e-12
+                end
+            end
         end
     end
 end

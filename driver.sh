@@ -104,7 +104,8 @@ JULIA_PROJECT="$SCRIPT_DIR"
 if [[ -f "$DATA_DIR/Project.toml" ]]; then
     JULIA_PROJECT="$DATA_DIR"
 fi
-CMD_CALL_JULIA="julia --project=$JULIA_PROJECT"
+JULIA_THREADS="${FM_JULIA_THREADS:-auto}"
+CMD_CALL_JULIA="julia --threads=$JULIA_THREADS --project=$JULIA_PROJECT"
 CALL_INPUT="$CMD_CALL_JULIA $SCRIPT_DIR/scripts/input.jl"
 CALL_PREPROCESS="$CMD_CALL_JULIA $SCRIPT_DIR/scripts/preprocess.jl"
 CALL_ASSESS="$CMD_CALL_JULIA $SCRIPT_DIR/scripts/assess.jl"

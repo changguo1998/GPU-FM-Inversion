@@ -15,8 +15,12 @@ Also emits the iteration convergence decision consumed by `driver.sh`.
 julia scripts/assess.jl <database.h5> <status_N.h5>
 ```
 
-When `DATA_DIR` is set in the environment, an empty `.decision.txt` is written
-into it (converged). Exit code 0 on success.
+When `DATA_DIR` is set in the environment, `assess.log` is written via
+`StageLog` and an empty `.decision.txt` is written into it (converged). Exit
+code 0 on success.
+
+Optional environment variable `FM_ASSESS_CHUNK_TRIALS` controls the trial chunk
+size for multithreaded DSL evaluation (positive integer, default `16384`).
 
 ## Inputs
 
@@ -37,28 +41,25 @@ into it (converged). Exit code 0 on success.
    | `(:Xcorr, :cc_max)` | `1 .− cc_max` (normalized-CC misfit) |
    | `(:Xcorr, :best_lag)` | `best_lag · dt` (per-entry station `dt`, seconds) |
 
-   Intermediate groups are cached by canonical key across objectives. Every matrix
-   read from `/intermediates/{key}` is checked against `N_trials` (and expected entry
-   count) and transposed unconditionally from C-order `(N_trials, N_entries)` to
-   `[N_entries × N_trials]`.
+   Intermediate fields are loaded lazily by `(key, field)` in their raw HDF5
+   `(N_trials, N_entries)` layout (unused datasets are never read), checked
+   against `N_trials` and expected entry count, and reused across objectives
+   within one shared read-only HDF5 handle pair. Legacy non-DSL extractors
+   transpose via a multithreaded L1-tiled helper.
 
-1. **DSL objectives**：从 `/config/objectives` 恢复表达式树；根据 `bases`
-   对齐 channel，按 trial 的 `freq_idx` 读取 `/{base}/obs/{freq_idx}/obs`
-   （单频带以 `[N_entries × 1]` 列广播，不展开拷贝），并用逐entry台站 `dt`
-   换算 `lagCC`。基础运算逐元素执行；派生 `energy`/`rms` 按 trial 跨 entry 归约。
-   部分非有限值（如零合成能量/零振幅）记 warning 并交由分层求和跳过；
-   若某目标全部结果均非有限则报错退出。
+1. **DSL objectives**：从 `/config/objectives` 恢复表达式树；先在主线程对齐
+   channel、按需加载所需中间量字段、按 trial 的 `freq_idx` 预计算观测原语和
+   合成 `RMSOp` 样本数（单频带以 `[N_entries × 1]` 列广播，不展开拷贝），再按
+   `FM_ASSESS_CHUNK_TRIALS`（默认 `16384`）分块多线程并行调用
+   `Misfit.evaluate_pipeline`（含子树 CSE 去重缓存）并用 L1 分块 gather 转置
+   写入输出矩阵。`lagCC` 按逐entry台站 `dt` 换算；基础运算逐元素执行，派生
+   `energy`/`rms` 按 trial 跨 entry 归约。部分非有限值（如零合成能量/零振幅）
+   记 warning 并交由分层求和跳过；若某目标全部结果均非有限则报错退出。
+   所有中间量与观测缓存都在进入聚合前释放。
 
 1. **Legacy compose (Level 2 non-DSL)**：在 DSL 目标求值完成后，按 `bases`
    拓扑执行 `Aggregate.COMPOSERS`（如 `StdDev`），可直接消费 Level 1 或 DSL
    基础目标。
-
-1. **Write `/misfits/`**: one dataset per module, shape `[N_entries × N_trials]`,
-   replacing any previous value (idempotent).
-
-1. **Persist indices**: `/misfit_index/{ModuleName}` records channel IDs, station
-   indices, and whether rows are phase- or channel-indexed, without reducing the
-   trial axis.
 
 1. **Hierarchical sum**: sum phase-indexed values within each physical channel, add
    channel-indexed values, sum channels within each station, add native
@@ -66,6 +67,14 @@ into it (converged). Exit code 0 on success.
    min-max normalization, or objective weighting is applied. Signed Lag contributes
    its absolute value; raw `/misfits/Lag*` remains signed. Individual non-finite
    entries are skipped; trials with zero finite contributions receive `total = Inf`.
+
+1. **Write `/misfits/`, `/misfit_index/`, `/aggregate/`**: written in a single
+   `r+` HDF5 transaction (replacing previous groups, idempotent).
+
+   - `/misfits/`: one dataset per module, shape `[N_entries × N_trials]`.
+   - `/misfit_index/{ModuleName}`: channel IDs, station indices, and whether
+     rows are phase- or channel-indexed, without reducing the trial axis.
+   - `/aggregate/`: channel- and station-level decompositions plus final `total`.
 
 1. **Convergence decision**: current implementation converges on the first
    iteration (writes an empty `.decision.txt`). The multi-iteration strategy
@@ -91,12 +100,16 @@ Empty file = converged (driver exits the loop). Non-empty = continue.
 
 ## Notes
 
-- Intermediates are cached per canonical key and transposed unconditionally from
-  C-order `(N_trials, N_entries)` to `[N_entries × N_trials]` (safe even when
-  `N_trials == N_entries`).
+- Intermediate fields are loaded lazily by `(key, field)` and kept in raw
+  `(N_trials, N_entries)` layout until L1-tiled chunk gather into
+  `[N_entries × N_trials]` (safe even when `N_trials == N_entries`).
+- `evaluate_pipeline` memoizes identical subtrees (CSE) per invocation, avoiding
+  duplicate computation of shared expressions such as `p_synthetic_signed`.
 - `LagCC` uses per-entry station `dt` from `/station/dt` via `/{Module}/station_idx`.
 - DSL observation lookup indexes `/{base}/obs/{freq_idx}/obs` per trial; single-band
   runs broadcast `[N_entries × 1]` columns without materializing `[N_entries × N_trials]`.
+- Logs timing breakdown (`total`, `eval`, `aggregate`, `write`, `threads`) and
+  writes `assess.log` via `StageLog` when `DATA_DIR` is set.
 - 当前基线注册 XcorrP/S、LagP/S、Psr、PolarityP。Lag 保留方向符号。
 - assess does NOT modify `/strategy` or `/trials`.
 - Baseline (2026-12-21): hierarchical-sum best trial = (loc_idx=2, 0, 0, 10 km),

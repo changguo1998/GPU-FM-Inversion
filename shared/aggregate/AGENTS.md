@@ -35,16 +35,20 @@ Used by: `scripts/assess.jl`.
 
 RelShift is registered in sample configs as `Aggregate.StdDev` with
 `bases = [:AbsShiftP, :AbsShiftS]` and `output = RELATIVE_OFFSET`.
+`:StdDev` precomputes per-station entry lists and computes Bessel-corrected
+std/mean in a zero-allocation, column-major, multithreaded loop over trials.
 
 ## Hierarchical sum
 
-`hierarchical_sum` applies no averaging, normalization, or weights. It sums
-phase-indexed values per physical channel (with channel row indices precomputed
-before the trial loop), adds channel-indexed values, sums channels by station, adds
-native station-indexed values, then sums stations into one value per trial. Signed
-Lag modules pass through `absolute_modules` for aggregation only. Non-finite
-individual entries are skipped, while a trial with no finite contributions across
-all objectives gets `total[trial] = Inf`.
+`hierarchical_sum` applies no averaging, normalization, or weights. It sorts
+objective names deterministically, precomputes channel row indices, and runs a
+fused column-major multithreaded loop over trials: summing phase-indexed values
+per physical channel, adding channel-indexed values, accumulating channel totals
+directly into station sums (no row slicing), adding native station-indexed
+values, and summing stations into one value per trial. Signed Lag modules pass
+through `absolute_modules` for aggregation only. Non-finite individual entries
+are skipped, while a trial with no finite contributions across all objectives
+gets `total[trial] = Inf`.
 
 ## Coding conventions
 

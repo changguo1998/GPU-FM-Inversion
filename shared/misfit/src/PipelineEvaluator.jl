@@ -5,20 +5,24 @@ The callback receives a primitive `CallNode` and returns a scalar or a
 reduce derived values over entries independently for every trial.
 """
 evaluate_pipeline(expr::AbstractExpr, resolve_primitive::Function) =
-    _evaluate_pipeline(expr, resolve_primitive)
+    _evaluate_pipeline(expr, resolve_primitive, Dict{AbstractExpr, Any}())
 
-_evaluate_pipeline(expr::LiteralNode, _) = expr.value
-_evaluate_pipeline(expr::InputNode, _) =
+_evaluate_pipeline(expr::LiteralNode, _, _) = expr.value
+_evaluate_pipeline(expr::InputNode, _, _) =
     throw(ArgumentError("named inputs are not available in pipeline objectives"))
-_evaluate_pipeline(expr::WaveformNode, _) =
+_evaluate_pipeline(expr::WaveformNode, _, _) =
     throw(ArgumentError("waveform nodes must be consumed by a waveform primitive"))
 
-function _evaluate_pipeline(expr::CallNode, resolve_primitive)
-    if _is_direct_waveform_primitive(expr)
-        return resolve_primitive(expr)
+function _evaluate_pipeline(expr::CallNode, resolve_primitive, cache::Dict{AbstractExpr, Any})
+    haskey(cache, expr) && return cache[expr]
+    result = if _is_direct_waveform_primitive(expr)
+        resolve_primitive(expr)
+    else
+        args = Tuple(_evaluate_pipeline(arg, resolve_primitive, cache) for arg in expr.args)
+        _evaluate_pipeline_op(expr.op, args)
     end
-    args = Tuple(_evaluate_pipeline(arg, resolve_primitive) for arg in expr.args)
-    return _evaluate_pipeline_op(expr.op, args)
+    cache[expr] = result
+    return result
 end
 
 _is_direct_waveform_primitive(expr::CallNode{<:Union{MaxCCOp, LagCCOp}}) = true

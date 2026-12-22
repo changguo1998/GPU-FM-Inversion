@@ -27,6 +27,17 @@ end
     @test :relative_offset in keys(out)
     @test out[:relative_offset][1, 1] ≈ std([1.0, 3.0])
     @test out[:relative_offset][1, 2] ≈ std([2.0, 4.0])
+
+    # Multi-station: sta 1 has 3 phases, sta 2 has 1 phase (NaN), sta 3 has 0 phases (NaN).
+    ms_bases = [[1.0 10.0; 5.0 20.0], [3.0 30.0; 7.0 40.0]]
+    ms_sidx = [Int32[1, 1], Int32[1, 2]]
+    ms_out = Aggregate.COMPOSERS[:StdDev](ms_bases, ms_sidx, (N_stations = 3,))
+    @test ms_out[:relative_offset][1, 1] ≈ std([1.0, 5.0, 3.0])
+    @test ms_out[:mean][1, 1] ≈ mean([1.0, 5.0, 3.0])
+    @test ms_out[:relative_offset][1, 2] ≈ std([10.0, 20.0, 30.0])
+    @test ms_out[:mean][1, 2] ≈ mean([10.0, 20.0, 30.0])
+    @test all(isnan, ms_out[:relative_offset][2:3, :])
+    @test all(isnan, ms_out[:mean][2:3, :])
 end
 
 @testset "Hierarchical misfit sum" begin
@@ -67,4 +78,21 @@ end
         2,
     )
     @test degenerate.total == [11.0, Inf]
+
+    # Deterministic ordering across different Dict insertion orders.
+    rev_objectives = Dict{Symbol, Matrix{Float64}}()
+    for name in (:Station, :Channel, :PhaseB, :PhaseA)
+        rev_objectives[name] = objective_values[name]
+    end
+    rev_result = Aggregate.hierarchical_sum(
+        rev_objectives,
+        channel_ids,
+        station_indices,
+        levels,
+        2;
+        absolute_modules = Set([:PhaseA]),
+    )
+    @test rev_result.total == result.total
+    @test rev_result.channel_total == result.channel_total
+    @test rev_result.station_total == result.station_total
 end
