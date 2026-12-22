@@ -60,7 +60,7 @@ input.jl (once) → loop: [preprocess → forward → assess → [repeat]] → o
 
 ## Key Design Rules
 
-1. **所有频带变体在 input.jl 中预计算** — 写入 `database.h5`，后续阶段无运行时滤波。
+1. **所有频带变体在 input.jl 中预计算** — 可选 `Config.sample_rate()` 在入库前统一将观测波形与格林函数重采样至 `1 / sample_rate` 并写入 `database.h5`，后续阶段无运行时重采样或滤波。
 1. **格林函数外部预计算** — 由 `input.jl` 加载，管道内不计算。
 1. **配置通过 `config.jl` 引导** — 仅 `input.jl` 读取，全部写入 `database.h5`，后续阶段从 HDF5 读取。
 1. **HDF5 schema 是阶段间接口契约** — schema 变更需协调的阶段更新。

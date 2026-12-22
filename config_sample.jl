@@ -38,6 +38,10 @@ Config.@objective PolarityP = abs(
 Config.freq_bands() = [(0.5, 2.0)]
 Config.durations() = [0.1, 0.2, 0.3]  # Gaussian STF σ (s)
 
+# Optional target inversion sampling rate in Hz (default nothing = keep native station dt).
+# When set, input.jl resamples observed waveforms and Green's functions to 1 / sample_rate().
+# Config.sample_rate() = 20.0
+
 # 3D hypocenter candidates: (latitude°, longitude°, depth km)
 # Legacy Config.depths() fallback remains supported when locations() is omitted.
 Config.locations() = [(30.0, 120.0, 5.0), (30.0, 120.0, 10.0), (30.0, 120.0, 15.0)]

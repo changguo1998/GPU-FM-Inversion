@@ -8,6 +8,17 @@ using Test
     @test_throws Config.ConfigError Config.durations()
 
     @test Config.MAGNITUDE_METHODS == ("rms_median", "rms_mean", "lsq_median", "lsq_global")
+    @test Config.sample_rate() === nothing
+    @test Config.resolve_sample_rate() === nothing
+    @test Config.resolve_sample_rate(20) == 20.0
+    @test Config.resolve_sample_rate(20.0) == 20.0
+    @test Config.resolve_sample_rate(100 // 3) ≈ 100 / 3
+    @test_throws ArgumentError Config.resolve_sample_rate(0.0)
+    @test_throws ArgumentError Config.resolve_sample_rate(-5.0)
+    @test_throws ArgumentError Config.resolve_sample_rate(NaN)
+    @test_throws ArgumentError Config.resolve_sample_rate(Inf)
+    @test_throws ArgumentError Config.resolve_sample_rate(true)
+    @test_throws ArgumentError Config.resolve_sample_rate("20")
     @test Config.gf_moment() == 1.0
     @test Config.resolve_gf_moment() == 1.0
     @test Config.resolve_gf_moment(1.0e13) == 1.0e13
@@ -69,6 +80,10 @@ using Test
     Config.mt_grid() = (iso = [-0.2, 0.0, 0.2], clvd = [-0.1, 0.0, 0.1])
     @test Config.resolve_mt_grid().iso == [-0.2, 0.0, 0.2]
     @test Config.resolve_mt_grid().clvd == [-0.1, 0.0, 0.1]
+    Config.sample_rate() = 20.0
+    @test Config.resolve_sample_rate() == 20.0
+    Config.sample_rate() = nothing
+    @test Config.resolve_sample_rate() === nothing
 end
 
 @testset "objective expression registration" begin

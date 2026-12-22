@@ -258,3 +258,55 @@ end
         @test isfile(joinpath(dir, "figures", "waveform_comparison.png"))
     end
 end
+
+@testset "resampled end-to-end inversion (Config.sample_rate)" begin
+    mktempdir() do dir
+        make_synthetic(dir; nsta = 6, strike = 30.0, dip = 60.0, rake = 90.0)
+        config = write_test_config(dir)
+        cfg = read(config, String)
+        cfg = replace(
+            cfg,
+            r"Config\.locations\(\) = .*" => "Config.locations() = [(0.0, 0.0, 5.0), (0.0, 0.0, 10.0), (0.0, 0.0, 15.0)]",
+        )
+        cfg = replace(
+            cfg,
+            r"Config\.mt_grid\(\) =[\s\S]*?\)\n?" => "Config.mt_grid() = (strike = 25:5:35, dip = 55:5:65, rake = 85:5:90, iso = [0.0], clvd = [0.0])\n",
+        )
+        cfg = replace(cfg, r"Config\.durations\(\) = .*" => "Config.durations() = [0.1, 0.2, 0.3]")
+        # Use 100 Hz → 25 Hz (4× downsample) to avoid the 20 Hz symmetric-sidelobe tie
+        # in PolarityP/signScale on NET.ST6.E; 20 Hz is covered by signal/input tests and event1.
+        cfg *= "\nConfig.sample_rate() = 25.0\n"
+        write(config, cfg)
+
+        drv = run_cmd(`bash $(joinpath(PROJECT_ROOT, "driver.sh")) --data-dir $dir`)
+        @test drv.ok
+        h5open(joinpath(dir, "database.h5"), "r") do f
+            @test read(f["/config/sample_rate"]) == 25.0
+            @test all(dt -> isapprox(dt, 0.04; rtol = 1.0e-12), read(f["/station/dt"]))
+        end
+        h5open(joinpath(dir, "output.h5"), "r") do f
+            s = f["/solution"]
+            mt = read(s["moment_tensor"])
+            mt_true = sdr_to_mt(30.0, 60.0, 90.0, 0.0, 0.0)
+            @test maximum(abs.(mt .- mt_true)) < 1.0e-12
+            @test read(s["depth"]) == 10.0
+            @test read(s["duration"]) == 0.2
+            @test read(s["origin_time_shift"]) == 0.0
+            @test read(s["misfit"]) < 0.01
+            @test read(s["scalar_moment"]) ≈ 1.0 / norm(mt_true) rtol = 0.02
+        end
+
+        cmp_dir = joinpath(dir, "wf_cmp")
+        cmp_res = run_stage_script(
+            joinpath("scripts", "extract_waveform_comparison.jl"),
+            [
+                joinpath(dir, "database.h5"),
+                joinpath(dir, "status", "status_0.h5"),
+                joinpath(dir, "output.h5"),
+                cmp_dir,
+            ],
+        )
+        @test cmp_res.ok
+        @test isfile(joinpath(cmp_dir, "001_P.dat"))
+    end
+end

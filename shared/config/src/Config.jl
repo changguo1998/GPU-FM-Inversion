@@ -16,6 +16,7 @@ import Misfit
 
 export misfit_modules, minimum_stations, phase_type
 export freq_bands, depths, locations, mt_grid, resolve_mt_grid, durations
+export sample_rate, resolve_sample_rate
 export MAGNITUDE_METHODS, gf_moment, resolve_gf_moment, magnitude_method, resolve_magnitude_method
 export use_misfit!, phase_fields, polarity_fields
 export operator_module, output_field, bases_of, is_composed, channel_of, primitive_requirements
@@ -583,6 +584,29 @@ Return Gaussian STF duration candidates as σ in seconds, e.g. `[0.1, 0.2, 0.3]`
 """
 function durations()::Vector{Float64}
     throw(ConfigError("durations", "-> Vector{Float64}  (e.g. return [0.1, 0.2, 0.3])"))
+end
+
+"""
+    sample_rate() -> Union{Nothing, Float64}
+
+Optional target inversion sampling rate in Hz (e.g. `20.0` for `dt = 0.05 s`).
+Defaults to `nothing` (preserve native station sampling intervals).
+"""
+sample_rate() = nothing
+
+"""
+    resolve_sample_rate(val = sample_rate()) -> Union{Nothing, Float64}
+
+Validate that `val` is either `nothing` or a finite positive real sampling rate (Hz).
+"""
+function resolve_sample_rate(val = sample_rate())::Union{Nothing, Float64}
+    val === nothing && return nothing
+    (val isa Real && !(val isa Bool)) ||
+        throw(ArgumentError("sample_rate() must return a real number (Hz) or nothing, got $val"))
+    out = Float64(val)
+    (isfinite(out) && out > 0.0) ||
+        throw(ArgumentError("sample_rate() must be finite and positive (Hz), got $val"))
+    return out
 end
 
 const MAGNITUDE_METHODS = ("rms_median", "rms_mean", "lsq_median", "lsq_global")

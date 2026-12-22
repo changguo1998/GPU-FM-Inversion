@@ -45,6 +45,8 @@ rake_vals = mt_grid.rake
 isos = mt_grid.iso
 clvds = mt_grid.clvd
 durations = Config.durations()
+target_sample_rate = Config.resolve_sample_rate()
+target_dt = target_sample_rate === nothing ? nothing : 1.0 / target_sample_rate
 gf_moment = Config.resolve_gf_moment()
 magnitude_method = Config.resolve_magnitude_method()
 
@@ -66,12 +68,23 @@ all(durations .>= 0.0) || error("Config.durations() values must be non-negative"
 # Build the frequency axis from unique band boundaries.
 freq_vals = sort(unique(Float64[v for (low, high) in freq_bands for v in (low, high)]))
 
+if target_sample_rate !== nothing
+    max_freq = maximum(freq_vals)
+    target_sample_rate > 2.0 * max_freq || error(
+        "Config.sample_rate() = $target_sample_rate Hz (Nyquist = $(target_sample_rate / 2.0) Hz) must exceed 2 * max(freq_bands) = $(2.0 * max_freq) Hz",
+    )
+end
+
+sample_rate_desc =
+    target_sample_rate === nothing ? "native" : "$(target_sample_rate) Hz (dt=$(target_dt) s)"
+
 @info "Config loaded"
 @info "  misfit_modules = $misfit_modules"
 @info "  freq_bands     = $freq_bands"
 @info "  locations      = $locations (lat, lon, depth)"
 @info "  mt_grid        = strike($n_strikes: $(first(strike_vals))..$(last(strike_vals))), dip($n_dips: $(first(dip_vals))..$(last(dip_vals))), rake($n_rakes: $(first(rake_vals))..$(last(rake_vals))), iso=$isos, clvd=$clvds"
 @info "  durations      = $durations s (Gaussian σ)"
+@info "  sample_rate    = $sample_rate_desc"
 @info "  gf_moment      = $gf_moment N·m"
 @info "  magnitude_mthd = $magnitude_method"
 
@@ -81,6 +94,29 @@ freq_vals = sort(unique(Float64[v for (low, high) in freq_bands for v in (low, h
 event = Config.load_event()          # Event location, depth, magnitude, and origin time.
 picks = Config.load_phase_picks()    # P/S arrivals and P-wave polarity.
 stations = Config.load_stations()    # Station metadata.
+
+for s in stations
+    (isfinite(s.dt) && s.dt > 0.0) ||
+        error("station $(s.id).$(s.channel) dt must be finite and positive, got $(s.dt)")
+end
+raw_station_dt = Float64[s.dt for s in stations]
+eff_stations = if target_dt === nothing
+    stations
+else
+    IO.StationInfo[
+        IO.StationInfo(
+            s.id,
+            s.network,
+            s.station,
+            s.channel,
+            s.latitude,
+            s.longitude,
+            s.elevation,
+            target_dt,
+            s.begin_time,
+        ) for s in stations
+    ]
+end
 
 station_to_idx = Dict(pick.station_id => i for (i, pick) in enumerate(picks))
 
@@ -95,7 +131,7 @@ ch_map = Dict("N" => 1, "E" => 2, "Z" => 3)  # GF channel order [N, E, D].
 
 
 phase_list = Tuple{String, String, Int}[]
-for (si, s) in enumerate(stations)
+for (si, s) in enumerate(eff_stations)
     pi = get(station_to_idx, s.id, 0)
     pi == 0 && continue
     pick = picks[pi]
@@ -124,7 +160,7 @@ phase_types = sort(unique([pt for (_, pt, _) in phase_list]))
 seen_ids = Set{String}()
 phys_stations = IO.StationInfo[]
 phys_id_to_idx = Dict{String, Int}()
-for s in stations
+for s in eff_stations
     if s.id in seen_ids
         continue
     end
@@ -135,7 +171,7 @@ end
 n_phys_stations = length(phys_stations)
 
 # Map every input station row to its physical-station index.
-full_to_phys = Int32[phys_id_to_idx[s.id] for s in stations]
+full_to_phys = Int32[phys_id_to_idx[s.id] for s in eff_stations]
 
 # /station table (N_phys_stations rows).
 phys_station_dict = Dict{String, Vector}()
@@ -172,14 +208,14 @@ phys_station_dict["P_polarity"] =
 channel_data = Dict{String, Vector{Float64}}()
 seen_ch = Set{String}()
 for (pid, ptype, si) in phase_list
-    s = stations[si]
+    s = eff_stations[si]
     ch_id = "$(s.network).$(s.station).$(s.channel)"
     if ch_id in seen_ch
         continue
     end
     push!(seen_ch, ch_id)
-    wf = Config.load_waveform(pid)
-    channel_data[ch_id] = wf
+    wf_raw = Config.load_waveform(pid)
+    channel_data[ch_id] = Signal.resample_waveform(wf_raw, raw_station_dt[si], s.dt)
 end
 
 @info "  $(length(channel_data)) channels loaded"
@@ -204,10 +240,15 @@ function load_greens_functions(stations, ch_map, locations)
                 continue
             end
             gf_array, dt_gf, tp_gf, ts_gf = result
+            dt_gf_f = Float64(dt_gf)
+            (isfinite(dt_gf_f) && dt_gf_f > 0.0) || error(
+                "GF dt for $ch_id at location #$loc_idx must be finite and positive, got $dt_gf",
+            )
             if !haskey(gf_data, loc_idx)
                 gf_data[loc_idx] = Dict{String, Matrix{Float64}}()
             end
-            gf_data[loc_idx][ch_id] = gf_array[:, :, ch_idx]
+            gf_data[loc_idx][ch_id] =
+                Signal.resample_waveform(gf_array[:, :, ch_idx], dt_gf_f, s.dt)
             n_load += 1
         end
     end
@@ -215,7 +256,7 @@ function load_greens_functions(stations, ch_map, locations)
     return gf_data
 end
 
-gf_data = load_greens_functions(stations, ch_map, locations)
+gf_data = load_greens_functions(eff_stations, ch_map, locations)
 
 # === 9. Preprocess waveforms ===
 # Apply bandpass filtering, trimming, and GF preprocessing per module/band/phase.
@@ -233,7 +274,7 @@ end
 # Full-waveform demean/detrend/taper/bandpass per band, independent of operators.
 @info "Layer 0: shared preprocessing (demean/detrend/taper/bandpass) per band ..."
 ch_dt = Dict{String, Float64}()
-for s in stations
+for s in eff_stations
     ch_dt["$(s.network).$(s.station).$(s.channel)"] = s.dt
 end
 
@@ -282,7 +323,7 @@ end
 
 # Shared preprocessing context (NamedTuple keeps helper signatures compact).
 ctx = (
-    stations = stations,
+    stations = eff_stations,
     picks = picks,
     station_to_idx = station_to_idx,
     location_indices = collect(1:n_locations),
@@ -465,6 +506,7 @@ db_config = Dict{String, Any}(
     "gf_moment" => gf_moment,
     "magnitude_method" => magnitude_method,
 )
+target_sample_rate !== nothing && (db_config["sample_rate"] = target_sample_rate)
 objective_exprs = Config.objectives()
 if !isempty(objective_exprs)
     db_config["objectives"] = Dict{String, Any}(

@@ -320,3 +320,81 @@ end
         end
     end
 end
+
+@testset "input stage resampling via Config.sample_rate()" begin
+    mktempdir() do dir
+        nsta = 3
+        make_synthetic(dir; nsta = nsta)
+        config = write_test_config(dir)
+        cfg = read(config, String)
+        cfg *= "\nConfig.sample_rate() = 20.0\n"
+        write(config, cfg)
+
+        r = run_stage_script(joinpath("scripts", "input.jl"), [config])
+        @test r.ok
+        h5open(joinpath(dir, "database.h5"), "r") do f
+            @test read(f["/config/sample_rate"]) == 20.0
+            @test all(read(f["/station/dt"]) .≈ 0.05)
+            for sta in 1:nsta, c in ("E", "N", "Z")
+                @test length(read(f["/channel/NET.ST$sta.$c"])) == 400
+                @test size(read(f["/gf/1/NET.ST$sta.$c"])) == (400, 6)
+            end
+            for name in ("XcorrP", "XcorrS")
+                obs = read(f["/$name/obs/1/obs"])
+                n_entries = length(read(f["/$name/channel_id"]))
+                @test size(obs) == (n_entries, 101)
+                @test size(read(f["/$name/synamp_lag/1/1/1"])) == (n_entries, 6, 6, 61)
+            end
+        end
+    end
+
+    # Mixed native station sampling rates resampled to a common 25 Hz (dt = 0.04 s).
+    mktempdir() do dir
+        nsta = 3
+        make_synthetic(dir; nsta = nsta, npts = 2500)
+        for c in ("E", "N", "Z")
+            wf_path = joinpath(dir, "NET.ST2.$c.dat")
+            vals = parse.(Float64, readlines(wf_path))
+            open(wf_path, "w") do io
+                for v in vals[1:2:end]
+                    println(io, v)
+                end
+            end
+        end
+        config = write_test_config(dir)
+        cfg = read(config, String)
+        cfg = replace(cfg, "nt = 2000" => "nt = 2500")
+        cfg = replace(
+            cfg,
+            "0.01,     # dt (100 Hz)" => "sid == \"NET.ST2\" ? 0.02 : 0.01, # mixed dt",
+        )
+        cfg *= "\nConfig.sample_rate() = 25.0\n"
+        write(config, cfg)
+
+        r = run_stage_script(joinpath("scripts", "input.jl"), [config])
+        @test r.ok
+        h5open(joinpath(dir, "database.h5"), "r") do f
+            @test read(f["/config/sample_rate"]) == 25.0
+            @test all(read(f["/station/dt"]) .≈ 0.04)
+            for name in ("XcorrP", "XcorrS")
+                ch_ids = String.(read(f["/$name/channel_id"]))
+                @test length(ch_ids) == 3 * nsta
+                @test size(read(f["/$name/obs/1/obs"])) == (3 * nsta, 126)
+            end
+        end
+    end
+
+    # Nyquist violation fails cleanly.
+    mktempdir() do dir
+        make_synthetic(dir; nsta = 3)
+        config = write_test_config(dir)
+        cfg = read(config, String)
+        cfg *= "\nConfig.sample_rate() = 4.0\n"
+        write(config, cfg)
+
+        r = run_stage_script(joinpath("scripts", "input.jl"), [config])
+        @test !r.ok
+        @test occursin("Nyquist", r.stderr)
+        @test occursin("2 * max(freq_bands)", r.stderr)
+    end
+end

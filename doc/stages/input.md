@@ -11,6 +11,7 @@ Runs once at the start of the pipeline (before the main loop). Reads `config.jl`
    └─ include(config.jl) → Config.@objective 注册目标函数
    └─ Config.compile_objectives!() → XCorr/Lag 基础实例 + 通用 Expression 目标
    └─ Config.misfit_modules() (auto), freq_bands(), locations() (or depths()), mt_grid(), durations()
+   └─ Optional Config.sample_rate() (Hz; default nothing = native station dt, strictly > 2 * max(freq_bands))
    └─ Optional Config.gf_moment() (default 1.0 N·m), Config.magnitude_method() (default "rms_median")
    └─ Config.phase_fields()/polarity_fields() 定义震相→字段映射
    └─ 插件可声明 phase_type="P"/"S", 通过 Config.phase_type() 查询
@@ -26,10 +27,10 @@ Runs once at the start of the pipeline (before the main loop). Reads `config.jl`
    └─ channel 信息由 /{ModuleName}/channel_id 的 .Z/.N/.E 后缀隐式携带, 不单独存储
 
 4. 加载原始波形 → /channel
-   └─ Config.load_waveform(pid) 逐相位, 去重后存 channel_data{ch_id → Float64[N]}
+   └─ Config.load_waveform(pid) 逐相位, 若设 Config.sample_rate() 则经 Signal.resample_waveform 重采样至目标 dt, 去重后存 channel_data{ch_id → Float64[N]}
 
 5. 加载格林函数 → /gf
-   └─ Config.load_gf() 逐 3D 位置×通道, 存 gf_data{location_idx → ch_id → Float64[N×6]}
+   └─ Config.load_gf() 逐 3D 位置×通道, 校验 dt_gf 并经 Signal.resample_waveform 重采样至目标 dt, 存 gf_data{location_idx → ch_id → Float64[N×6]}
    └─ 写库组名用 1-based location_idx (/gf/{location_idx}, 对应 /paraspace/{latitude,longitude,depth}
       与 /trials/location_idx), 同深度不同震中不会冲突
 
@@ -45,7 +46,7 @@ Runs once at the start of the pipeline (before the main loop). Reads `config.jl`
    ├─ paraspace: strike/dip/rake 展开, iso, clvd, latitude/longitude/depth, frequency, duration
    ├─ 频带选择由各模块 band_low()/band_high() (/config 内索引) 完成
    ├─ event_dict: 坐标/震级/发震时刻
-   └─ db_config: misfit_modules, gf_moment, magnitude_method,
+   └─ db_config: misfit_modules, sample_rate (optional), gf_moment, magnitude_method,
                   {ModuleName}/{params}  ← 按模块名分组的配置, 不含任何索引
 
 8. 写入 database.h5
@@ -92,14 +93,14 @@ Runs once at the start of the pipeline (before the main loop). Reads `config.jl`
 | 位置 | 存什么 | 示例 |
 |--------------|--------------------------------------------------------|--------------------------------------------------------------------------------|
 | `/paraspace` | 展开的浮点值 (`Float64[N]`) | `strike[72]`, `dip[19]`, `rake[37]`, `iso[2]`, `clvd[2]`, `latitude[4]`, `longitude[4]`, `depth[4]`, `frequency[2]`, `duration[3]` |
-| `/config` | 算法参数和元数据，可含模块参数引用，不含物理浮点参数值 | `misfit_modules`, `gf_moment`, `magnitude_method`, `{ModuleName}/{trim, max_lag_periods, band_low, band_high, intermediate_key}` |
+| `/config` | 算法参数和元数据，可含模块参数引用，不含物理浮点参数值 | `misfit_modules`, `sample_rate` (optional), `gf_moment`, `magnitude_method`, `{ModuleName}/{trim, max_lag_periods, band_low, band_high, intermediate_key}` |
 | `/strategy` | 整数索引 (`Int32[N]`) 指向 `/paraspace` | `strike_indices`, `dip_indices`, `rake_indices`, `iso_indices`, `clvd_indices`, `location_indices`, `freq_indices`, `duration_indices`, `iteration` |
 
 关于频率：`Config.freq_bands()` 定义允许的频带池 `[(low, high), ...]`，`input.jl` 提取所有唯一边界、排序后写入 `/paraspace/frequency`。Level 1 频带相关模块通过 `band_low()`/`band_high()` 指向该数组（固定单频带模块长度为 `1`，候选频带搜索模块长度为 `K > 1`，所有 `K > 1` 模块必须共享相同的 `K`）。`/strategy/freq_indices` 保存 `1:n_search_bands`，其中 `n_search_bands = max(length(band_low))`（全部为固定单频带模块时为 `1`）。
 
 ## Responsibilities
 
-1. **Preprocess raw data**: filter waveforms to frequency bands, trim XCorr windows and store them in `database.h5`
+1. **Preprocess raw data**: optionally resample obs waveforms and Green's functions to `1 / Config.sample_rate()`, then filter waveforms to frequency bands, trim XCorr windows and store them in `database.h5`
 1. **Load Green's functions**: read external GF files, store by phase × depth in `database.h5`
 1. **Write algorithm config**: load `config.jl`, write `db_config` (module list, module params, and module parameter references) into `database.h5` — **no physical parameter values**
 1. **Write expanded parameter space**: resolve `Config.mt_grid()` via `Config.resolve_mt_grid()` (`strike`/`dip`/`rake`/`iso`/`clvd`), build `frequency` from unique band edges, store all axes as `/paraspace` in `database.h5`

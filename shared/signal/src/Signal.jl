@@ -7,9 +7,80 @@ using Statistics
 
 export bandpass_filter!, trim_time_window!, trim_to_polarity_window!
 export demean!, detrend!, taper!, preprocess_waveform!
+export resample_waveform
 export convolve_gaussian_stf, envelope, rms_amplitude
 
-# 1. Bandpass Filtering
+# 1. Resampling and Bandpass Filtering
+
+function _validate_resample_dt(src_dt::Real, target_dt::Real)::Tuple{Float64, Float64}
+    dt_in = Float64(src_dt)
+    dt_out = Float64(target_dt)
+    (isfinite(dt_in) && dt_in > 0.0) ||
+        throw(ArgumentError("src_dt must be finite and positive, got $src_dt"))
+    (isfinite(dt_out) && dt_out > 0.0) ||
+        throw(ArgumentError("target_dt must be finite and positive, got $target_dt"))
+    return dt_in, dt_out
+end
+
+"""
+    resample_waveform(x, src_dt, target_dt) -> Vector{Float64} or Matrix{Float64}
+
+Resample a waveform vector (or column-wise matrix) from `src_dt` to `target_dt` (s) using
+polyphase anti-aliasing filtering with endpoint-line detrending to avoid edge ringing.
+"""
+function resample_waveform(
+    x::AbstractVector{<:Real},
+    src_dt::Real,
+    target_dt::Real,
+)::Vector{Float64}
+    dt_in, dt_out = _validate_resample_dt(src_dt, target_dt)
+    n = length(x)
+    n == 0 && return Float64[]
+    if isapprox(dt_in, dt_out; rtol = 1.0e-6)
+        return Float64.(collect(x))
+    end
+    n == 1 && return Float64[Float64(x[1])]
+
+    rate_f = dt_in / dt_out
+    rat = rationalize(Int, rate_f; tol = 1.0e-6 * rate_f)
+    rate = (numerator(rat) <= 1000 && denominator(rat) <= 1000) ? rat : rate_f
+
+    x0 = Float64(x[1])
+    slope = (Float64(x[end]) - x0) / ((n - 1) * dt_in)
+    res = Vector{Float64}(undef, n)
+    @inbounds for i in 1:n
+        res[i] = Float64(x[i]) - (x0 + slope * (i - 1) * dt_in)
+    end
+    y = Float64.(DSP.resample(res, rate))
+    @inbounds for j in eachindex(y)
+        y[j] += x0 + slope * (j - 1) * dt_out
+    end
+    return y
+end
+
+function resample_waveform(
+    x::AbstractMatrix{<:Real},
+    src_dt::Real,
+    target_dt::Real,
+)::Matrix{Float64}
+    dt_in, dt_out = _validate_resample_dt(src_dt, target_dt)
+    nt, ncols = size(x)
+    nt == 0 && return zeros(Float64, 0, ncols)
+    if isapprox(dt_in, dt_out; rtol = 1.0e-6)
+        return Float64.(collect(x))
+    end
+    if ncols == 0
+        m = length(resample_waveform(zeros(Float64, nt), dt_in, dt_out))
+        return zeros(Float64, m, 0)
+    end
+    col1 = resample_waveform(@view(x[:, 1]), dt_in, dt_out)
+    out = Matrix{Float64}(undef, length(col1), ncols)
+    out[:, 1] = col1
+    for c in 2:ncols
+        out[:, c] = resample_waveform(@view(x[:, c]), dt_in, dt_out)
+    end
+    return out
+end
 
 """
     bandpass_filter!(x::AbstractVector{Float64}, dt::Float64, low_cut::Float64, high_cut::Float64;

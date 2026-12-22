@@ -83,6 +83,7 @@ may contain integer references such as `band_low` and `band_high`.
 | Dataset | Type | Shape | Description |
 |------------------|--------|---------------|----------------------------------------------------------------|
 | `misfit_modules` | String | `[N_modules]` | Active objectives (baseline: XcorrP/S, LagP/S, Psr, PolarityP) |
+| `sample_rate` | Float64 | scalar | Optional target inversion sampling rate in Hz (present when `Config.sample_rate()` is set) |
 | `gf_moment` | Float64 | scalar | Reference scalar moment M_ref (N·m) for unit-norm GFs (default `1.0`) |
 | `magnitude_method` | String | scalar | Magnitude estimator (`"rms_median"`/`"rms_mean"`/`"lsq_median"`/`"lsq_global"`) |
 Per-module settings in sub-groups, named after each module instance as listed
@@ -149,7 +150,7 @@ without channel dimension).
 | `latitude` | Float64 | `[N_stations]` | Station latitude (deg) |
 | `longitude` | Float64 | `[N_stations]` | Station longitude (deg) |
 | `elevation` | Float64 | `[N_stations]` | Station elevation (m) |
-| `dt` | Float64 | `[N_stations]` | Sampling interval (s) |
+| `dt` | Float64 | `[N_stations]` | Sampling interval (s); equal to `1 / Config.sample_rate()` when configured |
 | `begin_time` | String | `[N_stations]` | Recording start time (ISO 8601) |
 | `distance` | Float64 | `[N_stations]` | Epicentral distance (km) |
 | `azimuth` | Float64 | `[N_stations]` | Event-to-station azimuth (deg) |
@@ -160,12 +161,14 @@ without channel dimension).
 ### `/channel`
 
 One dataset per channel-station pair. Dataset name: `{station_id}.{channel}`
-(e.g. `NET.ST1.Z`). Shape `[N_samples_raw]`.
+(e.g. `NET.ST1.Z`). Shape `[N_samples_raw]`. Stored at the target inversion sampling interval
+when `Config.sample_rate()` is configured.
 
 ### `/gf`
 
 Green's functions, grouped by **location index**. One dataset per channel-station
-pair per 3D source location.
+pair per 3D source location. Stored at the target inversion sampling interval when
+`Config.sample_rate()` is configured.
 
 Location group names are **1-based indices into `/paraspace/{latitude,longitude,depth}`** (matching
 `/trials/location_idx`), so distinct epicenters sharing the same depth never collide.

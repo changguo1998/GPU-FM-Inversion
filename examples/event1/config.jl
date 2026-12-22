@@ -26,13 +26,12 @@ Config.@objective Psr =
 Config.freq_bands() = [(0.5, 2.0)]
 Config.depths() = [5.0, 9.0, 15.0]
 Config.durations() = [0.1, 0.2, 0.3]
+Config.sample_rate() = 20.0
 Config.phase_fields() = Dict("P" => :P_time, "S" => :S_time)
 Config.polarity_fields() = Dict{String, Symbol}()
 
 const _DIR = @__DIR__
-const _DECIMATION = 5
-const _SAC_DT = 0.01
-const _DT = _SAC_DT * _DECIMATION
+const _DT = 1.0 / Config.sample_rate()
 const _GF_NPTS = parse(Int, get(ENV, "EVENT1_GF_NPTS", "8192"))
 const _GF_MAX_ORDER = parse(Int, get(ENV, "EVENT1_DWN_MAX_ORDER", "1000"))
 
@@ -92,7 +91,7 @@ function _waveform(channel_key::String)
     if !haskey(_WAVE_CACHE, channel_key)
         path, _ = _SAC_INDEX[channel_key]
         _, data = SeisTools.SAC.read(path)
-        _WAVE_CACHE[channel_key] = Float64.(data[1:_DECIMATION:end])
+        _WAVE_CACHE[channel_key] = Float64.(data)
     end
     return _WAVE_CACHE[channel_key]
 end
@@ -118,7 +117,7 @@ Config.load_stations() = begin
                     header["stla"],
                     header["stlo"],
                     header["stel"],
-                    _DT,
+                    Float64(header["delta"]),
                     _iso(
                         DateTime(
                             header["nzyear"],

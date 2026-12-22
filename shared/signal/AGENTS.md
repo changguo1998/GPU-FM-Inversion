@@ -19,6 +19,7 @@ Used by: `input.jl`.
 | Function | Role |
 |-------------------------------------------------------|------------------------------------------------------|
 | `bandpass_filter!(x, dt, low_cut, high_cut; order=4)` | Zero-phase Butterworth bandpass filter in-place |
+| `resample_waveform(x, src_dt, target_dt)` | Polyphase anti-aliasing resampling (vector or column-wise matrix) with endpoint-line detrending |
 | `convolve_gaussian_stf(x, sigma, dt)` | Unit-area Gaussian STF convolution, truncated at ±3σ |
 
 Butterworth `order=4`. Zero-phase via forward-backward `filtfilt`. Clamps high cut to 0.999×Nyquist, low cut to ≥1e-6. No-op if low ≥ high.
@@ -50,6 +51,7 @@ windows/reductions are computed afterwards by the `shared/misfit/` modules.
 
 ## Preprocessing sequence (input.jl, per freq band)
 
+0. **Resampling (optional)** — when `Config.sample_rate()` is set, `resample_waveform` resamples obs waveforms and loaded GF components to `1 / sample_rate` before storing `/channel`, `/gf`, and `/station/dt`.
 1. **Layer 0** — `preprocess_waveform!` (demean/detrend/taper + bandpass) on every obs trace and each GF component.
 1. XCorr `preprocess()`/`process()` computes shared P/S windows and per-lag reductions (see `shared/misfit/AGENTS.md`).
 1. PSR and normalized polarity reuse those XCorr windows; no separate signal preprocessing path runs.

@@ -2,17 +2,24 @@
 
 **Location**: `shared/signal/` (Julia package `Signal`)
 
-> **当前状态**: `input.jl` 使用 `Signal.preprocess_waveform!()`（Layer 0 共享预处理：demean/detrend/taper/bandpass per band），算子专属窗与 reductions 由 `shared/misfit/` 各算子计算（见 `shared/misfit/AGENTS.md`）。
+> **当前状态**: 当配置 `Config.sample_rate()` 时，`input.jl` 先调用 `Signal.resample_waveform()` 抗混叠重采样至目标 `dt`；随后使用 `Signal.preprocess_waveform!()`（Layer 0 共享预处理：demean/detrend/taper/bandpass per band），算子专属窗与 reductions 由 `shared/misfit/` 各算子计算（见 `shared/misfit/AGENTS.md`）。
 
 ## Purpose
 
-Filter, trim, and preprocess observed waveforms and Green's functions for each frequency band and misfit module.
+Optionally resample, filter, trim, and preprocess observed waveforms and Green's functions for each frequency band and misfit module.
 
 ## Used By
 
 - `input.jl` (first run only — writes to `database.h5`)
 
 ## Operations
+
+### 0. Resampling (Optional)
+
+- `Signal.resample_waveform(x, src_dt, target_dt)` supports both vectors and column-wise matrices.
+- Uses `DSP.resample` polyphase anti-aliasing filtering with endpoint-line detrend/restore to prevent DC/ramp edge ringing.
+- Applies an `rtol = 1e-6` identity fast-path (handling SAC Float32 `delta` truncation cleanly) and rational rate approximation capped at numerator/denominator `<= 1000`.
+- Invoked by `input.jl` when `Config.sample_rate()` is set, before persisting `/channel`, `/gf`, and `/station/dt`.
 
 ### 1. Bandpass Filtering
 
@@ -43,6 +50,7 @@ XCorr/energy/amplitude/sign reductions belong to forward and run on OpenMP or CU
 
 ## Testing Strategy
 
+- Resampling: verify identity/Float32-`delta` fast-path, down/up-sampling accuracy, anti-aliasing stopband rejection, DC/ramp preservation, and matrix column parity
 - Filter round-trip: filter known signal, verify frequency content
 - Trim accuracy: verify correct sample indices for given window
 - Synamp identity: `m'·synamp·m = ‖GF·m‖²` for random m vectors

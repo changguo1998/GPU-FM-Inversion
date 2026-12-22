@@ -78,7 +78,7 @@ These conventions apply across the entire project.
 
 ### Architecture
 
-1. All frequency-band variants precomputed upfront by `input.jl` — no runtime filtering.
+1. All frequency-band variants (and optional target-rate resampling via `Config.sample_rate()`) precomputed upfront by `input.jl` — no runtime resampling or filtering.
 1. Green's functions pre-computed externally — loaded by `input.jl`, never computed by pipeline.
 1. Config bootstrapped via `config.jl` (Julia script implementing `Config` module interface) — only `input.jl` reads it. All config written to `database.h5`; subsequent stages read from HDF5.
 1. HDF5 schema is the API contract between stages — schema changes require coordinated stage updates.
