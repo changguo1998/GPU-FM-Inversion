@@ -93,5 +93,81 @@ include("test_util.jl")
         @test occursin("未归一化、未加权", report)
         @test occursin("Total misfit", report)
         @test occursin("N/A", report)
+        @test occursin("[Mxx, Myy, Mzz, Mxy, Mxz, Myz]", report)
+        @test !occursin("[[N/A]]", report)
+    end
+
+    @testset "CLI precedence and blank DATA_DIR" begin
+        mktempdir() do dir_arg
+            mktempdir() do dir_env
+                for (d, strike) in ((dir_arg, 123.0), (dir_env, 45.0))
+                    open(joinpath(d, "result.toml"), "w") do io
+                        TOML.print(
+                            io,
+                            Dict("format_version" => 1, "solution" => Dict("strike" => strike)),
+                        )
+                    end
+                end
+                run = run_stage_script(
+                    joinpath("scripts", "report.jl"),
+                    [dir_arg];
+                    env = Dict("DATA_DIR" => dir_env),
+                )
+                @test run.ok
+                report = read(joinpath(dir_arg, "report.md"), String)
+                @test occursin("| Strike (deg) | 123 |", report)
+                @test !isfile(joinpath(dir_env, "report.md"))
+
+                bad_run = run_stage_script(
+                    joinpath("scripts", "report.jl"),
+                    String[];
+                    env = Dict("DATA_DIR" => "   "),
+                )
+                @test !bad_run.ok
+            end
+        end
+    end
+
+    @testset "blank strings, nested NaN, header escaping, and time_shift length" begin
+        mktempdir() do dir
+            result = Dict{String, Any}(
+                "format_version" => 2,
+                "solution" => Dict{String, Any}(
+                    "origin_time" => "",
+                    "moment_tensor" => [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+                ),
+                "uncertainty" => Dict{String, Any}("freq_test_misfit_curve" => [[NaN]]),
+                "per_phase" => Dict{String, Any}(
+                    "phase_id" => ["NET.STA.Z.P"],
+                    "station_id" => ["NET.STA"],
+                    "phase_type" => ["P"],
+                    "cross_correlation" => [0.95],
+                    "time_shift" => [0.1, 0.2],
+                    "misfit_modules" => ["Mod|A"],
+                    "misfit_per_module" => [[0.01, 0.02]],
+                ),
+                "per_station_summary" => Dict{String, Any}(
+                    "station_id" => ["NET.STA"],
+                    "n_phases" => [1],
+                    "mean_cross_correlation" => [0.95],
+                    "misfit_modules" => ["Mod|A"],
+                    "misfit_per_module" => [[0.03]],
+                    "misfit_total" => [0.03],
+                ),
+            )
+            open(joinpath(dir, "result.toml"), "w") do io
+                TOML.print(io, result)
+            end
+
+            run = run_stage_script(joinpath("scripts", "report.jl"), [dir];)
+            @test run.ok
+            @test occursin("format_version=2", run.stderr)
+            report = read(joinpath(dir, "report.md"), String)
+            @test occursin("| Origin time | N/A |", report)
+            @test occursin("| Frequency test misfit curve | N/A |", report)
+            @test !occursin("[[N/A]]", report)
+            @test occursin("Misfit Mod\\|A", report)
+            @test occursin("| N/A | N/A | N/A | N/A | 0.2 | 0.02 |", report)
+        end
     end
 end

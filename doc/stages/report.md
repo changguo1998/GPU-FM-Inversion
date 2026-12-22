@@ -14,15 +14,19 @@ DATA_DIR=<dir> julia scripts/report.jl
 julia scripts/report.jl <dir>
 ```
 
-The input is `<dir>/result.toml`; the output is `<dir>/report.md`. The normal
-`driver.sh` workflow runs this stage automatically after `output.jl`.
+The input is `<dir>/result.toml`; the output is `<dir>/report.md`. When both a
+positional `<dir>` argument and `DATA_DIR` are provided, the positional
+argument takes precedence; blank `DATA_DIR` values are rejected. `report.jl`
+uses only Julia standard libraries (`Printf`, `TOML`) so it can run standalone
+without `--project`. The normal `driver.sh` workflow runs this stage
+automatically after `output.jl`.
 
 ## Report sections
 
 - Summary: iteration/trial counts and convergence reason.
 - Best-fit solution: SDR, ISO/CLVD, latitude/longitude/depth/location_idx,
   derived origin time and shift, duration, frequency/duration indices, and
-  moment tensor.
+  moment tensor in NED order (`[Mxx, Myy, Mzz, Mxy, Mxz, Myz]`).
 - Uncertainty: available SDR/ISO/CLVD/location/origin-time statistics and
   frequency test curve.
 - Phase quality: cross-correlation, signed time shift (s), and per-module misfit
@@ -30,5 +34,7 @@ The input is `<dir>/result.toml`; the output is `<dir>/report.md`. The normal
 - Station summary: phase count, mean cross-correlation, raw per-module misfit,
   and total misfit.
 
-Missing, NaN, or not-yet-implemented values are shown as `N/A`. Misfit
-columns use the module names and order recorded in `result.toml`.
+Missing, blank strings, NaN, all-non-finite/empty arrays (such as `[[NaN]]`),
+or not-yet-implemented values are shown as `N/A`. Misfit columns use the
+module names and order recorded in `result.toml`, with table headers escaped
+for Markdown. Unexpected `format_version` values emit a warning to stderr.

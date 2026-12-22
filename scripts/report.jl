@@ -13,22 +13,33 @@ using Printf
 using TOML
 
 function resolve_data_dir()::String
-    if haskey(ENV, "DATA_DIR")
-        return abspath(ENV["DATA_DIR"])
-    elseif !isempty(ARGS)
+    if !isempty(ARGS) && !isempty(strip(ARGS[1]))
         return abspath(ARGS[1])
     end
+    env_dir = strip(get(ENV, "DATA_DIR", ""))
+    !isempty(env_dir) && return abspath(env_dir)
     error("Usage: DATA_DIR=<dir> julia scripts/report.jl [<dir>]")
+end
+
+"""Return true when a scalar or nested vector contains only missing or non-finite floats."""
+function all_missing_or_nonfinite(x)::Bool
+    x === nothing && return true
+    x isa AbstractFloat && return !isfinite(x)
+    x isa AbstractVector && return isempty(x) || all(all_missing_or_nonfinite, x)
+    return false
 end
 
 """Format scalar values for compact Markdown cells."""
 function format_value(value)::String
     value === nothing && return "N/A"
-    if value isa AbstractFloat
+    if value isa AbstractString
+        return isempty(strip(value)) ? "N/A" : String(value)
+    elseif value isa AbstractFloat
         return isfinite(value) ? @sprintf("%.6g", value) : "N/A"
     elseif value isa Integer
         return string(value)
     elseif value isa AbstractVector
+        all_missing_or_nonfinite(value) && return "N/A"
         return "[" * join(format_value.(value), ", ") * "]"
     end
     return string(value)
@@ -58,7 +69,7 @@ function append_key_value_table!(io, rows)
     println(io, "| Parameter | Value |")
     println(io, "|---|---:|")
     for (label, value) in rows
-        println(io, "| ", label, " | ", markdown_cell(value), " |")
+        println(io, "| ", markdown_cell(label), " | ", markdown_cell(value), " |")
     end
     println(io)
 end
@@ -67,6 +78,12 @@ data_dir = resolve_data_dir()
 result_path = joinpath(data_dir, "result.toml")
 isfile(result_path) || error("result.toml not found: $result_path (run output.jl first)")
 result = TOML.parsefile(result_path)
+if haskey(result, "format_version") && result["format_version"] != 1
+    println(
+        stderr,
+        "report.jl: warning: unexpected format_version=$(result["format_version"]) (expected 1)",
+    )
+end
 
 solution = field(result, "solution", Dict{String, Any}())
 uncertainty = field(result, "uncertainty", Dict{String, Any}())
@@ -114,7 +131,7 @@ append_key_value_table!(
 )
 
 moment_tensor = field(solution, "moment_tensor", nothing)
-println(io, "Moment tensor (NED):")
+println(io, "Moment tensor (NED: [Mxx, Myy, Mzz, Mxy, Mxz, Myz]):")
 println(io)
 println(io, "```text")
 println(io, format_value(moment_tensor))
@@ -150,6 +167,7 @@ n_phases = maximum((
     length(station_ids),
     length(phase_types),
     length(cross_correlations),
+    length(time_shifts),
     0,
 ))
 n_modules = misfit_matrix isa AbstractVector ? length(misfit_matrix) : 0
@@ -167,7 +185,7 @@ else
             i in 1:n_modules
         ],
     )
-    println(io, "| ", join(headers, " | "), " |")
+    println(io, "| ", join(markdown_cell.(headers), " | "), " |")
     println(io, "|", join(fill("---", length(headers)), "|"), "|")
     for i in 1:n_phases
         cells = [
@@ -212,7 +230,7 @@ else
         ],
     )
     push!(headers, "Total misfit")
-    println(io, "| ", join(headers, " | "), " |")
+    println(io, "| ", join(markdown_cell.(headers), " | "), " |")
     println(io, "|", join(fill("---", length(headers)), "|"), "|")
     for i in 1:n_stations
         cells = [
