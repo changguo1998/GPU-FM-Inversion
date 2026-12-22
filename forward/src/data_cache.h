@@ -44,7 +44,7 @@ struct FreqObsCache {
     std::vector<double> obs_norm2; // [n_phases]
 };
 
-// ─ Active streaming cache entry for one (freq_idx, location_idx, duration_idx) combo ─
+// ─ Active streaming cache entry for one (local_freq_idx, location_idx, duration_idx) combo ─
 
 struct CacheEntry {
     int freq_idx = -1;
@@ -77,18 +77,21 @@ struct CacheEntry {
     }
 };
 
-// ─ DataCache — streaming single-combo cache with per-frequency obs reuse ─
+// ─ DataCache — streaming single-group cache with per-band obs reuse ─
 
 class DataCache {
   public:
-    /// Construct with a maxlag value for XCorr precomputation.
-    explicit DataCache(int maxlag, bool retain_waveforms = false, std::string p_module = "XcorrP",
-                       std::string s_module = "XcorrS");
+    /// Construct for one independent XCorr module with per-band maxlag counts.
+    DataCache(std::string module_name, std::vector<int> maxlag_by_band,
+              bool retain_waveforms = false);
     ~DataCache();
     DataCache(const DataCache &) = delete;
     DataCache &operator=(const DataCache &) = delete;
 
-    /// Open database.h5, cache per-frequency obs/obs_norm2 once, and validate combo GF metadata.
+    /// Map a global trial freq_idx (1-based) to this module's local band index (1-based).
+    int local_band(int freq_idx) const;
+
+    /// Open database.h5, cache per-band obs/obs_norm2 once, and validate combo GF metadata.
     void prepare(const std::string &database_path, const std::vector<CacheKey> &combos);
 
     /// Read GF and compute O(N + maxlag) reductions for one combo into the reusable active entry.
@@ -96,6 +99,14 @@ class DataCache {
 
     /// Close database handle and release all cached buffers.
     void release_all();
+
+    const std::string &module_name() const {
+        return module_name_;
+    }
+
+    int n_phases() const {
+        return n_phases_;
+    }
 
     size_t max_cc_rows() const {
         return max_cc_rows_;
@@ -105,22 +116,15 @@ class DataCache {
         return max_samples_;
     }
 
-    int maxlag() const {
-        return maxlag_;
-    }
-
   private:
     std::unique_ptr<Hdf5Handle> h5_;
     std::unordered_map<int, FreqObsCache> obs_cache_;
     CacheEntry current_entry_;
     std::vector<double> gf_scratch_;
 
-    int maxlag_;
+    std::string module_name_;
+    std::vector<int> maxlag_by_band_;
     bool retain_waveforms_;
-    std::string p_module_;
-    std::string s_module_;
-    int n_p_ = 0;
-    int n_s_ = 0;
     int n_phases_ = 0;
     size_t max_cc_rows_ = 0;
     size_t max_samples_ = 0;

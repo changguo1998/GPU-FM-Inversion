@@ -42,10 +42,11 @@ forward/
 - Shared/lazy MT evaluation: when every combo shares the exact same MT index
   sequence, `main.cpp` converts one `[n_mt × 6]` buffer once and CUDA skips
   repeated MT H2D uploads; heterogeneous grids convert lazily per combo.
-- `DataCache` streams one active combo at a time (`prepare` caches `obs` and
-  `obs_norm2` once per unique `freq_idx` and validates GF metadata without
-  loading payloads; `load_combo` reuses flat buffers and computes `synamp` via
-  O(N+maxlag) prefix/suffix sums with OpenMP).
+- `DataCache` manages one independent XCorr intermediate group (`prepare`
+  caches `obs` and `obs_norm2` once per unique local band index `local_band(freq_idx)`
+  and validates GF metadata without loading payloads; `load_combo` reuses the
+  cached active entry when fixed-band modules see repeated `(local_f, loc, dur)`
+  and computes `synamp` via O(N+maxlag) prefix/suffix sums with OpenMP).
 - Row-major layouts: `cc[N_phases × cc_pp × 6]`, upper-triangular
   `synamp[N_phases × cc_pp × 21]`, `gf[N_phases × n_samples × 6]`, and
   trial-fastest outputs `[N_phases × N_trials]`. XCorr avoids per-lag `sqrt` via
@@ -61,8 +62,11 @@ forward/
   packed `sqrtps`/`divps`), matching GPU FP32 within `~1e-6` while CUDA kernels
   (`*_kernel_f32.cu`) keep 2D `(trial, phase)` grids, shared-memory tiling
   (`32` lags / `64` samples), `fmaf`, and `rsqrtf`; HDF5 outputs remain `Float64`.
-- maxlag derived from the validated common XcorrP/XcorrS config, clamped to
-  `(window_len-1)/2` in DataCache; reduction loop uses the clamped stride.
+- Per-group, per-band `maxlag` derived from each group's config (`max_lag_periods / band_high / dt`),
+  clamped to `(window_len-1)/2` in `DataCache`; distinct intermediate groups are
+  completely independent across phase, band, trim, window length, dt, and maxlag.
+  `CudaXcorrExecutor::evaluate` accepts per-group `n_phases <= max_phases` so one
+  GPU executor serves all groups.
 - station indices 0-based internally, 1-based in HDF5.
 - cache key is `(freq_idx, location_idx, duration_idx)`; `location_idx` selects 3D hypocenter GF and `duration_idx` selects precomputed Gaussian STF σ.
 - MT conversion applies Zhu & Ben-Zion (2013) `sdr_to_mt(s, d, r, iso, clvd)` with `iso ∈ [-1, 1]`, `clvd ∈ [-0.5, 0.5]`.

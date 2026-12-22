@@ -48,4 +48,10 @@ void CudaXcorrExecutor::evaluate(const double *, const double *, const double *,
     throw std::runtime_error("CUDA backend not compiled");
 }
 
+void CudaXcorrExecutor::evaluate(const double *, const double *, const double *, const double *,
+                                 const double *, double *, int32_t *, double *, double *, int8_t *,
+                                 size_t, size_t, size_t, size_t, int, const std::string &, bool) {
+    throw std::runtime_error("CUDA backend not compiled");
+}
+
 } // namespace fm

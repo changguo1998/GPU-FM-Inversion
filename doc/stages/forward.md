@@ -39,17 +39,16 @@ CPU-only build 不启用 CUDA language、不链接 cudart。CUDA build 仍可强
 | `database.h5` | read-only | `/paraspace` axis values, `/config/{Module}`, `/XcorrP|XcorrS/obs|gf`,`/station` |
 | `status_N.h5` | read-write | `/trials` (read), `/intermediates/*` (write) |
 
-### Lag half-width is derived from config (not hardcoded)
+### Lag half-width is derived per group and per band from config
 
-`maxlag = round(max_lag_periods / band_high_freq / dt)`, with
+For each independent XCorr intermediate group `g` and each local band `k`:
+`maxlag[g, k] = round(max_lag_periods[g] / band_high_freq[g, k] / dt[g])`, with
 
-- `max_lag_periods` from the common validated XcorrP/XcorrS config
-- `band_high_freq` = `/paraspace/frequency[band_high - 1]`
-- `dt` from `/station/dt`
+- `max_lag_periods[g]` from group `g`'s validated config
+- `band_high_freq[g, k]` = `/paraspace/frequency[band_high[g, k] - 1]`
+- `dt[g]` from `/station/dt` (uniform within group `g`; distinct groups are independent)
 
-and then clamped per-combo to `(window_len − 1) ÷ 2` inside `DataCache`
-(`entry.xcorr.maxlag`). This mirrors `Misfit.Xcorr.preprocess` exactly — there
-is no silent truncation relative to the stored 301-lag reductions (2026-08-14).
+and then clamped per-combo to `(window_len − 1) ÷ 2` inside `DataCache`.
 
 ## XCorr kernel math
 
@@ -65,7 +64,7 @@ cc_max       = max_lag cc_norm[lag]                     (signed Float64)
 
 每个 `(phase, trial)` work item 在 lag 循环前预计算 `mᵀAm` 的 21 个上三角系数，lag 内只读取紧凑的 21 元上三角 `synamp`，并用有符号平方分值 `(cc_syn/‖obs‖)·|cc_syn/‖obs‖ / syn_norm²` 比较大小，仅在循环结束后计算 1 次 `sqrt`；CPU OpenMP 路径采用 8-trial SIMD 分块（余数回退 `*_work_item`）。CPU 和 CUDA 调用同一份 work-item 公式。
 
-`DataCache` 采用单 combo 流式复用：`prepare()` 按唯一 `freq_idx` 仅读并缓存一次 `obs`/`obs_norm2`，并对全部 combo 的 GF 数据集做元数据形状预检；`load_combo()` 复写同一组扁平缓冲，用正向前缀和（`lag ≥ 0`）与反向后缀和（`lag < 0`）以 `O(N + maxlag)` 计算 `synamp`（纯加法零抵消），`cc` 按 `(phase, lag)` OpenMP 无分支归约。
+`DataCache` 按独立 XCorr group 各自管理单 combo 流式复用：`prepare()` 按唯一本地频带索引 `local_band(freq_idx)` 仅读并缓存一次 `obs`/`obs_norm2`，并对全部 `(local_f, location_idx, duration_idx)` 的 GF 数据集做元数据形状预检；`load_combo()` 对固定频带模块跨 `freq_idx` 命中同一 `(local_f, location_idx, duration_idx)` 时直接复用缓存，未命中时用正向前缀和（`lag ≥ 0`）与反向后缀和（`lag < 0`）以 `O(N + maxlag)` 计算 `synamp`（纯加法零抵消），`cc` 按 `(phase, lag)` OpenMP 无分支归约。
 
 可选归一化 FP32 路径（`--precision fp32` / `FM_FORWARD_PRECISION=fp32`）在 host
 侧以 FP64 按震相对 `synamp`/`cc`/`gf` 做最大值归一化（`O(1)` 量级）后转为 `float`，
@@ -93,10 +92,13 @@ does no runtime convolution.
 
 ## Outputs
 
-### `status_N.h5:/intermediates/{Operator}{Phase}[_{channel}]/`
+### `status_N.h5:/intermediates/{intermediate_key}/`
 
-Grouped by canonical key (e.g. `XcorrP`, `XcorrS`). Deduplicated across module
-instances sharing one key. Commit sequence is
+Grouped by `/config/{Module}/intermediate_key` (legacy default
+`{Operator}{Phase}[_{channel}]`, e.g. `XcorrP`, `XcorrS`). Distinct groups are
+computed independently across phases, bands, trims, maxlags, and window lengths;
+module instances sharing one key are deduplicated and validated for matching
+config. Commit sequence is
 `/intermediates.__tmp__` → validate/flush → backup old final → promote → flush →
 remove backup. Startup validates final and recovers a valid backup when needed;
 orphan temporary groups are removed. Failed preflight or compute never changes final.
@@ -122,8 +124,10 @@ Storage is C-order `[N_phases × N_trials]`; `HDF5.jl` reads it as
 - 单次扫描 `/trials` 按 `(freq_idx, location_idx, duration_idx)` 分组；当全部 combo 均为连续区间时，通过 `Hdf5Dataset2D`（`H5D_FILL_TIME_NEVER`）逐 combo 执行 hyperslab 列切片流式写入 `/intermediates.__tmp__`，并用 RAII 守卫确保中途异常时先关句柄再删除临时组；仅乱序/非连续输入回退全量缓冲 scatter。
 - 共享/惰性 MT：全部 combo 共享相同 `(strike, dip, rake, iso, clvd)` 序列时仅转换一次 `[n_mt × 6]` 并复用（CUDA 单批可跳过重复 MT H2D）；异构网格按 combo 惰性转换。
 - 遗留独立 `Polarity` / `PSR` kernel 与对应冗余缓冲已移除；非组合模块仅接受 `Xcorr`。
-- Active XcorrP/XcorrS modules must use identical band, trim, max-lag, dt and
-  window length. Mismatch is a preflight error.
+- Active XCorr modules sharing the **same** `intermediate_key` must use
+  identical band, trim, max-lag, dt and window length. Distinct groups (e.g.,
+  P at `0.5–2.0 Hz` vs S at `0.1–0.5 Hz`, or multiple bands on the same phase)
+  are completely independent.
 
 ## CUDA memory and batching
 

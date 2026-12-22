@@ -36,16 +36,23 @@ struct ModuleConfig {
     std::string op;      // "Xcorr" / "Expression"
     std::string phase;   // "P" / "S"
     std::string channel; // "" or "H"/"V"
+    std::string intermediate_key;
     bool is_composed;
     std::vector<std::string> primitives;
 };
 
-struct XCorrConfigContract {
-    std::string module;
-    double max_lag_periods;
+struct XCorrGroupSpec {
+    std::string key;
+    std::string data_module;
+    std::string phase;
+    std::string channel;
+    double max_lag_periods = 0.0;
     std::vector<int> band_low;
     std::vector<int> band_high;
     std::vector<double> trim;
+    int n_phases = 0;
+    double dt = 0.0;
+    std::vector<int> maxlag_by_band;
 };
 
 struct ComboGroup {
@@ -57,7 +64,6 @@ struct ComboGroup {
 };
 
 struct CanonicalWriter {
-    std::string phase;
     Hdf5Dataset2D cc;
     Hdf5Dataset2D lag;
     Hdf5Dataset2D energy;
@@ -71,6 +77,14 @@ struct CanonicalWriter {
         amp.close();
         sign.close();
     }
+};
+
+struct GroupBuffers {
+    std::vector<double> cc_max;
+    std::vector<int32_t> best_lag;
+    std::vector<double> syn_energy;
+    std::vector<double> amp_scale;
+    std::vector<int8_t> sign_scale;
 };
 
 class TempGroupCleanupGuard {
@@ -219,6 +233,8 @@ BackendSelection select_backend(BackendRequest request) {
 }
 
 std::string intermediate_key(const ModuleConfig &module) {
+    if (!module.intermediate_key.empty())
+        return module.intermediate_key;
     std::string key = module.op + module.phase;
     if (!module.channel.empty())
         key += "_" + module.channel;
@@ -226,49 +242,27 @@ std::string intermediate_key(const ModuleConfig &module) {
 }
 
 void validate_intermediates_group(Hdf5Handle &file, const std::string &root,
-                                  const std::vector<ModuleConfig> &modules, int n_p, int n_s,
-                                  int n_trials, bool need_psr, bool need_waveform_scale) {
+                                  const std::vector<XCorrGroupSpec> &active_groups, int n_trials,
+                                  bool need_psr, bool need_waveform_scale) {
     if (!file.group_exists(root.c_str()))
         throw std::runtime_error(root + ": group does not exist");
 
-    std::set<std::string> validated_keys;
-    for (const auto &module : modules) {
-        if (module.is_composed)
-            continue;
-        const std::string key = intermediate_key(module);
-        if (!validated_keys.insert(key).second)
-            continue;
-        const std::string group = root + "/" + key;
+    for (const auto &spec : active_groups) {
+        const std::string group = root + "/" + spec.key;
         if (!file.group_exists(group.c_str()))
             throw std::runtime_error(group + ": group does not exist");
-        if (module.op == "Xcorr" && module.phase == "P") {
-            file.validate_dataset_2d((group + "/cc_max").c_str(), H5T_NATIVE_DOUBLE, n_p, n_trials);
-            file.validate_dataset_2d((group + "/best_lag").c_str(), H5T_NATIVE_INT32, n_p,
-                                     n_trials);
-            if (need_psr)
-                file.validate_dataset_2d((group + "/syn_energy").c_str(), H5T_NATIVE_DOUBLE, n_p,
-                                         n_trials);
-            if (need_waveform_scale) {
-                file.validate_dataset_2d((group + "/amp_scale").c_str(), H5T_NATIVE_DOUBLE, n_p,
-                                         n_trials);
-                file.validate_dataset_2d((group + "/sign_scale").c_str(), H5T_NATIVE_INT8, n_p,
-                                         n_trials);
-            }
-        } else if (module.op == "Xcorr" && module.phase == "S") {
-            file.validate_dataset_2d((group + "/cc_max").c_str(), H5T_NATIVE_DOUBLE, n_s, n_trials);
-            file.validate_dataset_2d((group + "/best_lag").c_str(), H5T_NATIVE_INT32, n_s,
-                                     n_trials);
-            if (need_psr)
-                file.validate_dataset_2d((group + "/syn_energy").c_str(), H5T_NATIVE_DOUBLE, n_s,
-                                         n_trials);
-            if (need_waveform_scale) {
-                file.validate_dataset_2d((group + "/amp_scale").c_str(), H5T_NATIVE_DOUBLE, n_s,
-                                         n_trials);
-                file.validate_dataset_2d((group + "/sign_scale").c_str(), H5T_NATIVE_INT8, n_s,
-                                         n_trials);
-            }
-        } else {
-            throw std::runtime_error("unsupported intermediate module: " + module.name);
+        file.validate_dataset_2d((group + "/cc_max").c_str(), H5T_NATIVE_DOUBLE, spec.n_phases,
+                                 n_trials);
+        file.validate_dataset_2d((group + "/best_lag").c_str(), H5T_NATIVE_INT32, spec.n_phases,
+                                 n_trials);
+        if (need_psr)
+            file.validate_dataset_2d((group + "/syn_energy").c_str(), H5T_NATIVE_DOUBLE,
+                                     spec.n_phases, n_trials);
+        if (need_waveform_scale) {
+            file.validate_dataset_2d((group + "/amp_scale").c_str(), H5T_NATIVE_DOUBLE,
+                                     spec.n_phases, n_trials);
+            file.validate_dataset_2d((group + "/sign_scale").c_str(), H5T_NATIVE_INT8,
+                                     spec.n_phases, n_trials);
         }
     }
 }
@@ -501,6 +495,9 @@ int main(int argc, char *argv[]) {
                                              mc.name + ")");
                 mc.phase = db_reader.read_string_scalar((base + "phase").c_str());
                 mc.channel = db_reader.read_string_scalar((base + "channel").c_str());
+                if (db_reader.group_exists((base + "intermediate_key").c_str()))
+                    mc.intermediate_key =
+                        db_reader.read_string_scalar((base + "intermediate_key").c_str());
             } else if (db_reader.group_exists((base + "primitives").c_str())) {
                 mc.primitives = db_reader.read_string_1d((base + "primitives").c_str());
             }
@@ -520,8 +517,16 @@ int main(int argc, char *argv[]) {
             }
         }
 
-        bool has_xcorr_config = false;
-        XCorrConfigContract xcorr_config;
+        // Group Level 1 XCorr modules by canonical intermediate key.
+        // Modules sharing the same key must share identical configuration; distinct keys are
+        // evaluated completely independently (different phase, bands, trims, maxlags, windows).
+        const auto dt_arr = db_reader.read_double_1d("/station/dt");
+        fm::validate_finite(dt_arr.data(), dt_arr.size(), "/station/dt");
+        if (dt_arr.empty())
+            throw std::runtime_error("invalid XCorr sampling configuration: /station/dt is empty");
+
+        std::vector<XCorrGroupSpec> all_groups;
+        std::unordered_map<std::string, size_t> group_pos;
         for (const auto &mc : modules) {
             if (mc.is_composed || mc.op != "Xcorr")
                 continue;
@@ -529,112 +534,151 @@ int main(int argc, char *argv[]) {
                 throw std::runtime_error("XCorr module has unsupported phase: " + mc.name);
 
             const std::string base = "/config/" + mc.name + "/";
-            XCorrConfigContract current {
-                mc.name, db_reader.read_double_scalar((base + "max_lag_periods").c_str()),
-                db_reader.read_int_1d((base + "band_low").c_str()),
-                db_reader.read_int_1d((base + "band_high").c_str()),
-                db_reader.read_double_1d((base + "trim").c_str())};
-            fm::validate_finite(&current.max_lag_periods, 1, base + "max_lag_periods");
-            fm::validate_finite(current.trim.data(), current.trim.size(), base + "trim");
-            if (current.max_lag_periods <= 0.0 || current.band_low.empty() ||
-                current.band_high.empty() || current.band_low.size() != current.band_high.size() ||
-                current.trim.size() != 2)
+            const double max_lag_periods =
+                db_reader.read_double_scalar((base + "max_lag_periods").c_str());
+            const auto band_low = db_reader.read_int_1d((base + "band_low").c_str());
+            const auto band_high = db_reader.read_int_1d((base + "band_high").c_str());
+            const auto trim = db_reader.read_double_1d((base + "trim").c_str());
+            fm::validate_finite(&max_lag_periods, 1, base + "max_lag_periods");
+            fm::validate_finite(trim.data(), trim.size(), base + "trim");
+            if (max_lag_periods <= 0.0 || band_low.empty() || band_high.empty() ||
+                band_low.size() != band_high.size() || trim.size() != 2)
                 throw std::runtime_error("invalid XCorr configuration for module " + mc.name);
+            for (int index : band_low)
+                if (index < 1 || static_cast<size_t>(index) > frequency_vals.size())
+                    throw std::runtime_error("XCorr band_low index out of range for " + mc.name);
+            for (int index : band_high) {
+                if (index < 1 || static_cast<size_t>(index) > frequency_vals.size())
+                    throw std::runtime_error("XCorr band_high index out of range for " + mc.name);
+                if (frequency_vals[static_cast<size_t>(index - 1)] <= 0.0)
+                    throw std::runtime_error("XCorr band_high frequency must be positive for " +
+                                             mc.name);
+            }
 
-            if (!has_xcorr_config) {
-                xcorr_config = std::move(current);
-                has_xcorr_config = true;
-            } else if (current.max_lag_periods != xcorr_config.max_lag_periods ||
-                       current.band_low != xcorr_config.band_low ||
-                       current.band_high != xcorr_config.band_high ||
-                       current.trim != xcorr_config.trim) {
-                throw std::runtime_error("XCorr P/S configuration mismatch between " +
-                                         xcorr_config.module + " and " + current.module);
+            const std::string key = intermediate_key(mc);
+            auto it = group_pos.find(key);
+            if (it == group_pos.end()) {
+                XCorrGroupSpec spec;
+                spec.key = key;
+                spec.data_module = mc.name;
+                spec.phase = mc.phase;
+                spec.channel = mc.channel;
+                spec.max_lag_periods = max_lag_periods;
+                spec.band_low = band_low;
+                spec.band_high = band_high;
+                spec.trim = trim;
+                group_pos.emplace(key, all_groups.size());
+                all_groups.push_back(std::move(spec));
+            } else {
+                const XCorrGroupSpec &existing = all_groups[it->second];
+                if (existing.phase != mc.phase || existing.channel != mc.channel ||
+                    existing.max_lag_periods != max_lag_periods || existing.band_low != band_low ||
+                    existing.band_high != band_high || existing.trim != trim) {
+                    throw std::runtime_error("XCorr configuration mismatch within group '" + key +
+                                             "' between " + existing.data_module + " and " +
+                                             mc.name);
+                }
             }
         }
-        if (!has_xcorr_config)
+        if (all_groups.empty())
             throw std::runtime_error("no active XCorr module configured");
 
-        // Read P/S station indices from the first base XCorr module per phase.
-        std::string p_data_module, s_data_module;
-        for (const auto &module : modules) {
-            if (module.is_composed || module.op != "Xcorr")
-                continue;
-            if (module.phase == "P" && p_data_module.empty())
-                p_data_module = module.name;
-            if (module.phase == "S" && s_data_module.empty())
-                s_data_module = module.name;
+        size_t max_bands = 1;
+        for (const auto &spec : all_groups)
+            max_bands = std::max(max_bands, spec.band_high.size());
+        for (const auto &spec : all_groups) {
+            if (spec.band_high.size() != 1 && spec.band_high.size() != max_bands)
+                throw std::runtime_error("incompatible candidate band count for group '" +
+                                         spec.key + "'");
         }
-        int n_p = 0, n_s = 0;
-        std::vector<int> st_idx_vec;
-        const std::string p_station_path = "/" + p_data_module + "/station_idx";
-        const std::string s_station_path = "/" + s_data_module + "/station_idx";
-        if (!p_data_module.empty() && db_reader.group_exists(p_station_path.c_str())) {
-            auto p_si = db_reader.read_int_1d(p_station_path.c_str());
-            for (auto &v : p_si)
-                --v; // 1-based in HDF5 -> 0-based vector index
-            n_p = static_cast<int>(p_si.size());
-            st_idx_vec.insert(st_idx_vec.end(), p_si.begin(), p_si.end());
+        for (const auto &combo : combos) {
+            const int f_idx = std::get<0>(combo);
+            if (f_idx < 1 || static_cast<size_t>(f_idx) > max_bands)
+                throw std::runtime_error("trial freq_idx " + std::to_string(f_idx) +
+                                         " exceeds configured candidate bands " +
+                                         std::to_string(max_bands));
         }
-        if (!s_data_module.empty() && db_reader.group_exists(s_station_path.c_str())) {
-            auto s_si = db_reader.read_int_1d(s_station_path.c_str());
-            for (auto &v : s_si)
-                --v; // 1-based in HDF5 -> 0-based vector index
-            n_s = static_cast<int>(s_si.size());
-            st_idx_vec.insert(st_idx_vec.end(), s_si.begin(), s_si.end());
-        }
-        const size_t phase_count =
-            fm::checked_add(static_cast<size_t>(n_p), static_cast<size_t>(n_s), "phase count");
-        if (phase_count > static_cast<size_t>(std::numeric_limits<int>::max()))
-            throw std::runtime_error("phase count exceeds INT_MAX");
-        const int N_phases = static_cast<int>(phase_count);
 
-        int N_stations = 0;
-        for (int s : st_idx_vec)
-            if (s + 1 > N_stations)
-                N_stations = s + 1;
+        std::vector<XCorrGroupSpec> active_groups;
+        std::set<int> all_station_indices;
+        size_t total_phase_count = 0;
+        size_t max_group_phases = 0;
+        for (auto &spec : all_groups) {
+            const std::string station_path = "/" + spec.data_module + "/station_idx";
+            if (!db_reader.group_exists(station_path.c_str()))
+                continue;
+            auto si_vec = db_reader.read_int_1d(station_path.c_str());
+            if (si_vec.empty())
+                continue;
+            for (auto &v : si_vec)
+                --v; // 1-based in HDF5 -> 0-based
+            const int first_si = si_vec[0];
+            if (first_si < 0 || static_cast<size_t>(first_si) >= dt_arr.size())
+                throw std::runtime_error("XCorr station index out of range for group '" + spec.key +
+                                         "'");
+            const double group_dt = dt_arr[static_cast<size_t>(first_si)];
+            if (group_dt <= 0.0)
+                throw std::runtime_error("station dt must be positive for group '" + spec.key +
+                                         "'");
+            for (int station_index : si_vec) {
+                if (station_index < 0 || static_cast<size_t>(station_index) >= dt_arr.size())
+                    throw std::runtime_error("XCorr station index out of range for group '" +
+                                             spec.key + "'");
+                if (dt_arr[static_cast<size_t>(station_index)] != group_dt)
+                    throw std::runtime_error("XCorr sampling interval mismatch in group '" +
+                                             spec.key + "'");
+                all_station_indices.insert(station_index);
+            }
+            spec.n_phases = static_cast<int>(si_vec.size());
+            spec.dt = group_dt;
+            spec.maxlag_by_band.reserve(spec.band_high.size());
+            for (int bh_idx : spec.band_high) {
+                const double band_high_freq = frequency_vals[static_cast<size_t>(bh_idx - 1)];
+                spec.maxlag_by_band.push_back(
+                    std::max(1, static_cast<int>(std::llround(spec.max_lag_periods /
+                                                              band_high_freq / spec.dt))));
+            }
+            total_phase_count = fm::checked_add(
+                total_phase_count, static_cast<size_t>(spec.n_phases), "total phase count");
+            max_group_phases = std::max(max_group_phases, static_cast<size_t>(spec.n_phases));
+            active_groups.push_back(std::move(spec));
+        }
+        if (active_groups.empty())
+            throw std::runtime_error("no non-empty XCorr groups found in database");
+        if (total_phase_count > static_cast<size_t>(std::numeric_limits<int>::max()))
+            throw std::runtime_error("phase count exceeds INT_MAX");
+        const int N_phases = static_cast<int>(total_phase_count);
+        const int N_stations = static_cast<int>(all_station_indices.size());
 
         auto validate_intermediates = [&](const std::string &root) {
-            validate_intermediates_group(status_file, root, modules, n_p, n_s, N_trials, need_psr,
+            validate_intermediates_group(status_file, root, active_groups, N_trials, need_psr,
                                          need_waveform_scale);
         };
         fm::recover_intermediates(status_file, validate_intermediates);
 
-        // maxlag = round(max_lag_periods / band_high / dt); window-clamped per combo in DataCache.
-        for (int index : xcorr_config.band_low)
-            if (index < 1 || static_cast<size_t>(index) > frequency_vals.size())
-                throw std::runtime_error("XCorr band_low index out of range");
-        for (int index : xcorr_config.band_high)
-            if (index < 1 || static_cast<size_t>(index) > frequency_vals.size())
-                throw std::runtime_error("XCorr band_high index out of range");
-        const double band_high_freq =
-            frequency_vals[static_cast<size_t>(xcorr_config.band_high[0] - 1)];
-        const auto dt_arr = db_reader.read_double_1d("/station/dt");
-        fm::validate_finite(dt_arr.data(), dt_arr.size(), "/station/dt");
-        if (dt_arr.empty() || band_high_freq <= 0.0)
-            throw std::runtime_error("invalid XCorr sampling or frequency configuration");
-        const double dt = dt_arr[0];
-        if (dt <= 0.0)
-            throw std::runtime_error("station dt must be positive");
-        for (int station_index : st_idx_vec) {
-            if (station_index < 0 || static_cast<size_t>(station_index) >= dt_arr.size())
-                throw std::runtime_error("XCorr station index out of range");
-            if (dt_arr[static_cast<size_t>(station_index)] != dt)
-                throw std::runtime_error("XCorr P/S sampling interval mismatch");
-        }
-        const int maxlag = std::max(
-            1, static_cast<int>(std::llround(xcorr_config.max_lag_periods / band_high_freq / dt)));
-
         db_reader.close();
 
-        // 4. Prepare streaming DataCache (per-freq obs cache + GF metadata preflight).
-        DataCache cache(maxlag, need_waveform_scale, p_data_module, s_data_module);
-        cache.prepare(database_path, combos);
+        // 4. Prepare one streaming DataCache per independent XCorr group.
+        std::vector<std::unique_ptr<DataCache>> caches;
+        caches.reserve(active_groups.size());
+        size_t max_cc_rows = 0;
+        size_t max_samples = 0;
+        for (const auto &spec : active_groups) {
+            auto cache = std::make_unique<DataCache>(spec.data_module, spec.maxlag_by_band,
+                                                     need_waveform_scale);
+            cache->prepare(database_path, combos);
+            if (cache->n_phases() != spec.n_phases)
+                throw std::runtime_error("XCorr channel_id / station_idx mismatch in group '" +
+                                         spec.key + "'");
+            max_cc_rows = std::max(max_cc_rows, cache->max_cc_rows());
+            max_samples = std::max(max_samples, cache->max_samples());
+            caches.push_back(std::move(cache));
+        }
 
         std::unique_ptr<fm::CudaXcorrExecutor> cuda_executor;
         if (selection.backend == Backend::CUDA) {
             cuda_executor = std::make_unique<fm::CudaXcorrExecutor>(
-                phase_count, cache.max_cc_rows(), cache.max_samples(), max_group_trials,
+                max_group_phases, max_cc_rows, max_samples, max_group_trials,
                 options.cuda_batch_trials, need_psr, need_waveform_scale, options.precision);
             std::cout << "fm_forward: CUDA batch capacity=" << cuda_executor->batch_capacity()
                       << std::endl;
@@ -649,7 +693,7 @@ int main(int argc, char *argv[]) {
         if (is_cpu_f32 && shared_mt_grid && !groups.empty())
             fm::pack_mt_fp32(mt_shared.data(), mt_shared.size() / 6, mt_shared_f32);
 
-        // Reusable per-combo row-major [N_phases × n_sub] output scratch buffers.
+        // Reusable per-(combo, group) row-major [g.n_phases × n_sub] output scratch buffers.
         std::vector<double> cc_max_sub;
         std::vector<int32_t> best_lag_sub;
         std::vector<double> energy_sub;
@@ -658,39 +702,41 @@ int main(int argc, char *argv[]) {
         std::vector<uint8_t> completed(trial_count, 0);
 
         double evaluation_ms = 0.0;
-        auto evaluate_combo = [&](const ComboGroup &group) {
+        auto resolve_combo_mt = [&](const ComboGroup &group) -> const double * {
+            if (shared_mt_grid)
+                return mt_shared.data();
+            build_combo_mt(group, s_idx_host, d_idx_host, r_idx_host, iso_idx_host, clvd_idx_host,
+                           strike_vals, dip_vals, rake_vals, iso_vals, clvd_vals, mt_combo_buf);
+            return mt_combo_buf.data();
+        };
+
+        auto evaluate_combo_group = [&](const ComboGroup &group, size_t g_idx,
+                                        const double *mt_ptr) {
             const auto started = std::chrono::steady_clock::now();
             const auto [f_idx, loc_idx, duration_idx] = group.key;
             const int n_sub = group.count;
             if (n_sub <= 0)
                 throw std::runtime_error("empty trial combo");
 
-            const CacheEntry &entry = cache.load_combo(f_idx, loc_idx, duration_idx);
+            const XCorrGroupSpec &spec = active_groups[g_idx];
+            const CacheEntry &entry = caches[g_idx]->load_combo(f_idx, loc_idx, duration_idx);
             if (!entry.valid() || entry.xcorr.cc.empty() || entry.xcorr.synamp.empty() ||
                 entry.xcorr.obs_norm2 == nullptr)
-                throw std::runtime_error("invalid XCorr cache entry for combo");
-            if (entry.xcorr.n_phases != N_phases || entry.xcorr.cc_rows <= 0 ||
+                throw std::runtime_error("invalid XCorr cache entry for group '" + spec.key + "'");
+            if (entry.xcorr.n_phases != spec.n_phases || entry.xcorr.cc_rows <= 0 ||
                 entry.xcorr.maxlag < 0 || entry.xcorr.cc_rows != 2 * entry.xcorr.maxlag + 1)
-                throw std::runtime_error("invalid XCorr cache shape for combo");
+                throw std::runtime_error("invalid XCorr cache shape for group '" + spec.key + "'");
             if (need_waveform_scale &&
-                (entry.waveform.gf.empty() || entry.waveform.n_phases != N_phases ||
+                (entry.waveform.gf.empty() || entry.waveform.n_phases != spec.n_phases ||
                  entry.waveform.n_samples <= 0))
-                throw std::runtime_error("invalid waveform cache shape for combo");
-
-            const double *mt_ptr = nullptr;
-            if (shared_mt_grid) {
-                mt_ptr = mt_shared.data();
-            } else {
-                build_combo_mt(group, s_idx_host, d_idx_host, r_idx_host, iso_idx_host,
-                               clvd_idx_host, strike_vals, dip_vals, rake_vals, iso_vals, clvd_vals,
-                               mt_combo_buf);
-                mt_ptr = mt_combo_buf.data();
-            }
+                throw std::runtime_error("invalid waveform cache shape for group '" + spec.key +
+                                         "'");
 
             const int cc_pp = entry.xcorr.cc_rows;
             const int maxlag_e = entry.xcorr.maxlag;
+            const size_t group_phases = static_cast<size_t>(spec.n_phases);
             const size_t combo_output_count =
-                fm::checked_mul(phase_count, static_cast<size_t>(n_sub), "combo XCorr output");
+                fm::checked_mul(group_phases, static_cast<size_t>(n_sub), "combo XCorr output");
             if (combo_output_count > static_cast<size_t>(std::numeric_limits<int>::max()))
                 throw std::runtime_error("combo XCorr work-item count exceeds INT_MAX");
 
@@ -704,7 +750,8 @@ int main(int argc, char *argv[]) {
             }
 
             if (selection.backend == Backend::CUDA) {
-                const std::string combo_context = "combo freq=" + std::to_string(f_idx) +
+                const std::string combo_context = "group=" + spec.key +
+                                                  " combo freq=" + std::to_string(f_idx) +
                                                   " location=" + std::to_string(loc_idx) +
                                                   " duration=" + std::to_string(duration_idx);
                 cuda_executor->evaluate(
@@ -712,7 +759,7 @@ int main(int argc, char *argv[]) {
                     need_waveform_scale ? entry.waveform.gf.data() : nullptr, cc_max_sub.data(),
                     best_lag_sub.data(), need_psr ? energy_sub.data() : nullptr,
                     need_waveform_scale ? amp_scale_sub.data() : nullptr,
-                    need_waveform_scale ? sign_scale_sub.data() : nullptr,
+                    need_waveform_scale ? sign_scale_sub.data() : nullptr, group_phases,
                     static_cast<size_t>(n_sub), static_cast<size_t>(cc_pp),
                     need_waveform_scale ? static_cast<size_t>(entry.waveform.n_samples) : 0,
                     maxlag_e, combo_context, shared_mt_grid);
@@ -726,29 +773,29 @@ int main(int argc, char *argv[]) {
                 }
                 fm::normalize_combo_fp32(
                     entry.xcorr.cc.data(), entry.xcorr.synamp.data(), entry.xcorr.obs_norm2,
-                    need_waveform_scale ? entry.waveform.gf.data() : nullptr, phase_count,
+                    need_waveform_scale ? entry.waveform.gf.data() : nullptr, group_phases,
                     static_cast<size_t>(cc_pp),
                     need_waveform_scale ? static_cast<size_t>(entry.waveform.n_samples) : 0,
                     norm_f32);
                 fm::launch_xcorr_openmp_f32(mt_f32_ptr, norm_f32.cc.data(), norm_f32.synamp.data(),
                                             norm_f32.syn_scale.data(), norm_f32.obs_valid.data(),
                                             cc_max_sub.data(), best_lag_sub.data(),
-                                            need_psr ? energy_sub.data() : nullptr, N_phases, n_sub,
-                                            cc_pp, maxlag_e);
+                                            need_psr ? energy_sub.data() : nullptr, spec.n_phases,
+                                            n_sub, cc_pp, maxlag_e);
                 if (need_waveform_scale)
                     fm::launch_waveform_openmp_f32(mt_f32_ptr, norm_f32.gf.data(),
                                                    norm_f32.gf_scale.data(), amp_scale_sub.data(),
-                                                   sign_scale_sub.data(), N_phases, n_sub,
+                                                   sign_scale_sub.data(), spec.n_phases, n_sub,
                                                    entry.waveform.n_samples);
             } else {
                 fm::launch_xcorr_openmp(mt_ptr, entry.xcorr.cc.data(), entry.xcorr.synamp.data(),
                                         entry.xcorr.obs_norm2, cc_max_sub.data(),
                                         best_lag_sub.data(), need_psr ? energy_sub.data() : nullptr,
-                                        N_phases, n_sub, cc_pp, maxlag_e);
+                                        spec.n_phases, n_sub, cc_pp, maxlag_e);
                 if (need_waveform_scale)
                     fm::launch_waveform_openmp(mt_ptr, entry.waveform.gf.data(),
                                                amp_scale_sub.data(), sign_scale_sub.data(),
-                                               N_phases, n_sub, entry.waveform.n_samples);
+                                               spec.n_phases, n_sub, entry.waveform.n_samples);
             }
 
             evaluation_ms += std::chrono::duration<double, std::milli>(
@@ -762,61 +809,50 @@ int main(int argc, char *argv[]) {
             auto streaming_writer = [&](const std::string &root) {
                 // Cleanup guard declared before dataset handles so handles close before deletion.
                 TempGroupCleanupGuard cleanup(status_file, root);
-                std::vector<CanonicalWriter> writers;
+                std::vector<CanonicalWriter> writers(active_groups.size());
 
                 status_file.create_group(root.c_str());
-                std::set<std::string> created_keys;
-                for (const auto &module : modules) {
-                    if (module.is_composed)
-                        continue;
-                    const std::string key = intermediate_key(module);
-                    if (!created_keys.insert(key).second)
-                        continue;
-                    const int n_ph = module.phase == "P" ? n_p : n_s;
-                    if (n_ph == 0)
-                        continue;
-                    const std::string group = root + "/" + key;
+                for (size_t g_idx = 0; g_idx < active_groups.size(); ++g_idx) {
+                    const XCorrGroupSpec &spec = active_groups[g_idx];
+                    const std::string group = root + "/" + spec.key;
                     status_file.create_group(group.c_str());
 
-                    CanonicalWriter w;
-                    w.phase = module.phase;
+                    CanonicalWriter &w = writers[g_idx];
                     w.cc.create(status_file.file_id, (group + "/cc_max").c_str(), H5T_NATIVE_DOUBLE,
-                                n_ph, N_trials);
+                                spec.n_phases, N_trials);
                     w.lag.create(status_file.file_id, (group + "/best_lag").c_str(),
-                                 H5T_NATIVE_INT32, n_ph, N_trials);
+                                 H5T_NATIVE_INT32, spec.n_phases, N_trials);
                     if (need_psr)
                         w.energy.create(status_file.file_id, (group + "/syn_energy").c_str(),
-                                        H5T_NATIVE_DOUBLE, n_ph, N_trials);
+                                        H5T_NATIVE_DOUBLE, spec.n_phases, N_trials);
                     if (need_waveform_scale) {
                         w.amp.create(status_file.file_id, (group + "/amp_scale").c_str(),
-                                     H5T_NATIVE_DOUBLE, n_ph, N_trials);
+                                     H5T_NATIVE_DOUBLE, spec.n_phases, N_trials);
                         w.sign.create(status_file.file_id, (group + "/sign_scale").c_str(),
-                                      H5T_NATIVE_INT8, n_ph, N_trials);
+                                      H5T_NATIVE_INT8, spec.n_phases, N_trials);
                     }
-                    writers.push_back(std::move(w));
                 }
 
                 for (const auto &group : groups) {
-                    evaluate_combo(group);
+                    const double *mt_ptr = resolve_combo_mt(group);
                     const hsize_t col_offset = static_cast<hsize_t>(group.begin);
                     const hsize_t col_count = static_cast<hsize_t>(group.count);
-                    const size_t s_offset =
-                        static_cast<size_t>(n_p) * static_cast<size_t>(group.count);
 
-                    for (auto &w : writers) {
-                        const size_t offset = w.phase == "P" ? 0 : s_offset;
-                        w.cc.write_columns(cc_max_sub.data() + offset, H5T_NATIVE_DOUBLE,
-                                           col_offset, col_count);
-                        w.lag.write_columns(best_lag_sub.data() + offset, H5T_NATIVE_INT32,
-                                            col_offset, col_count);
+                    for (size_t g_idx = 0; g_idx < active_groups.size(); ++g_idx) {
+                        evaluate_combo_group(group, g_idx, mt_ptr);
+                        CanonicalWriter &w = writers[g_idx];
+                        w.cc.write_columns(cc_max_sub.data(), H5T_NATIVE_DOUBLE, col_offset,
+                                           col_count);
+                        w.lag.write_columns(best_lag_sub.data(), H5T_NATIVE_INT32, col_offset,
+                                            col_count);
                         if (need_psr)
-                            w.energy.write_columns(energy_sub.data() + offset, H5T_NATIVE_DOUBLE,
-                                                   col_offset, col_count);
+                            w.energy.write_columns(energy_sub.data(), H5T_NATIVE_DOUBLE, col_offset,
+                                                   col_count);
                         if (need_waveform_scale) {
-                            w.amp.write_columns(amp_scale_sub.data() + offset, H5T_NATIVE_DOUBLE,
-                                                col_offset, col_count);
-                            w.sign.write_columns(sign_scale_sub.data() + offset, H5T_NATIVE_INT8,
-                                                 col_offset, col_count);
+                            w.amp.write_columns(amp_scale_sub.data(), H5T_NATIVE_DOUBLE, col_offset,
+                                                col_count);
+                            w.sign.write_columns(sign_scale_sub.data(), H5T_NATIVE_INT8, col_offset,
+                                                 col_count);
                         }
                     }
 
@@ -832,56 +868,43 @@ int main(int argc, char *argv[]) {
             fm::commit_intermediates(status_file, streaming_writer, validate_intermediates);
         } else {
             // Fallback path for shuffled/non-contiguous trials: buffer full arrays and scatter.
-            const size_t p_output_count =
-                n_p > 0 ? fm::checked_mul(static_cast<size_t>(n_p), trial_count, "P output") : 0;
-            const size_t s_output_count =
-                n_s > 0 ? fm::checked_mul(static_cast<size_t>(n_s), trial_count, "S output") : 0;
-            std::vector<double> cc_max_p(p_output_count, 0.0);
-            std::vector<int32_t> best_lag_p(p_output_count, 0);
-            std::vector<double> cc_max_s(s_output_count, 0.0);
-            std::vector<int32_t> best_lag_s(s_output_count, 0);
-            std::vector<double> syn_energy_p(need_psr ? p_output_count : 0, 0.0);
-            std::vector<double> syn_energy_s(need_psr ? s_output_count : 0, 0.0);
-            std::vector<double> amp_scale_p(need_waveform_scale ? p_output_count : 0, 0.0);
-            std::vector<int8_t> sign_scale_p(need_waveform_scale ? p_output_count : 0, 0);
-            std::vector<double> amp_scale_s(need_waveform_scale ? s_output_count : 0, 0.0);
-            std::vector<int8_t> sign_scale_s(need_waveform_scale ? s_output_count : 0, 0);
+            std::vector<GroupBuffers> buffers(active_groups.size());
+            for (size_t g_idx = 0; g_idx < active_groups.size(); ++g_idx) {
+                const size_t output_count =
+                    fm::checked_mul(static_cast<size_t>(active_groups[g_idx].n_phases), trial_count,
+                                    "group output");
+                buffers[g_idx].cc_max.assign(output_count, 0.0);
+                buffers[g_idx].best_lag.assign(output_count, 0);
+                if (need_psr)
+                    buffers[g_idx].syn_energy.assign(output_count, 0.0);
+                if (need_waveform_scale) {
+                    buffers[g_idx].amp_scale.assign(output_count, 0.0);
+                    buffers[g_idx].sign_scale.assign(output_count, 0);
+                }
+            }
 
             for (const auto &group : groups) {
-                evaluate_combo(group);
+                const double *mt_ptr = resolve_combo_mt(group);
                 const size_t n_sub = static_cast<size_t>(group.count);
-                for (int ph = 0; ph < N_phases; ++ph) {
-                    const size_t src_base = static_cast<size_t>(ph) * n_sub;
-                    if (ph < n_p) {
+                for (size_t g_idx = 0; g_idx < active_groups.size(); ++g_idx) {
+                    evaluate_combo_group(group, g_idx, mt_ptr);
+                    const int n_ph = active_groups[g_idx].n_phases;
+                    GroupBuffers &buf = buffers[g_idx];
+                    for (int ph = 0; ph < n_ph; ++ph) {
+                        const size_t src_base = static_cast<size_t>(ph) * n_sub;
                         const size_t row_base = static_cast<size_t>(ph) * trial_count;
                         for (int si = 0; si < group.count; ++si) {
                             const size_t trial_index = static_cast<size_t>(
                                 group.is_contiguous ? group.begin + si : group.indices[si]);
                             const size_t src = src_base + static_cast<size_t>(si);
                             const size_t dst = row_base + trial_index;
-                            cc_max_p[dst] = cc_max_sub[src];
-                            best_lag_p[dst] = best_lag_sub[src];
+                            buf.cc_max[dst] = cc_max_sub[src];
+                            buf.best_lag[dst] = best_lag_sub[src];
                             if (need_psr)
-                                syn_energy_p[dst] = energy_sub[src];
+                                buf.syn_energy[dst] = energy_sub[src];
                             if (need_waveform_scale) {
-                                amp_scale_p[dst] = amp_scale_sub[src];
-                                sign_scale_p[dst] = sign_scale_sub[src];
-                            }
-                        }
-                    } else {
-                        const size_t row_base = static_cast<size_t>(ph - n_p) * trial_count;
-                        for (int si = 0; si < group.count; ++si) {
-                            const size_t trial_index = static_cast<size_t>(
-                                group.is_contiguous ? group.begin + si : group.indices[si]);
-                            const size_t src = src_base + static_cast<size_t>(si);
-                            const size_t dst = row_base + trial_index;
-                            cc_max_s[dst] = cc_max_sub[src];
-                            best_lag_s[dst] = best_lag_sub[src];
-                            if (need_psr)
-                                syn_energy_s[dst] = energy_sub[src];
-                            if (need_waveform_scale) {
-                                amp_scale_s[dst] = amp_scale_sub[src];
-                                sign_scale_s[dst] = sign_scale_sub[src];
+                                buf.amp_scale[dst] = amp_scale_sub[src];
+                                buf.sign_scale[dst] = sign_scale_sub[src];
                             }
                         }
                     }
@@ -897,47 +920,24 @@ int main(int argc, char *argv[]) {
 
             auto write_intermediates = [&](const std::string &root) {
                 status_file.create_group(root.c_str());
-                auto write_xcorr_inter = [&](const std::string &key, const std::vector<double> &cc,
-                                             const std::vector<int32_t> &lag,
-                                             const std::vector<double> *energy,
-                                             const std::vector<double> *amplitude,
-                                             const std::vector<int8_t> *sign, int n_ph) {
-                    if (n_ph == 0)
-                        return;
-                    const std::string group = root + "/" + key;
+                for (size_t g_idx = 0; g_idx < active_groups.size(); ++g_idx) {
+                    const XCorrGroupSpec &spec = active_groups[g_idx];
+                    const GroupBuffers &buf = buffers[g_idx];
+                    const std::string group = root + "/" + spec.key;
                     status_file.create_group(group.c_str());
-                    status_file.write_double_2d((group + "/cc_max").c_str(), cc.data(), n_ph,
-                                                N_trials);
-                    status_file.write_int32_2d((group + "/best_lag").c_str(), lag.data(), n_ph,
-                                               N_trials);
-                    if (energy)
-                        status_file.write_double_2d((group + "/syn_energy").c_str(), energy->data(),
-                                                    n_ph, N_trials);
-                    if (amplitude && sign) {
+                    status_file.write_double_2d((group + "/cc_max").c_str(), buf.cc_max.data(),
+                                                spec.n_phases, N_trials);
+                    status_file.write_int32_2d((group + "/best_lag").c_str(), buf.best_lag.data(),
+                                               spec.n_phases, N_trials);
+                    if (need_psr)
+                        status_file.write_double_2d((group + "/syn_energy").c_str(),
+                                                    buf.syn_energy.data(), spec.n_phases, N_trials);
+                    if (need_waveform_scale) {
                         status_file.write_double_2d((group + "/amp_scale").c_str(),
-                                                    amplitude->data(), n_ph, N_trials);
-                        status_file.write_int8_2d((group + "/sign_scale").c_str(), sign->data(),
-                                                  n_ph, N_trials);
+                                                    buf.amp_scale.data(), spec.n_phases, N_trials);
+                        status_file.write_int8_2d((group + "/sign_scale").c_str(),
+                                                  buf.sign_scale.data(), spec.n_phases, N_trials);
                     }
-                };
-
-                std::set<std::string> written_keys;
-                for (const auto &module : modules) {
-                    if (module.is_composed)
-                        continue;
-                    const std::string key = intermediate_key(module);
-                    if (!written_keys.insert(key).second)
-                        continue;
-                    if (module.op == "Xcorr" && module.phase == "P")
-                        write_xcorr_inter(key, cc_max_p, best_lag_p,
-                                          need_psr ? &syn_energy_p : nullptr,
-                                          need_waveform_scale ? &amp_scale_p : nullptr,
-                                          need_waveform_scale ? &sign_scale_p : nullptr, n_p);
-                    else if (module.op == "Xcorr" && module.phase == "S")
-                        write_xcorr_inter(key, cc_max_s, best_lag_s,
-                                          need_psr ? &syn_energy_s : nullptr,
-                                          need_waveform_scale ? &amp_scale_s : nullptr,
-                                          need_waveform_scale ? &sign_scale_s : nullptr, n_s);
                 }
             };
             fm::commit_intermediates(status_file, write_intermediates, validate_intermediates);
@@ -952,7 +952,8 @@ int main(int argc, char *argv[]) {
         }
 
         status_file.close();
-        cache.release_all();
+        for (auto &cache : caches)
+            cache->release_all();
 
         if (cuda_executor) {
             const fm::CudaTimings &timings = cuda_executor->timings();
@@ -965,11 +966,12 @@ int main(int argc, char *argv[]) {
                                     .count();
         std::cout << "fm_forward: timing ms evaluation=" << evaluation_ms << " total=" << total_ms
                   << " (streaming=" << (all_contiguous ? 1 : 0)
-                  << ", shared_mt=" << (shared_mt_grid ? 1 : 0) << ")" << std::endl;
+                  << ", shared_mt=" << (shared_mt_grid ? 1 : 0)
+                  << ", groups=" << active_groups.size() << ")" << std::endl;
 
         std::cout << "fm_forward: " << N_trials << " trials × " << combos.size() << " combos -> "
-                  << N_phases << " phases, " << N_stations << " stations"
-                  << " (intermediates written)" << std::endl;
+                  << active_groups.size() << " groups, " << N_phases << " phases, " << N_stations
+                  << " stations (intermediates written)" << std::endl;
 
     } catch (const std::exception &e) {
         std::cerr << "fm_forward error: " << e.what() << std::endl;

@@ -361,6 +361,41 @@ int main() {
     test_multiphase_pitch_and_shared_mt();
     test_fp32_cuda();
 
+    // Verify 16-arg overload with smaller n_phases < max_phases matches full-size evaluation.
+    {
+        fm::CudaXcorrExecutor wide_exec(4, 3, 4, 3, 2, true, true);
+        const std::vector<double> mt = {1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+                                        0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0};
+        const std::vector<double> cc(2 * 3 * 6, 0.25);
+        std::vector<double> synamp(2 * 3 * fm::XCORR_GRAM_SIZE, 0.0);
+        for (size_t i = 0; i < 2 * 3; ++i) {
+            synamp[i * fm::XCORR_GRAM_SIZE + 0] = 1.0;
+            synamp[i * fm::XCORR_GRAM_SIZE + 6] = 1.0;
+            synamp[i * fm::XCORR_GRAM_SIZE + 11] = 1.0;
+        }
+        const double obs_n2[2] = {1.0, 2.0};
+        const std::vector<double> gf(2 * 4 * 6, 0.5);
+        std::vector<double> cc_out(2 * 3), en_out(2 * 3), amp_out(2 * 3);
+        std::vector<int32_t> lag_out(2 * 3);
+        std::vector<int8_t> sgn_out(2 * 3);
+        wide_exec.evaluate(mt.data(), cc.data(), synamp.data(), obs_n2, gf.data(), cc_out.data(),
+                           lag_out.data(), en_out.data(), amp_out.data(), sgn_out.data(), 2, 3, 3,
+                           4, 1, "sub-phase overload");
+        std::vector<double> cc_ref(2 * 3), en_ref(2 * 3), amp_ref(2 * 3);
+        std::vector<int32_t> lag_ref(2 * 3);
+        std::vector<int8_t> sgn_ref(2 * 3);
+        fm::launch_xcorr_openmp(mt.data(), cc.data(), synamp.data(), obs_n2, cc_ref.data(),
+                                lag_ref.data(), en_ref.data(), 2, 3, 3, 1);
+        fm::launch_waveform_openmp(mt.data(), gf.data(), amp_ref.data(), sgn_ref.data(), 2, 3, 4);
+        for (size_t i = 0; i < 2 * 3; ++i) {
+            require(std::fabs(cc_out[i] - cc_ref[i]) <= 1e-12, "sub-phase CUDA cc mismatch");
+            require(lag_out[i] == lag_ref[i], "sub-phase CUDA lag mismatch");
+            require(std::fabs(en_out[i] - en_ref[i]) <= 1e-12, "sub-phase CUDA energy mismatch");
+            require(std::fabs(amp_out[i] - amp_ref[i]) <= 1e-12, "sub-phase CUDA amp mismatch");
+            require(sgn_out[i] == sgn_ref[i], "sub-phase CUDA sign mismatch");
+        }
+    }
+
     std::cout << "xcorr_cuda_test: PASS" << std::endl;
     return 0;
 }

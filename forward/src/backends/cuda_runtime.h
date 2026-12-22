@@ -49,6 +49,12 @@ class CudaXcorrExecutor {
                   size_t n_samples, int maxlag, const std::string &context,
                   bool reuse_shared_mt = false);
 
+    void evaluate(const double *mt, const double *cc, const double *synamp, const double *obs_norm2,
+                  const double *gf, double *cc_max, int32_t *best_lag, double *energy,
+                  double *amp_scale, int8_t *sign_scale, size_t n_phases, size_t n_trials,
+                  size_t cc_rows, size_t n_samples, int maxlag, const std::string &context,
+                  bool reuse_shared_mt = false);
+
   private:
     struct Impl;
     Impl *impl_;

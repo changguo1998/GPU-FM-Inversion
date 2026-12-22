@@ -303,12 +303,28 @@ void CudaXcorrExecutor::evaluate(const double *mt_host, const double *cc_host,
                                  bool reuse_shared_mt) {
     if (!impl_)
         throw std::runtime_error(context + ": CUDA XCorr executor is not initialized");
+    evaluate(mt_host, cc_host, synamp_host, obs_norm2_host, gf_host, cc_max_host, best_lag_host,
+             energy_host, amp_scale_host, sign_scale_host, impl_->n_phases, n_trials, cc_rows,
+             n_samples, maxlag, context, reuse_shared_mt);
+}
+
+void CudaXcorrExecutor::evaluate(const double *mt_host, const double *cc_host,
+                                 const double *synamp_host, const double *obs_norm2_host,
+                                 const double *gf_host, double *cc_max_host, int32_t *best_lag_host,
+                                 double *energy_host, double *amp_scale_host,
+                                 int8_t *sign_scale_host, size_t n_phases, size_t n_trials,
+                                 size_t cc_rows, size_t n_samples, int maxlag,
+                                 const std::string &context, bool reuse_shared_mt) {
+    if (!impl_)
+        throw std::runtime_error(context + ": CUDA XCorr executor is not initialized");
     if (!mt_host || !cc_host || !synamp_host || !obs_norm2_host || !cc_max_host || !best_lag_host)
         throw std::runtime_error(context + ": null CUDA XCorr pointer");
     if (impl_->need_energy && !energy_host)
         throw std::runtime_error(context + ": missing CUDA energy output");
     if (impl_->need_amplitude && (!gf_host || !amp_scale_host || !sign_scale_host))
         throw std::runtime_error(context + ": missing CUDA waveform input or output");
+    if (n_phases == 0 || n_phases > impl_->n_phases)
+        throw std::runtime_error(context + ": invalid CUDA phase count");
     if (n_trials == 0 || cc_rows == 0 || cc_rows > impl_->max_cc_rows)
         throw std::runtime_error(context + ": invalid CUDA XCorr shape");
     if (cc_rows > static_cast<size_t>(std::numeric_limits<int>::max()))
@@ -317,32 +333,32 @@ void CudaXcorrExecutor::evaluate(const double *mt_host, const double *cc_host,
         throw std::runtime_error(context + ": invalid CUDA waveform shape");
 
     const bool is_f32 = (impl_->precision == ComputePrecision::FP32);
-    const size_t cc_count = checked_mul(checked_mul(impl_->n_phases, cc_rows, context + " CC rows"),
-                                        6, context + " CC components");
+    const size_t cc_count = checked_mul(checked_mul(n_phases, cc_rows, context + " CC rows"), 6,
+                                        context + " CC components");
     const size_t synamp_count =
-        checked_mul(checked_mul(impl_->n_phases, cc_rows, context + " synamp phases"),
+        checked_mul(checked_mul(n_phases, cc_rows, context + " synamp phases"),
                     static_cast<size_t>(XCORR_GRAM_SIZE), context + " synamp entries");
     if (is_f32) {
         normalize_combo_fp32(cc_host, synamp_host, obs_norm2_host,
-                             impl_->need_amplitude ? gf_host : nullptr, impl_->n_phases, cc_rows,
+                             impl_->need_amplitude ? gf_host : nullptr, n_phases, cc_rows,
                              impl_->need_amplitude ? n_samples : 0, impl_->host_norm);
         impl_->timing.h2d_ms += measure_cuda(context + " combo H2D", [&]() {
             copy_to_device(impl_->cc_f32.data(), impl_->host_norm.cc.data(), cc_count,
                            context + " CC H2D");
             copy_to_device(impl_->synamp_f32.data(), impl_->host_norm.synamp.data(), synamp_count,
                            context + " synamp H2D");
-            copy_to_device(impl_->syn_scale.data(), impl_->host_norm.syn_scale.data(),
-                           impl_->n_phases, context + " syn scale H2D");
-            copy_to_device(impl_->obs_valid.data(), impl_->host_norm.obs_valid.data(),
-                           impl_->n_phases, context + " obs valid H2D");
+            copy_to_device(impl_->syn_scale.data(), impl_->host_norm.syn_scale.data(), n_phases,
+                           context + " syn scale H2D");
+            copy_to_device(impl_->obs_valid.data(), impl_->host_norm.obs_valid.data(), n_phases,
+                           context + " obs valid H2D");
             if (impl_->need_amplitude) {
-                const size_t gf_count = checked_mul(
-                    checked_mul(impl_->n_phases, n_samples, context + " waveform samples"), 6,
-                    context + " waveform components");
+                const size_t gf_count =
+                    checked_mul(checked_mul(n_phases, n_samples, context + " waveform samples"), 6,
+                                context + " waveform components");
                 copy_to_device(impl_->gf_f32.data(), impl_->host_norm.gf.data(), gf_count,
                                context + " waveform H2D");
-                copy_to_device(impl_->gf_scale.data(), impl_->host_norm.gf_scale.data(),
-                               impl_->n_phases, context + " waveform scale H2D");
+                copy_to_device(impl_->gf_scale.data(), impl_->host_norm.gf_scale.data(), n_phases,
+                               context + " waveform scale H2D");
             }
         });
     } else {
@@ -350,12 +366,12 @@ void CudaXcorrExecutor::evaluate(const double *mt_host, const double *cc_host,
             copy_to_device(impl_->cc.data(), cc_host, cc_count, context + " CC H2D");
             copy_to_device(impl_->synamp.data(), synamp_host, synamp_count,
                            context + " synamp H2D");
-            copy_to_device(impl_->obs_norm2.data(), obs_norm2_host, impl_->n_phases,
+            copy_to_device(impl_->obs_norm2.data(), obs_norm2_host, n_phases,
                            context + " obs norm H2D");
             if (impl_->need_amplitude) {
-                const size_t gf_count = checked_mul(
-                    checked_mul(impl_->n_phases, n_samples, context + " waveform samples"), 6,
-                    context + " waveform components");
+                const size_t gf_count =
+                    checked_mul(checked_mul(n_phases, n_samples, context + " waveform samples"), 6,
+                                context + " waveform components");
                 copy_to_device(impl_->gf.data(), gf_host, gf_count, context + " waveform H2D");
             }
         });
@@ -416,42 +432,41 @@ void CudaXcorrExecutor::evaluate(const double *mt_host, const double *cc_host,
                     impl_->mt_f32.data(), impl_->cc_f32.data(), impl_->synamp_f32.data(),
                     impl_->syn_scale.data(), impl_->obs_valid.data(), impl_->cc_max.data(),
                     impl_->best_lag.data(), impl_->need_energy ? impl_->energy.data() : nullptr,
-                    static_cast<int>(impl_->n_phases), static_cast<int>(batch_count),
+                    static_cast<int>(n_phases), static_cast<int>(batch_count),
                     static_cast<int>(cc_rows), maxlag);
                 if (impl_->need_amplitude)
-                    launch_waveform_cuda_f32(
-                        impl_->mt_f32.data(), impl_->gf_f32.data(), impl_->gf_scale.data(),
-                        impl_->amp_scale.data(), impl_->sign_scale.data(),
-                        static_cast<int>(impl_->n_phases), static_cast<int>(batch_count),
-                        static_cast<int>(n_samples));
+                    launch_waveform_cuda_f32(impl_->mt_f32.data(), impl_->gf_f32.data(),
+                                             impl_->gf_scale.data(), impl_->amp_scale.data(),
+                                             impl_->sign_scale.data(), static_cast<int>(n_phases),
+                                             static_cast<int>(batch_count),
+                                             static_cast<int>(n_samples));
             } else {
-                launch_xcorr_cuda(impl_->mt.data(), impl_->cc.data(), impl_->synamp.data(),
-                                  impl_->obs_norm2.data(), impl_->cc_max.data(),
-                                  impl_->best_lag.data(),
-                                  impl_->need_energy ? impl_->energy.data() : nullptr,
-                                  static_cast<int>(impl_->n_phases), static_cast<int>(batch_count),
-                                  static_cast<int>(cc_rows), maxlag);
+                launch_xcorr_cuda(
+                    impl_->mt.data(), impl_->cc.data(), impl_->synamp.data(),
+                    impl_->obs_norm2.data(), impl_->cc_max.data(), impl_->best_lag.data(),
+                    impl_->need_energy ? impl_->energy.data() : nullptr, static_cast<int>(n_phases),
+                    static_cast<int>(batch_count), static_cast<int>(cc_rows), maxlag);
                 if (impl_->need_amplitude)
-                    launch_waveform_cuda(
-                        impl_->mt.data(), impl_->gf.data(), impl_->amp_scale.data(),
-                        impl_->sign_scale.data(), static_cast<int>(impl_->n_phases),
-                        static_cast<int>(batch_count), static_cast<int>(n_samples));
+                    launch_waveform_cuda(impl_->mt.data(), impl_->gf.data(),
+                                         impl_->amp_scale.data(), impl_->sign_scale.data(),
+                                         static_cast<int>(n_phases), static_cast<int>(batch_count),
+                                         static_cast<int>(n_samples));
             }
         });
 
         impl_->timing.d2h_ms += measure_cuda(batch_context + " D2H", [&]() {
-            copy_2d_to_host(cc_max_host, n_trials, impl_->cc_max.data(), batch_count,
-                            impl_->n_phases, begin, batch_context + " CC D2H");
-            copy_2d_to_host(best_lag_host, n_trials, impl_->best_lag.data(), batch_count,
-                            impl_->n_phases, begin, batch_context + " lag D2H");
+            copy_2d_to_host(cc_max_host, n_trials, impl_->cc_max.data(), batch_count, n_phases,
+                            begin, batch_context + " CC D2H");
+            copy_2d_to_host(best_lag_host, n_trials, impl_->best_lag.data(), batch_count, n_phases,
+                            begin, batch_context + " lag D2H");
             if (impl_->need_energy)
-                copy_2d_to_host(energy_host, n_trials, impl_->energy.data(), batch_count,
-                                impl_->n_phases, begin, batch_context + " energy D2H");
+                copy_2d_to_host(energy_host, n_trials, impl_->energy.data(), batch_count, n_phases,
+                                begin, batch_context + " energy D2H");
             if (impl_->need_amplitude) {
                 copy_2d_to_host(amp_scale_host, n_trials, impl_->amp_scale.data(), batch_count,
-                                impl_->n_phases, begin, batch_context + " amplitude D2H");
+                                n_phases, begin, batch_context + " amplitude D2H");
                 copy_2d_to_host(sign_scale_host, n_trials, impl_->sign_scale.data(), batch_count,
-                                impl_->n_phases, begin, batch_context + " sign D2H");
+                                n_phases, begin, batch_context + " sign D2H");
             }
         });
     }
