@@ -71,7 +71,10 @@ fi
 
 DATABASE="$DATA_DIR/database.h5"
 RESULT="$DATA_DIR/output.h5"
-STATUS_FILE="$(find "$DATA_DIR/status" -maxdepth 1 -type f -name 'status_*.h5' -print 2> /dev/null | sort -V | tail -1)"
+STATUS_FILE=""
+if [[ -d "$DATA_DIR/status" ]]; then
+    STATUS_FILE="$(find "$DATA_DIR/status" -maxdepth 1 -type f -name 'status_*.h5' -print 2> /dev/null | sort -V | tail -1 || true)"
+fi
 for path in "$DATABASE" "$RESULT" "$STATUS_FILE"; do
     if [[ -z "$path" || ! -f "$path" ]]; then
         echo "plot_waveforms.sh: required pipeline output not found: ${path:-status file}" >&2
@@ -94,7 +97,11 @@ trap 'rm -rf "$TEMP_DIR"' EXIT
 julia --project="$JULIA_PROJECT" "$SCRIPT_DIR/scripts/extract_waveform_comparison.jl" \
     "$DATABASE" "$STATUS_FILE" "$RESULT" "$TEMP_DIR"
 
-STATION_COUNT="$(wc -l < "$TEMP_DIR/stations.txt")"
+STATION_COUNT="$(wc -l < "$TEMP_DIR/stations.txt" | tr -d '[:space:]')"
+if [[ -z "$STATION_COUNT" || "$STATION_COUNT" -le 0 ]]; then
+    echo "plot_waveforms.sh: no stations extracted for waveform comparison" >&2
+    exit 1
+fi
 STATION_IDS="$(paste -sd ' ' "$TEMP_DIR/stations.txt")"
 gnuplot -c "$SCRIPT_DIR/scripts/gnuplot/waveform_comparison.gp" \
     "$OUTPUT" "$TEMP_DIR" "$STATION_COUNT" "$STATION_IDS"

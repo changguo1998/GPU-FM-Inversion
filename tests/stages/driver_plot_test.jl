@@ -1,0 +1,161 @@
+# driver_plot_test.jl — CLI checks for driver.sh and end-to-end plotting tests.
+#
+# Covers driver.sh argument/error handling, space-containing data directories
+# with --trial-budget, plot.sh, plot_waveforms.sh (FP64, FP32, and renamed
+# P-only Xcorr modules).
+
+using Test
+using HDF5
+
+include("test_util.jl")
+
+const PNG_MAGIC = UInt8[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+
+function is_valid_png(path::AbstractString)::Bool
+    isfile(path) || return false
+    bytes = read(path)
+    return length(bytes) >= length(PNG_MAGIC) && bytes[1:length(PNG_MAGIC)] == PNG_MAGIC
+end
+
+@testset "driver.sh CLI and error handling" begin
+    driver = joinpath(PROJECT_ROOT, "driver.sh")
+
+    r_no_dir = run_cmd(`bash $driver`)
+    @test !r_no_dir.ok
+    @test occursin("data directory not specified", r_no_dir.stderr)
+    @test !occursin("unbound variable", r_no_dir.stderr)
+
+    r_missing_dir_val = run_cmd(`bash $driver --data-dir`)
+    @test !r_missing_dir_val.ok
+    @test occursin("Usage:", r_missing_dir_val.stderr)
+
+    r_missing_budget_val = run_cmd(`bash $driver --data-dir /tmp --trial-budget`)
+    @test !r_missing_budget_val.ok
+    @test occursin("Usage:", r_missing_budget_val.stderr)
+
+    mktempdir() do root
+        missing_dir = joinpath(root, "does-not-exist")
+        r_not_found = run_cmd(`bash $driver --data-dir $missing_dir`)
+        @test !r_not_found.ok
+        @test occursin("data directory not found", r_not_found.stderr)
+
+        empty_dir = joinpath(root, "no config")
+        mkpath(empty_dir)
+        r_no_cfg = run_cmd(`bash $driver --data-dir $empty_dir`)
+        @test !r_no_cfg.ok
+        @test occursin("config file not found", r_no_cfg.stderr)
+    end
+end
+
+@testset "plot.sh and plot_waveforms.sh error handling" begin
+    plot_sh = joinpath(PROJECT_ROOT, "plot.sh")
+    plot_wf_sh = joinpath(PROJECT_ROOT, "plot_waveforms.sh")
+
+    r_plot_no_dir = run_cmd(`bash $plot_sh`)
+    @test !r_plot_no_dir.ok
+    @test occursin("--data-dir is required", r_plot_no_dir.stderr)
+
+    mktempdir() do dir
+        r_bad_backend = run_cmd(`bash $plot_sh --data-dir $dir --backend invalid`)
+        @test !r_bad_backend.ok
+        @test occursin("unsupported backend", r_bad_backend.stderr)
+
+        if Sys.which("gnuplot") !== nothing
+            r_missing_status = run_cmd(`bash $plot_wf_sh --data-dir $dir`)
+            @test !r_missing_status.ok
+            @test occursin("required pipeline output not found", r_missing_status.stderr)
+        end
+    end
+end
+
+@testset "mini pipeline in space path and plotting" begin
+    mktempdir() do root
+        dir = joinpath(root, "event space")
+        make_synthetic(dir; nsta = 3, strike = 30.0, dip = 60.0, rake = 90.0)
+        write_test_config(dir)
+
+        driver = joinpath(PROJECT_ROOT, "driver.sh")
+        drv = run_cmd(`bash $driver --data-dir $dir --trial-budget 128`)
+        @test drv.ok
+        @test isfile(joinpath(dir, "output.h5"))
+        @test isfile(joinpath(dir, "result.toml"))
+        @test isfile(joinpath(dir, "report.md"))
+        @test isfile(joinpath(dir, "driver.log"))
+
+        db_path = joinpath(dir, "database.h5")
+        status_path = joinpath(dir, "status", "status_0.h5")
+        out_path = joinpath(dir, "output.h5")
+
+        if Sys.which("gnuplot") !== nothing
+            plot_sh = joinpath(PROJECT_ROOT, "plot.sh")
+            plot_wf_sh = joinpath(PROJECT_ROOT, "plot_waveforms.sh")
+
+            r_map = run_cmd(`bash $plot_sh --data-dir $dir`)
+            @test r_map.ok
+            @test is_valid_png(joinpath(dir, "figures", "event_stations.png"))
+
+            r_wf_fp64 = run_cmd(`bash $plot_wf_sh --data-dir $dir`)
+            @test r_wf_fp64.ok
+            @test is_valid_png(joinpath(dir, "figures", "waveform_comparison.png"))
+
+            # Re-run forward in FP32 and verify plot_waveforms.sh accepts FP32 CC parity.
+            mktempdir() do f32_dir
+                cp(db_path, joinpath(f32_dir, "database.h5"))
+                mkpath(joinpath(f32_dir, "status"))
+                f32_status = joinpath(f32_dir, "status", "status_0.h5")
+                cp(status_path, f32_status)
+
+                f32_fwd = run_forward(
+                    joinpath(f32_dir, "database.h5"),
+                    f32_status;
+                    backend = "cpu",
+                    precision = "fp32",
+                )
+                @test f32_fwd.ok
+
+                f32_assess = run_stage_script(
+                    joinpath("scripts", "assess.jl"),
+                    [joinpath(f32_dir, "database.h5"), f32_status];
+                    env = Dict("DATA_DIR" => f32_dir),
+                )
+                @test f32_assess.ok
+
+                f32_out = run_stage_script(
+                    joinpath("scripts", "output.jl"),
+                    String[];
+                    env = Dict("DATA_DIR" => f32_dir),
+                )
+                @test f32_out.ok
+
+                r_wf_fp32 = run_cmd(`bash $plot_wf_sh --data-dir $f32_dir`)
+                @test r_wf_fp32.ok
+                @test is_valid_png(joinpath(f32_dir, "figures", "waveform_comparison.png"))
+            end
+
+            # Renamed P-only Xcorr module using canonical /intermediates/XcorrP key.
+            mktempdir() do ponly_dir
+                ponly_db = joinpath(ponly_dir, "database.h5")
+                cp(db_path, ponly_db)
+                mkpath(joinpath(ponly_dir, "status"))
+                cp(status_path, joinpath(ponly_dir, "status", "status_0.h5"))
+                cp(out_path, joinpath(ponly_dir, "output.h5"))
+
+                h5open(ponly_db, "r+") do f
+                    HDF5.copy_object(f, "/XcorrP", f, "/WaveformP")
+                    HDF5.delete_object(f, "/XcorrP")
+                    HDF5.delete_object(f, "/XcorrS")
+                    cfg_grp = f["/config"]
+                    HDF5.copy_object(cfg_grp, "XcorrP", cfg_grp, "WaveformP")
+                    HDF5.delete_object(cfg_grp, "XcorrP")
+                    HDF5.delete_object(cfg_grp, "XcorrS")
+                    HDF5.delete_object(cfg_grp, "misfit_modules")
+                    write(cfg_grp, "misfit_modules", ["WaveformP"])
+                end
+
+                r_wf_ponly = run_cmd(`bash $plot_wf_sh --data-dir $ponly_dir`)
+                @test r_wf_ponly.ok
+                @test is_valid_png(joinpath(ponly_dir, "figures", "waveform_comparison.png"))
+            end
+        end
+    end
+end

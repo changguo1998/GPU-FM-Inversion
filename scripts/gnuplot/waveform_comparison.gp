@@ -4,6 +4,10 @@ if (ARGC != 4) {
 }
 
 station_count = int(ARG3)
+if (station_count <= 0) {
+    print "waveform_comparison.gp: station count must be positive"
+    exit error
+}
 station_ids = ARG4
 image_height = 100 + 140 * station_count
 
@@ -15,6 +19,12 @@ s_min = STATS_min
 s_max = STATS_max
 p_duration = p_max - p_min
 s_duration = s_max - s_min
+if (p_duration <= 0) {
+    p_duration = 1.0
+}
+if (s_duration <= 0) {
+    s_duration = 1.0
+}
 
 left_margin = 0.06
 right_margin = 0.995

@@ -13,10 +13,54 @@ length(ARGS) == 4 || error(
 database_path, status_path, result_path, output_dir = ARGS
 mkpath(output_dir)
 
-function best_trial_row(values, best_index, trial_count, channel_count, path)
-    size(values) == (trial_count, channel_count) ||
-        error("unexpected shape for $path: $(size(values))")
-    return values[best_index, :]
+function best_trial_row(
+    status::HDF5.File,
+    path::String,
+    best_index::Int,
+    trial_count::Int,
+    channel_count::Int,
+)
+    haskey(status, path) || error("missing intermediate dataset $path")
+    dset = status[path]
+    ndims(dset) == 2 && size(dset) == (trial_count, channel_count) ||
+        error("unexpected shape for $path: $(size(dset))")
+    return vec(dset[best_index, :])
+end
+
+function intermediate_key(mcfg)::String
+    key = string(mcfg["operator"], mcfg["phase"])
+    ch = String(get(mcfg, "channel", ""))
+    !isempty(ch) && (key *= "_" * ch)
+    return key
+end
+
+function discover_phase_modules(cfg, database::HDF5.File)
+    candidate_names =
+        haskey(cfg, "misfit_modules") ? String.(cfg["misfit_modules"]) : sort(collect(keys(cfg)))
+    found = Dict{String, NamedTuple{(:name, :phase, :key), Tuple{String, String, String}}}()
+    found_is_full = Dict{String, Bool}()
+    for m_name in candidate_names
+        mcfg = get(cfg, m_name, nothing)
+        mcfg isa AbstractDict || continue
+        Int8(get(mcfg, "is_composed", 0)) == 0 || continue
+        String(get(mcfg, "operator", "")) == "Xcorr" || continue
+        phase = String(get(mcfg, "phase", ""))
+        phase in ("P", "S") || continue
+        haskey(database, "/$m_name") || continue
+        is_full = isempty(String(get(mcfg, "channel", "")))
+        if !haskey(found, phase) || (is_full && !found_is_full[phase])
+            found[phase] = (name = m_name, phase = phase, key = intermediate_key(mcfg))
+            found_is_full[phase] = is_full
+        end
+    end
+    isempty(found) && error("no Xcorr P/S module found in database")
+    return found
+end
+
+function empty_placeholder_panel()::Matrix{Float64}
+    panel = fill(NaN, 2, 7)
+    panel[:, 1] = [-1.0, 1.0]
+    return panel
 end
 
 function shift_synthetic(synthetic, lag)
@@ -62,7 +106,9 @@ total, location_indices, frequency_indices, duration_indices = h5open(status_pat
     )
 end
 trial_count = length(total)
+trial_count > 0 || error("status has no trials")
 best_index = argmin(total)
+isfinite(total[best_index]) || error("all trials have non-finite aggregate misfit")
 location_index = location_indices[best_index]
 frequency_index = frequency_indices[best_index]
 duration_index = duration_indices[best_index]
@@ -74,6 +120,7 @@ length(moment_tensor) == 6 || error("solution moment tensor must have six compon
 isapprox(total[best_index], result_misfit; atol = 1e-10, rtol = 1e-10) ||
     error("best status misfit does not match output.h5")
 
+cfg = IO.read_config(database_path)
 component_order = ["Z", "N", "E"]
 station_ids = String[]
 station_dt = Float64[]
@@ -84,14 +131,23 @@ h5open(database_path, "r") do database
     append!(station_ids, String.(read(database["/station/id"])))
     append!(station_dt, Float64.(read(database["/station/dt"])))
     append!(station_begin_time, String.(read(database["/station/begin_time"])))
+    isempty(station_ids) && error("database has no stations")
     frequencies = Float64.(read(database["/paraspace/frequency"]))
     durations = Float64.(read(database["/paraspace/duration"]))
     duration = durations[duration_index]
+    phase_modules = discover_phase_modules(cfg, database)
 
     h5open(status_path, "r") do status
-        for (phase, module_name) in (("P", "XcorrP"), ("S", "XcorrS"))
+        for phase in ("P", "S")
+            if !haskey(phase_modules, phase)
+                for station_index in eachindex(station_ids)
+                    panel_data[(station_index, phase)] = empty_placeholder_panel()
+                end
+                continue
+            end
+            spec = phase_modules[phase]
+            module_name = spec.name
             module_path = "/$module_name"
-            haskey(database, module_path) || error("database has no $module_path group")
             pick_times = String.(read(database["/station/$(phase)_time"]))
             channel_ids = String.(read(database["$module_path/channel_id"]))
             station_indices = Int.(read(database["$module_path/station_idx"]))
@@ -103,36 +159,38 @@ h5open(database_path, "r") do database
             size(saved_observed, 1) == channel_count ||
                 error("unexpected $module_name observation shape: $(size(saved_observed))")
 
-            lag_path = "/intermediates/$module_name/best_lag"
-            cc_path = "/intermediates/$module_name/cc_max"
-            lags = Int.(
-                best_trial_row(
-                    read(status[lag_path]),
-                    best_index,
-                    trial_count,
-                    channel_count,
-                    lag_path,
-                ),
-            )
-            correlations = Float64.(
-                best_trial_row(
-                    read(status[cc_path]),
-                    best_index,
-                    trial_count,
-                    channel_count,
-                    cc_path,
-                ),
-            )
+            lag_path = "/intermediates/$(spec.key)/best_lag"
+            cc_path = "/intermediates/$(spec.key)/cc_max"
+            lags = Int.(best_trial_row(status, lag_path, best_index, trial_count, channel_count))
+            correlations =
+                Float64.(best_trial_row(status, cc_path, best_index, trial_count, channel_count))
 
             trim = Float64.(read(database["/config/$module_name/trim"]))
             band_low_indices = Int.(read(database["/config/$module_name/band_low"]))
             band_high_indices = Int.(read(database["/config/$module_name/band_high"]))
-            filter_order = Int(read(database["/config/$module_name/filter_order"]))
+            filter_order_path = "/config/$module_name/filter_order"
+            filter_order =
+                haskey(database, filter_order_path) ? Int(read(database[filter_order_path])) : 4
             low_frequency = frequencies[band_low_indices[frequency_index]]
             high_frequency = frequencies[band_high_indices[frequency_index]]
             sample_count = size(saved_observed, 2)
+            ref_dt = isempty(station_indices) ? station_dt[1] : station_dt[station_indices[1]]
 
             for station_index in eachindex(station_ids)
+                station_matches = findall(==(station_index), station_indices)
+                if isempty(station_matches)
+                    if sample_count > 0
+                        pre_ref = max(1, round(Int, abs(trim[1]) / high_frequency / ref_dt))
+                        time = ((1:sample_count) .- (pre_ref + 1)) .* ref_dt
+                        panel = fill(NaN, sample_count, 7)
+                        panel[:, 1] = time
+                        panel_data[(station_index, phase)] = panel
+                    else
+                        panel_data[(station_index, phase)] = empty_placeholder_panel()
+                    end
+                    continue
+                end
+
                 dt = station_dt[station_index]
                 pre_samples = max(1, round(Int, abs(trim[1]) / high_frequency / dt))
                 post_samples = max(1, round(Int, abs(trim[2]) / high_frequency / dt))
@@ -200,7 +258,8 @@ h5open(database_path, "r") do database
                     window = (arrival_sample - pre_samples):(arrival_sample + post_samples)
                     inversion_aligned = shift_synthetic(synthetic_full[window], lags[channel])
                     recovered_cc = correlation(obs, inversion_aligned)
-                    isapprox(recovered_cc, correlations[channel]; atol = 1e-10, rtol = 1e-10) ||
+                    # Allow FP32 forward rounding (<=1e-5) while still catching 1-sample shifts.
+                    isapprox(recovered_cc, correlations[channel]; atol = 1e-4, rtol = 1e-4) ||
                         error(
                             "$module_name $channel_id alignment mismatch: " *
                             "stored=$(correlations[channel]), recovered=$recovered_cc",

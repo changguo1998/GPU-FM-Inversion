@@ -20,7 +20,8 @@ min_y = station_min_y < event_y ? station_min_y : event_y
 max_y = station_max_y > event_y ? station_max_y : event_y
 x_extent = max_x - min_x
 y_extent = max_y - min_y
-outer_radius = 0.035 * (x_extent > y_extent ? x_extent : y_extent)
+extent = x_extent > y_extent ? x_extent : y_extent
+outer_radius = 0.035 * (extent > 0 ? extent : 1.0)
 inner_radius = outer_radius * 0.381966
 
 set terminal pngcairo size 1200,900 enhanced font "DejaVu Sans,12"
