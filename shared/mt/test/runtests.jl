@@ -134,4 +134,82 @@ end
     @test_throws ArgumentError sdr_to_mt(30.0, 60.0, 90.0, 0.0, Inf)
 end
 
+@testset "Scalar moment, Mw conversion, and magnitude estimation" begin
+    @test MAGNITUDE_METHODS == ("rms_median", "rms_mean", "lsq_median", "lsq_global")
+
+    # Silver & Jordan (1982): unit DC/ISO/CLVD tensors have scalar moment 1.0.
+    @test scalar_moment(sdr_to_mt(0.0, 90.0, 0.0)) ≈ 1.0 atol = 1e-12
+    @test scalar_moment(sdr_to_mt(30.0, 60.0, 90.0, 0.2, -0.3)) ≈ 1.0 atol = 1e-12
+    @test scalar_moment(sdr_to_mt(30.0, 60.0, 90.0) .* 1.0e15) ≈ 1.0e15 rtol = 1e-12
+    @test_throws ArgumentError scalar_moment([1.0, 2.0, 3.0])
+
+    # Hanks & Kanamori (1979): Mw = 6.0 <-> 10^18.1 N·m.
+    @test mw_to_moment(6.0) ≈ 10.0^18.1 rtol = 1e-12
+    @test moment_to_mw(10.0^18.1) ≈ 6.0 atol = 1e-12
+    for mw in (-1.0, 0.0, 3.2, 4.5, 6.8, 9.0)
+        @test moment_to_mw(mw_to_moment(mw)) ≈ mw atol = 1e-12
+    end
+    @test_throws ArgumentError moment_to_mw(0.0)
+    @test_throws ArgumentError moment_to_mw(-1.0)
+    @test_throws ArgumentError moment_to_mw(NaN)
+    @test_throws ArgumentError mw_to_moment(Inf)
+
+    # Method normalization.
+    @test normalize_magnitude_method("  RMS_Median ") == "rms_median"
+    @test normalize_magnitude_method(:LSQ_Global) == "lsq_global"
+    @test_throws ArgumentError normalize_magnitude_method("bogus")
+
+    # Exact recovery across all 4 methods with gf_moment scaling.
+    ref = 1.0e13
+    scale = 10.0^2.5
+    syn_e = [1.0, 4.0, 9.0, 16.0]
+    obs_e = syn_e .* scale^2
+    dot_os = syn_e .* scale
+    expected_m0 = ref * scale
+    expected_mw = moment_to_mw(expected_m0)
+    for m in MAGNITUDE_METHODS
+        res = estimate_magnitude(obs_e, syn_e, dot_os; method = m, gf_moment = ref)
+        @test res.method == m
+        @test res.n_used == 4
+        @test res.scalar_moment ≈ expected_m0 rtol = 1e-12
+        @test res.magnitude ≈ expected_mw atol = 1e-12
+        @test res.magnitude_std ≈ 0.0 atol = 1e-12
+    end
+
+    # Outlier resistance: rms_median ignores a huge near-nodal amplitude ratio while rms_mean shifts.
+    syn_out = [1.0, 1.0, 1.0, 1.0, 1.0]
+    obs_out = [4.0, 4.0, 4.0, 4.0, 4.0 * 100.0^2]
+    dot_out = [2.0, 2.0, 2.0, 2.0, 2.0 * 100.0]
+    r_med = estimate_magnitude(obs_out, syn_out, dot_out; method = "rms_median")
+    r_mean = estimate_magnitude(obs_out, syn_out, dot_out; method = "rms_mean")
+    @test r_med.scalar_moment ≈ 2.0 rtol = 1e-12
+    @test r_mean.scalar_moment > 4.0
+    @test r_med.magnitude_std > 0.0
+
+    # Negative-CC filtering in lsq_median vs cancellation in lsq_global.
+    syn_neg = [1.0, 2.0, 4.0]
+    obs_neg = [4.0, 8.0, 16.0]
+    dot_neg = [2.0, -4.0, 12.0]
+    r_lmed = estimate_magnitude(obs_neg, syn_neg, dot_neg; method = "lsq_median")
+    @test r_lmed.n_used == 2
+    @test r_lmed.scalar_moment ≈ sqrt(2.0 * 3.0) rtol = 1e-12
+    r_lglob = estimate_magnitude(obs_neg, syn_neg, dot_neg; method = "lsq_global")
+    @test r_lglob.n_used == 3
+    @test r_lglob.scalar_moment ≈ (2.0 - 4.0 + 12.0) / (1.0 + 2.0 + 4.0) rtol = 1e-12
+
+    # All-invalid / non-positive entries return NaN cleanly.
+    r_empty = estimate_magnitude([0.0, NaN], [1.0, 1.0], [0.0, 0.0]; method = "rms_median")
+    @test isnan(r_empty.scalar_moment) && isnan(r_empty.magnitude) && isnan(r_empty.magnitude_std)
+    @test r_empty.n_used == 0
+    r_neg_glob = estimate_magnitude([1.0], [1.0], [-1.0]; method = "lsq_global")
+    @test isnan(r_neg_glob.scalar_moment) && isnan(r_neg_glob.magnitude) && r_neg_glob.n_used == 1
+    r_neg_med = estimate_magnitude([1.0], [1.0], [-1.0]; method = "lsq_median")
+    @test isnan(r_neg_med.scalar_moment) && isnan(r_neg_med.magnitude) && r_neg_med.n_used == 0
+
+    # Argument validation.
+    @test_throws ArgumentError estimate_magnitude([1.0], [1.0, 2.0], [1.0])
+    @test_throws ArgumentError estimate_magnitude([1.0], [1.0], [1.0]; gf_moment = 0.0)
+    @test_throws ArgumentError estimate_magnitude([1.0], [1.0], [1.0]; method = "invalid")
+end
+
 println("All tests passed!")

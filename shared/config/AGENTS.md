@@ -22,6 +22,10 @@ Used by: `input.jl` (via `include(config_jl)` which defines the functions).
 | `mt_grid()` | `NamedTuple` | `(strike, dip, rake, iso, clvd)` 候选网格；默认 5° 纯 DC（允许部分覆盖） |
 | `resolve_mt_grid(grid)` | `NamedTuple` | 校验并补齐 `mt_grid()`，返回各轴 `Vector{Float64}` |
 | `durations()` | `Vector{Float64}` | Gaussian STF σ candidates in seconds, e.g. `[0.1, 0.2, 0.3]` |
+| `gf_moment()` | `Float64` | Optional GF reference scalar moment (N·m), default `1.0` |
+| `resolve_gf_moment(val)` | `Float64` | Validate finite positive `gf_moment()` |
+| `magnitude_method()` | `String` | Optional default estimator in `MAGNITUDE_METHODS`, default `"rms_median"` |
+| `resolve_magnitude_method(val)` | `String` | Normalize and validate `magnitude_method()` |
 | `phase_fields()` | `Dict{String, Symbol}` | `Dict("P" => :P_time, "S" => :S_time)` |
 | `polarity_fields()` | `Dict{String, Symbol}` | `Dict("P" => :P_polarity)` |
 

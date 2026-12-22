@@ -25,10 +25,11 @@ automatically after `output.jl`.
 
 - Summary: iteration/trial counts and convergence reason.
 - Best-fit solution: SDR, ISO/CLVD, latitude/longitude/depth/location_idx,
-  derived origin time and shift, duration, frequency/duration indices, and
-  moment tensor in NED order (`[Mxx, Myy, Mzz, Mxy, Mxz, Myz]`).
-- Uncertainty: available SDR/ISO/CLVD/location/origin-time statistics and
-  frequency test curve.
+  derived magnitude (Mw), scalar moment M0 (N·m), magnitude method, origin time
+  and shift, duration, frequency/duration indices, and moment tensor in NED
+  order (`[Mxx, Myy, Mzz, Mxy, Mxz, Myz]`).
+- Uncertainty: available SDR/ISO/CLVD/location/magnitude/origin-time statistics
+  and frequency test curve.
 - Phase quality: cross-correlation, signed time shift (s), and per-module misfit
   by phase.
 - Station summary: phase count, mean cross-correlation, raw per-module misfit,

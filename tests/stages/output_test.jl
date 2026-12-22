@@ -13,7 +13,7 @@ using HDF5
 using Statistics
 using TOML
 
-using IO, Search
+using IO, MT, Search
 
 include("test_util.jl")
 
@@ -122,6 +122,14 @@ include("test_util.jl")
                     mt = read(s["moment_tensor"])
                     @test length(mt) == 6
                     @test all(isfinite, mt)
+                    @test MT.scalar_moment(mt) ≈ 1.0 atol = 1e-12
+                    @test haskey(s, "scalar_moment") &&
+                          isfinite(read(s["scalar_moment"])) &&
+                          read(s["scalar_moment"]) > 0.0
+                    @test haskey(s, "magnitude")
+                    @test read(s["magnitude"]) ≈ MT.moment_to_mw(read(s["scalar_moment"])) atol =
+                        1e-12
+                    @test String(read(s["magnitude_method"])) == "rms_median"
                 end
 
                 @testset "/uncertainty" begin
@@ -131,6 +139,7 @@ include("test_util.jl")
                     @test haskey(u, "latitude_range") && length(read(u["latitude_range"])) == 2
                     @test haskey(u, "longitude_range") && length(read(u["longitude_range"])) == 2
                     @test haskey(u, "depth_range") && length(read(u["depth_range"])) == 2
+                    @test haskey(u, "magnitude_std") && isfinite(read(u["magnitude_std"]))
                     @test haskey(u, "origin_time_std") && isfinite(read(u["origin_time_std"]))
                     @test all(v -> isfinite(v), read(u["strike_std"]))
                 end
@@ -196,6 +205,12 @@ include("test_util.jl")
             @test parsed["solution"]["latitude"] ≈ _LAT[_TLOC[best_idx]]
             @test parsed["solution"]["longitude"] ≈ _LON[_TLOC[best_idx]]
             @test parsed["solution"]["origin_time_shift"] ≈ mean(expected_shifts) atol = 1e-12
+            @test parsed["solution"]["magnitude_method"] == "rms_median"
+            @test isfinite(parsed["solution"]["scalar_moment"]) &&
+                  parsed["solution"]["scalar_moment"] > 0.0
+            @test parsed["solution"]["magnitude"] ≈
+                  MT.moment_to_mw(parsed["solution"]["scalar_moment"]) atol = 1e-12
+            @test isfinite(parsed["uncertainty"]["magnitude_std"])
             @test parsed["per_phase"]["phase_id"] == _CH
             @test parsed["per_phase"]["time_shift"] ≈ expected_shifts atol = 1e-12
             @test parsed["per_phase"]["misfit_modules"] ==
@@ -358,6 +373,93 @@ include("test_util.jl")
                 env = Dict("DATA_DIR" => sub_nf),
             )
             @test !r_nf.ok
+        end
+
+        @testset "magnitude methods, precedence, gf_moment scaling, and legacy DB fallback" begin
+            base_m0, base_mw = h5open(joinpath(dir, "output.h5"), "r") do f
+                (read(f["/solution/scalar_moment"]), read(f["/solution/magnitude"]))
+            end
+
+            # All 4 methods via CLI flag.
+            for m in MT.MAGNITUDE_METHODS
+                sub_mm, _, _ = _clone_data_dir("case_mm_$m")
+                r_mm = run_stage_script(
+                    joinpath("scripts", "output.jl"),
+                    ["--magnitude-method", m];
+                    env = Dict("DATA_DIR" => sub_mm),
+                )
+                @test r_mm.ok
+                h5open(joinpath(sub_mm, "output.h5"), "r") do f
+                    @test String(read(f["/solution/magnitude_method"])) == m
+                    @test isfinite(read(f["/solution/scalar_moment"]))
+                    @test isfinite(read(f["/solution/magnitude"]))
+                end
+            end
+
+            # Precedence: CLI > ENV > DB, plus --gf-moment scaling.
+            sub_p, db_p, _ = _clone_data_dir("case_prec")
+            _replace_dset!(db_p, "/config/magnitude_method", "rms_mean")
+            _replace_dset!(db_p, "/config/gf_moment", 1.0e10)
+
+            r_db = run_stage_script(
+                joinpath("scripts", "output.jl"),
+                String[];
+                env = Dict("DATA_DIR" => sub_p),
+            )
+            @test r_db.ok
+            h5open(joinpath(sub_p, "output.h5"), "r") do f
+                @test String(read(f["/solution/magnitude_method"])) == "rms_mean"
+                @test read(f["/solution/scalar_moment"]) > base_m0 * 1.0e9
+            end
+
+            r_env = run_stage_script(
+                joinpath("scripts", "output.jl"),
+                String[];
+                env = Dict("DATA_DIR" => sub_p, "FM_MAGNITUDE_METHOD" => "lsq_median"),
+            )
+            @test r_env.ok
+            h5open(joinpath(sub_p, "output.h5"), "r") do f
+                @test String(read(f["/solution/magnitude_method"])) == "lsq_median"
+            end
+
+            gf_scale = 1.0e13
+            r_cli = run_stage_script(
+                joinpath("scripts", "output.jl"),
+                ["--magnitude-method", "rms_median", "--gf-moment", string(gf_scale)];
+                env = Dict("DATA_DIR" => sub_p, "FM_MAGNITUDE_METHOD" => "lsq_global"),
+            )
+            @test r_cli.ok
+            h5open(joinpath(sub_p, "output.h5"), "r") do f
+                @test String(read(f["/solution/magnitude_method"])) == "rms_median"
+                @test read(f["/solution/scalar_moment"]) ≈ base_m0 * gf_scale rtol = 1e-12
+                @test read(f["/solution/magnitude"]) ≈ base_mw + (2.0 / 3.0) * log10(gf_scale) atol =
+                    1e-12
+            end
+
+            # Legacy DB without /config/gf_moment or /config/magnitude_method falls back cleanly.
+            sub_leg, db_leg, _ = _clone_data_dir("case_legacy_mag")
+            h5open(db_leg, "r+") do f
+                delete_object(f, "/config/gf_moment")
+                delete_object(f, "/config/magnitude_method")
+            end
+            r_leg = run_stage_script(
+                joinpath("scripts", "output.jl"),
+                String[];
+                env = Dict("DATA_DIR" => sub_leg),
+            )
+            @test r_leg.ok
+            h5open(joinpath(sub_leg, "output.h5"), "r") do f
+                @test String(read(f["/solution/magnitude_method"])) == "rms_median"
+                @test read(f["/solution/scalar_moment"]) ≈ base_m0 rtol = 1e-12
+            end
+
+            # Invalid method fails cleanly.
+            r_bad = run_stage_script(
+                joinpath("scripts", "output.jl"),
+                ["--magnitude-method", "no_such_method"];
+                env = Dict("DATA_DIR" => sub_leg),
+            )
+            @test !r_bad.ok
         end
     end
 end

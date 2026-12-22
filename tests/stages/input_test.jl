@@ -144,6 +144,8 @@ include("test_util.jl")
 
                 @testset "/config" begin
                     cf = f["/config"]
+                    @test read(cf["gf_moment"]) == 1.0
+                    @test String(read(cf["magnitude_method"])) == "rms_median"
                     @test String.(read(cf["misfit_modules"])) ==
                           ["XcorrP", "XcorrS", "LagP", "LagS", "Psr", "PolarityP"]
                     for (name, phase, output) in (
@@ -297,6 +299,24 @@ end
             @test read(st["rake_indices"]) == collect(1:3)
             @test read(st["iso_indices"]) == [1, 2]
             @test read(st["clvd_indices"]) == [1, 2]
+        end
+    end
+end
+
+@testset "input stage custom magnitude config" begin
+    mktempdir() do dir
+        make_synthetic(dir; nsta = 3)
+        config = write_test_config(dir)
+        cfg = read(config, String)
+        cfg *= "\nConfig.gf_moment() = 1.0e13\nConfig.magnitude_method() = \"lsq_global\"\n"
+        write(config, cfg)
+
+        r = run_stage_script(joinpath("scripts", "input.jl"), [config])
+        @test r.ok
+        h5open(joinpath(dir, "database.h5"), "r") do f
+            cf = f["/config"]
+            @test read(cf["gf_moment"]) == 1.0e13
+            @test String(read(cf["magnitude_method"])) == "lsq_global"
         end
     end
 end

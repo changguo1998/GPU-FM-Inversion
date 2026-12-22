@@ -16,6 +16,7 @@ import Misfit
 
 export misfit_modules, minimum_stations, phase_type
 export freq_bands, depths, locations, mt_grid, resolve_mt_grid, durations
+export MAGNITUDE_METHODS, gf_moment, resolve_gf_moment, magnitude_method, resolve_magnitude_method
 export use_misfit!, phase_fields, polarity_fields
 export operator_module, output_field, bases_of, is_composed, channel_of, primitive_requirements
 export @objective, compile_objectives!, objective, objective!, objectives
@@ -496,6 +497,51 @@ Return Gaussian STF duration candidates as σ in seconds, e.g. `[0.1, 0.2, 0.3]`
 """
 function durations()::Vector{Float64}
     throw(ConfigError("durations", "-> Vector{Float64}  (e.g. return [0.1, 0.2, 0.3])"))
+end
+
+const MAGNITUDE_METHODS = ("rms_median", "rms_mean", "lsq_median", "lsq_global")
+
+"""
+    gf_moment() -> Float64
+
+Optional reference scalar moment (N·m) of unit-norm Green's functions used for
+post-inversion M0/Mw estimation. Defaults to `1.0` (SI); e.g. `1.0e13` for FK `10^20 dyn·cm`.
+"""
+gf_moment()::Float64 = 1.0
+
+"""
+    resolve_gf_moment(val = gf_moment()) -> Float64
+
+Validate that `val` is a finite positive real scalar moment (N·m) and return it as `Float64`.
+"""
+function resolve_gf_moment(val = gf_moment())::Float64
+    val isa Real || throw(ArgumentError("gf_moment() must return a real number"))
+    out = Float64(val)
+    (isfinite(out) && out > 0.0) ||
+        throw(ArgumentError("gf_moment() must be finite and positive, got $val"))
+    return out
+end
+
+"""
+    magnitude_method() -> String
+
+Optional default magnitude estimator used by `output.jl`.
+Supported values: `"rms_median"`, `"rms_mean"`, `"lsq_median"`, `"lsq_global"`.
+"""
+magnitude_method()::String = "rms_median"
+
+"""
+    resolve_magnitude_method(val = magnitude_method()) -> String
+
+Normalize and validate `val` against `MAGNITUDE_METHODS`.
+"""
+function resolve_magnitude_method(val = magnitude_method())::String
+    (val isa AbstractString || val isa Symbol) ||
+        throw(ArgumentError("magnitude_method() must return a String or Symbol"))
+    m = lowercase(strip(string(val)))
+    m in MAGNITUDE_METHODS ||
+        throw(ArgumentError("unknown magnitude_method '$val'; expected one of $MAGNITUDE_METHODS"))
+    return m
 end
 
 """

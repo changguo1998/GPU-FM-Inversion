@@ -83,6 +83,8 @@ may contain integer references such as `band_low` and `band_high`.
 | Dataset | Type | Shape | Description |
 |------------------|--------|---------------|----------------------------------------------------------------|
 | `misfit_modules` | String | `[N_modules]` | Active objectives (baseline: XcorrP/S, LagP/S, Psr, PolarityP) |
+| `gf_moment` | Float64 | scalar | Reference scalar moment M_ref (N·m) for unit-norm GFs (default `1.0`) |
+| `magnitude_method` | String | scalar | Magnitude estimator (`"rms_median"`/`"rms_mean"`/`"lsq_median"`/`"lsq_global"`) |
 Per-module settings in sub-groups, named after each module instance as listed
 in `misfit_modules`. Present only when the module is active:
 
@@ -343,6 +345,9 @@ ______________________________________________________________________
 | `longitude` | Float64 | scalar | Best-fit longitude (deg) |
 | `depth` | Float64 | scalar | Best-fit depth (km) |
 | `location_idx` | Float64 | scalar | Best-fit 1-based index into `/paraspace/{latitude,longitude,depth}` |
+| `scalar_moment` | Float64 | scalar | Estimated scalar seismic moment M0 (N·m) at best trial |
+| `magnitude` | Float64 | scalar | Estimated moment magnitude Mw (Hanks & Kanamori 1979) |
+| `magnitude_method` | String | scalar | Estimator used (`rms_median`/`rms_mean`/`lsq_median`/`lsq_global`) |
 | `origin_time` | String | scalar | Derived origin time ISO 8601 (`event.origintime + origin_time_shift`) |
 | `origin_time_shift` | Float64 | scalar | Derived mean signed phase shift (s) at best trial |
 | `duration` | Float64 | scalar | Best-fit Gaussian STF σ (s) |
@@ -362,6 +367,7 @@ ______________________________________________________________________
 | `latitude_range` | Float64 | `[2]` | Latitude bounds [min, max] |
 | `longitude_range` | Float64 | `[2]` | Longitude bounds [min, max] |
 | `depth_range` | Float64 | `[2]` | Depth bounds [min, max] |
+| `magnitude_std` | Float64 | scalar | Sample std of per-phase Mw estimates at best trial |
 | `origin_time_std` | Float64 | scalar | Std of signed phase shifts at best trial (s) |
 | `freq_test_misfit_curve` | Float64 | `[N_bands, N_freq_test_mechs]` | Misfit vs frequency |
 

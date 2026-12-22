@@ -43,6 +43,14 @@ function sdr_to_mt(strike::Float64, dip::Float64, rake::Float64)::Vector{Float64
 # Returns 6-element vector. Batch version:
 function sdr_to_mt_batch(strikes::Vector{Float64}, dips::Vector{Float64}, rakes::Vector{Float64})::Matrix{Float64}
 # shape: [6, N_trials]
+
+# Post-inversion scalar moment (N·m) and moment magnitude (Mw):
+scalar_moment(mt) -> Float64                 # Silver & Jordan (1982)
+moment_to_mw(m0) -> Float64                  # Hanks & Kanamori (1979)
+mw_to_moment(mw) -> Float64                  # inverse Hanks & Kanamori (1979)
+normalize_magnitude_method(method) -> String
+estimate_magnitude(obs_energy, syn_energy, dot_obs_syn; method="rms_median", gf_moment=1.0)
+# methods: "rms_median", "rms_mean", "lsq_median", "lsq_global"
 ```
 
 **C++ (header only, shared):**

@@ -11,6 +11,7 @@ Runs once at the start of the pipeline (before the main loop). Reads `config.jl`
    └─ include(config.jl) → Config.@objective 注册目标函数
    └─ Config.compile_objectives!() → XCorr/Lag 基础实例 + 通用 Expression 目标
    └─ Config.misfit_modules() (auto), freq_bands(), locations() (or depths()), mt_grid(), durations()
+   └─ Optional Config.gf_moment() (default 1.0 N·m), Config.magnitude_method() (default "rms_median")
    └─ Config.phase_fields()/polarity_fields() 定义震相→字段映射
    └─ 插件可声明 phase_type="P"/"S", 通过 Config.phase_type() 查询
 
@@ -44,7 +45,7 @@ Runs once at the start of the pipeline (before the main loop). Reads `config.jl`
    ├─ paraspace: strike/dip/rake 展开, iso, clvd, latitude/longitude/depth, frequency, duration
    ├─ 频带选择由各模块 band_low()/band_high() (/config 内索引) 完成
    ├─ event_dict: 坐标/震级/发震时刻
-   └─ db_config: misfit_modules, n_bands,
+   └─ db_config: misfit_modules, gf_moment, magnitude_method,
                   {ModuleName}/{params}  ← 按模块名分组的配置, 不含任何索引
 
 8. 写入 database.h5
@@ -91,7 +92,7 @@ Runs once at the start of the pipeline (before the main loop). Reads `config.jl`
 | 位置 | 存什么 | 示例 |
 |--------------|--------------------------------------------------------|--------------------------------------------------------------------------------|
 | `/paraspace` | 展开的浮点值 (`Float64[N]`) | `strike[72]`, `dip[19]`, `rake[37]`, `iso[2]`, `clvd[2]`, `latitude[4]`, `longitude[4]`, `depth[4]`, `frequency[2]`, `duration[3]` |
-| `/config` | 算法参数和元数据，可含模块参数引用，不含物理浮点参数值 | `misfit_modules`, `{ModuleName}/trim`, `max_lag_periods`, `band_low/high` |
+| `/config` | 算法参数和元数据，可含模块参数引用，不含物理浮点参数值 | `misfit_modules`, `gf_moment`, `magnitude_method`, `{ModuleName}/trim`, `max_lag_periods`, `band_low/high` |
 | `/strategy` | 整数索引 (`Int32[N]`) 指向 `/paraspace` | `strike_indices`, `dip_indices`, `rake_indices`, `iso_indices`, `clvd_indices`, `location_indices`, `freq_indices`, `duration_indices`, `iteration` |
 
 关于频率：`Config.freq_bands()` 返回 `[(low, high), ...]`，input.jl 提取所有唯一边界、排序后写入 `/paraspace/frequency`。Freq-dependent 模块（XCorr/Psr）通过 `band_low()`/`band_high()` 指向该数组；`/strategy` 保存 `freq_indices`（1..N_bands）作为迭代搜索范围。

@@ -53,6 +53,7 @@ _iso = DEFAULT_ISO
 _clvd = DEFAULT_CLVD
 _origin_shift = DEFAULT_ORIGIN_SHIFT
 _stf_sigma = DEFAULT_STF_SIGMA
+_moment_scale = nothing
 
 let
     local i = 1
@@ -70,6 +71,7 @@ let
     local clvd = _clvd
     local oshift = _origin_shift
     local ssig = _stf_sigma
+    local mscale = _moment_scale
     while i <= length(ARGS)
         if ARGS[i] == "--nsta"
             ns = parse(Int, ARGS[i + 1])
@@ -110,6 +112,9 @@ let
         elseif ARGS[i] == "--stf-sigma"
             ssig = parse(Float64, ARGS[i + 1])
             i += 2
+        elseif ARGS[i] == "--moment-scale"
+            mscale = parse(Float64, ARGS[i + 1])
+            i += 2
         elseif startswith(ARGS[i], "--")
             error("Unknown flag: $(ARGS[i])")
         else
@@ -131,6 +136,7 @@ let
     global _clvd = clvd
     global _origin_shift = oshift
     global _stf_sigma = ssig
+    global _moment_scale = mscale
 end
 
 outdir = _outdir
@@ -147,6 +153,7 @@ iso = _iso
 clvd = _clvd
 origin_shift = _origin_shift
 stf_sigma = _stf_sigma
+moment_scale = _moment_scale
 
 mkpath(outdir)
 
@@ -202,9 +209,15 @@ function sdr_to_mt(s, d, r, iso = 0.0, clvd = 0.0)
 end
 
 mt_true = sdr_to_mt(strike, dip, rake, iso, clvd)
-norm_mt = sqrt(sum(mt_true .^ 2))
-if norm_mt > 1e-12
-    mt_true ./= norm_mt
+if moment_scale === nothing
+    norm_mt = sqrt(sum(mt_true .^ 2))
+    if norm_mt > 1e-12
+        mt_true ./= norm_mt
+    end
+else
+    (isfinite(moment_scale) && moment_scale > 0.0) ||
+        error("--moment-scale must be finite and positive, got $moment_scale")
+    mt_true .*= moment_scale
 end
 
 # 2. Two-layer velocity model

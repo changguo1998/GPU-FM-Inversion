@@ -7,6 +7,22 @@ using Test
     @test isdefined(Config, :durations)
     @test_throws Config.ConfigError Config.durations()
 
+    @test Config.MAGNITUDE_METHODS == ("rms_median", "rms_mean", "lsq_median", "lsq_global")
+    @test Config.gf_moment() == 1.0
+    @test Config.resolve_gf_moment() == 1.0
+    @test Config.resolve_gf_moment(1.0e13) == 1.0e13
+    @test_throws ArgumentError Config.resolve_gf_moment(0.0)
+    @test_throws ArgumentError Config.resolve_gf_moment(-1.0)
+    @test_throws ArgumentError Config.resolve_gf_moment(NaN)
+    @test_throws ArgumentError Config.resolve_gf_moment("1e13")
+
+    @test Config.magnitude_method() == "rms_median"
+    @test Config.resolve_magnitude_method() == "rms_median"
+    @test Config.resolve_magnitude_method("  LSQ_GLOBAL ") == "lsq_global"
+    @test Config.resolve_magnitude_method(:lsq_median) == "lsq_median"
+    @test_throws ArgumentError Config.resolve_magnitude_method("unknown")
+    @test_throws ArgumentError Config.resolve_magnitude_method(123)
+
     default_mt = Config.resolve_mt_grid()
     @test default_mt.strike == collect(0.0:5.0:355.0)
     @test default_mt.dip == collect(0.0:5.0:90.0)

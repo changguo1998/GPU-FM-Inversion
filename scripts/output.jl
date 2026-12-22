@@ -11,7 +11,7 @@
 #   - /summary/convergence_reason is fixed to "single iteration".
 #
 # Usage:
-#   DATA_DIR=<dir> julia scripts/output.jl
+#   DATA_DIR=<dir> julia scripts/output.jl [--magnitude-method <m>] [--gf-moment <N·m>]
 
 using Dates
 using HDF5
@@ -57,6 +57,30 @@ function module_phase_types(cfg, module_name::String)::Vector{String}
     return unique(phases)
 end
 
+function parse_output_args(args::Vector{String})
+    cli_method = nothing
+    cli_gf_moment = nothing
+    i = 1
+    while i <= length(args)
+        flag = args[i]
+        if flag == "--magnitude-method"
+            i < length(args) || error("output: missing value for --magnitude-method")
+            cli_method = args[i + 1]
+            i += 2
+        elseif flag == "--gf-moment"
+            i < length(args) || error("output: missing value for --gf-moment")
+            parsed = tryparse(Float64, args[i + 1])
+            parsed === nothing && error("output: invalid --gf-moment value '$(args[i + 1])'")
+            cli_gf_moment = parsed
+            i += 2
+        else
+            error("output: unknown argument '$flag'")
+        end
+    end
+    return (magnitude_method = cli_method, gf_moment = cli_gf_moment)
+end
+
+cli = parse_output_args(ARGS)
 data_dir = ENV["DATA_DIR"]
 StageLog.setup_logger!("output", joinpath(data_dir, "output.log"))
 t_start = time_ns()
@@ -72,6 +96,34 @@ status_path, iter_n = IO.find_latest_status(status_dir)
 # === 1. Read database metadata and best-trial slices (hyperslab, reused handles) ===
 trials = IO.read_trials(status_path)
 cfg = IO.read_config(db_path)
+
+env_method = strip(get(ENV, "FM_MAGNITUDE_METHOD", ""))
+raw_method = if cli.magnitude_method !== nothing
+    cli.magnitude_method
+elseif !isempty(env_method)
+    env_method
+elseif haskey(cfg, "magnitude_method")
+    cfg["magnitude_method"]
+else
+    "rms_median"
+end
+magnitude_method = MT.normalize_magnitude_method(raw_method)
+
+env_gf_moment = strip(get(ENV, "FM_GF_MOMENT", ""))
+raw_gf_moment = if cli.gf_moment !== nothing
+    cli.gf_moment
+elseif !isempty(env_gf_moment)
+    parsed = tryparse(Float64, env_gf_moment)
+    parsed === nothing && error("output: invalid FM_GF_MOMENT value '$env_gf_moment'")
+    parsed
+elseif haskey(cfg, "gf_moment")
+    Float64(cfg["gf_moment"])
+else
+    1.0
+end
+(isfinite(raw_gf_moment) && raw_gf_moment > 0.0) ||
+    error("output: gf_moment must be finite and positive, got $raw_gf_moment")
+gf_moment = Float64(raw_gf_moment)
 event = IO.read_event(db_path)
 stations = IO.read_stations(db_path)
 uniq_stations = [s.id for s in stations]
@@ -102,6 +154,16 @@ snapshot = h5open(db_path, "r") do db_h5
         best_idx = argmin(total)
         isfinite(total[best_idx]) ||
             error("output: all trials have non-finite aggregate misfit")
+        best_loc_idx = Int(trials.location_idx[best_idx])
+        best_freq_idx = Int(trials.freq_idx[best_idx])
+        best_dur_idx = Int(trials.duration_idx[best_idx])
+        best_mt = MT.sdr_to_mt(
+            paraspace_strike[trials.strike_idx[best_idx]],
+            paraspace_dip[trials.dip_idx[best_idx]],
+            paraspace_rake[trials.rake_idx[best_idx]],
+            paraspace_iso[trials.iso_idx[best_idx]],
+            paraspace_clvd[trials.clvd_idx[best_idx]],
+        )
 
         haskey(status_h5, "/misfits") || error("output: missing /misfits")
         misfits_grp = status_h5["/misfits"]
@@ -153,8 +215,16 @@ snapshot = h5open(db_path, "r") do db_h5
         xcorr_data = Dict{
             String,
             NamedTuple{
-                (:chs, :sta_idxs, :cc_row, :lag_row),
-                Tuple{Vector{String}, Vector{Int}, Vector{Float64}, Vector{Float64}},
+                (:chs, :sta_idxs, :cc_row, :lag_row, :obs_energy, :syn_energy, :dot_obs_syn),
+                Tuple{
+                    Vector{String},
+                    Vector{Int},
+                    Vector{Float64},
+                    Vector{Float64},
+                    Vector{Float64},
+                    Vector{Float64},
+                    Vector{Float64},
+                },
             },
         }()
         for base in xcorr_bases
@@ -162,8 +232,61 @@ snapshot = h5open(db_path, "r") do db_h5
             sta_idxs = Int.(read(db_h5["/$(base.name)/station_idx"]))
             cc_row = read_intermediate_row(status_h5, base.key, "cc_max", best_idx)
             lag_row = read_intermediate_row(status_h5, base.key, "best_lag", best_idx)
-            xcorr_data[base.name] =
-                (chs = chs, sta_idxs = sta_idxs, cc_row = cc_row, lag_row = lag_row)
+            n_entries = length(chs)
+            obs_e = fill(NaN, n_entries)
+            syn_e = fill(NaN, n_entries)
+            dot_os = fill(NaN, n_entries)
+
+            obs_path = "/$(base.name)/obs/$best_freq_idx/obs"
+            gf_path = "/$(base.name)/gf/$best_loc_idx/$best_freq_idx/$best_dur_idx/gf"
+            if haskey(db_h5, obs_path) && haskey(db_h5, gf_path)
+                obs_mat = Float64.(read(db_h5[obs_path]))
+                gf_arr = Float64.(read(db_h5[gf_path]))
+                ndims(obs_mat) == 2 && size(obs_mat, 1) == n_entries ||
+                    error("output: unexpected shape for $obs_path: $(size(obs_mat))")
+                n_samples = size(obs_mat, 2)
+                ndims(gf_arr) == 3 && size(gf_arr) == (n_entries, 6, n_samples) ||
+                    error("output: unexpected shape for $gf_path: $(size(gf_arr))")
+                syn_trace = Vector{Float64}(undef, n_samples)
+                for i in 1:n_entries
+                    isfinite(lag_row[i]) || continue
+                    lag = round(Int, lag_row[i])
+                    # Match forward/src/data_cache.cpp lag convention: obs[t + lag] pairs with syn[t].
+                    syn_start = lag < 0 ? 1 - lag : 1
+                    syn_end = lag > 0 ? n_samples - lag : n_samples
+                    syn_start <= syn_end || continue
+                    for t in syn_start:syn_end
+                        s = 0.0
+                        for c in 1:6
+                            s += gf_arr[i, c, t] * best_mt[c]
+                        end
+                        syn_trace[t] = s
+                    end
+                    oe = 0.0
+                    se = 0.0
+                    dt_os = 0.0
+                    for t in syn_start:syn_end
+                        o = obs_mat[i, t + lag]
+                        g = syn_trace[t]
+                        oe += o * o
+                        se += g * g
+                        dt_os += o * g
+                    end
+                    obs_e[i] = oe
+                    syn_e[i] = se
+                    dot_os[i] = dt_os
+                end
+            end
+
+            xcorr_data[base.name] = (
+                chs = chs,
+                sta_idxs = sta_idxs,
+                cc_row = cc_row,
+                lag_row = lag_row,
+                obs_energy = obs_e,
+                syn_energy = syn_e,
+                dot_obs_syn = dot_os,
+            )
         end
 
         st_tot_dset = status_h5["/aggregate/station/total"]
@@ -298,9 +421,12 @@ for (ri, m) in enumerate(modules)
     end
 end
 
-# Cross-correlation and signed time shift at best_idx.
+# Cross-correlation, signed time shift, and lag-aligned energies at best_idx.
 cross_corr = fill(NaN, n_phases)
 time_shift = fill(NaN, n_phases)
+obs_energy_phase = fill(NaN, n_phases)
+syn_energy_phase = fill(NaN, n_phases)
+dot_obs_syn_phase = fill(NaN, n_phases)
 for base in xcorr_bases
     d = xcorr_data[base.name]
     if length(d.cc_row) == length(d.chs) && length(d.lag_row) == length(d.chs)
@@ -309,10 +435,30 @@ for base in xcorr_bases
             if pi !== nothing
                 cross_corr[pi] = d.cc_row[i]
                 time_shift[pi] = d.lag_row[i] * stations[d.sta_idxs[i]].dt
+                obs_energy_phase[pi] = d.obs_energy[i]
+                syn_energy_phase[pi] = d.syn_energy[i]
+                dot_obs_syn_phase[pi] = d.dot_obs_syn[i]
             end
         end
     end
 end
+
+mag = MT.estimate_magnitude(
+    obs_energy_phase,
+    syn_energy_phase,
+    dot_obs_syn_phase;
+    method = magnitude_method,
+    gf_moment = gf_moment,
+)
+if !isfinite(mag.magnitude)
+    @warn "output: unable to estimate finite magnitude (method=$(mag.method), n_used=$(mag.n_used), gf_moment=$gf_moment)"
+end
+@info "magnitude ($(mag.method), gf_moment=$gf_moment N·m, n_used=$(mag.n_used)): Mw=$(mag.magnitude) ± $(mag.magnitude_std), M0=$(mag.scalar_moment) N·m"
+
+solution["scalar_moment"] = mag.scalar_moment
+solution["magnitude"] = mag.magnitude
+solution["magnitude_method"] = mag.method
+uncertainty["magnitude_std"] = mag.magnitude_std
 
 # Derive origin time shift from signed phase lags (positive lag = later arrival = later origin).
 valid_shifts = filter(isfinite, time_shift)

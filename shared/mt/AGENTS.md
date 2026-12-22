@@ -12,6 +12,14 @@ Used by: `output.jl`.
 |-------------------|--------------------------|--------------------------------------------------------|
 | `sdr_to_mt` | `(strike°, dip°, rake°)` or `(strike°, dip°, rake°, iso, clvd)` | `Vector{Float64}[6]`: `[Mxx, Myy, Mzz, Mxy, Mxz, Myz]` |
 | `sdr_to_mt_batch` | `(strikes, dips, rakes)` or `(..., isos, clvds)` | `Matrix{Float64}[6 × N]`, each column = one MT |
+| `scalar_moment` | `(mt)` | Silver & Jordan (1982) scalar moment `sqrt(sum(M_ij^2)/2)` |
+| `moment_to_mw` | `(m0)` | Hanks & Kanamori (1979) Mw from M0 (N·m) |
+| `mw_to_moment` | `(mw)` | Inverse Hanks & Kanamori (1979) M0 (N·m) from Mw |
+| `normalize_magnitude_method` | `(method)` | Lowercase/validate method in `MAGNITUDE_METHODS` |
+| `estimate_magnitude` | `(obs_energy, syn_energy, dot_obs_syn; method, gf_moment)` | NamedTuple `(scalar_moment, magnitude, magnitude_std, n_used, method)` |
+
+`MAGNITUDE_METHODS = ("rms_median", "rms_mean", "lsq_median", "lsq_global")`.
+Keep `shared/mt/Project.toml` dependency-free (no `Statistics`).
 
 ## Formula
 

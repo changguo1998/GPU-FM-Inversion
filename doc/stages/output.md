@@ -12,11 +12,15 @@ machine-readable `result.toml` report.
 ## Usage
 
 ```bash
-DATA_DIR=<dir> julia scripts/output.jl
+DATA_DIR=<dir> julia scripts/output.jl [--magnitude-method <method>] [--gf-moment <N·m>]
 ```
 
 Files located via `ENV["DATA_DIR"]` (exported by driver.sh): `database.h5`,
 `status/status_N.h5` (latest), writes `output.h5` and `result.toml`.
+
+Magnitude settings precedence: CLI (`--magnitude-method` / `--gf-moment`) >
+environment (`FM_MAGNITUDE_METHOD` / `FM_GF_MOMENT`) > `database.h5:/config` >
+defaults (`"rms_median"`, `1.0` N·m).
 
 ## Best-trial selection
 
@@ -32,8 +36,8 @@ Files located via `ENV["DATA_DIR"]` (exported by driver.sh): `database.h5`,
 
 | Group | Contents |
 |------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------|
-| `/solution` | strike, dip, rake, iso, clvd, latitude, longitude, depth, location_idx, origin_time, origin_time_shift, duration (Gaussian σ in s), freq_idx/duration_idx, moment_tensor [6], misfit |
-| `/uncertainty` | strike/dip/rake/iso/clvd std over the best neighborhood (misfit ≤ 1.05×best), latitude/longitude/depth_range [min,max], origin_time_std, freq_test_misfit_curve (NaN, unimplemented) |
+| `/solution` | strike, dip, rake, iso, clvd, latitude, longitude, depth, location_idx, scalar_moment (M0, N·m), magnitude (Mw), magnitude_method, origin_time, origin_time_shift, duration (Gaussian σ in s), freq_idx/duration_idx, moment_tensor [6] (unit-norm), misfit |
+| `/uncertainty` | strike/dip/rake/iso/clvd std over the best neighborhood (misfit ≤ 1.05×best), latitude/longitude/depth_range [min,max], magnitude_std, origin_time_std, freq_test_misfit_curve (NaN, unimplemented) |
 | `/per_phase` | phase_id, station_id, phase_type, misfit_per_module [N_modules × N_phases], selected, cross_correlation, time_shift (signed `best_lag * dt` s at best trial) |
 | `/per_station_summary` | station_id, n_phases, mean_cross_correlation, misfit_per_module, hierarchical misfit_total |
 | `/summary` | total_iterations, total_trials, convergence_reason |
@@ -68,5 +72,11 @@ Waveforms, Green's functions, and other large intermediate arrays are omitted.
 - Native station-level objectives (without `/misfit_index/{m}/channel_id`) map
   onto `/per_phase` rows by `/station/id`. `mean_cross_correlation` skips
   non-finite phase correlations (`NaN` if a station has phases but none finite).
+- Post-inversion magnitude estimation keeps `moment_tensor` unit-norm
+  (`MT.scalar_moment == 1.0`) and computes lag-aligned phase energies and inner
+  products from `obs` and unit-MT `gf` at the best trial (matching
+  `forward/src/data_cache.cpp` lag sign `obs[t + lag] ↔ syn[t]`). Supported
+  estimators in `MT.estimate_magnitude`: `rms_median`, `rms_mean`, `lsq_median`,
+  `lsq_global`.
 - Logs total runtime as `output: timing ms: total=...`.
 - Baseline (2026-12-21): 2,429,568 trials, best = `(lat=0.0, lon=0.0, depth=10.0 km, loc_idx=2), iso=0.0, clvd=0.0, σ=0.2 s, origin_time_shift=0.0 s`, misfit ≈ `2.06253e-3`；moment tensor 与真值 `(30, 60, 90, 0, 0)` 相同。

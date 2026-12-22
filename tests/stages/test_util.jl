@@ -68,7 +68,7 @@ function run_stage_script(script::AbstractString, args::Vector{String}; env = no
 end
 
 """
-    make_synthetic(dir; nsta, stf_sigma, strike, dip, rake, lat, lon, depth, iso, clvd, origin_shift)
+    make_synthetic(dir; nsta, stf_sigma, strike, dip, rake, lat, lon, depth, iso, clvd, origin_shift, moment_scale)
 
 Generate a fresh synthetic event (stations.txt, phases.txt, *.dat) into `dir`
 using `tests/synthetic_data.jl`. Deterministic (fixed RNG seeds).
@@ -86,10 +86,40 @@ function make_synthetic(
     iso::Float64 = 0.0,
     clvd::Float64 = 0.0,
     origin_shift::Float64 = 0.0,
+    moment_scale::Union{Nothing, Float64} = nothing,
 )
     mkpath(dir)
     gen = joinpath(PROJECT_ROOT, "tests", "synthetic_data.jl")
-    cmd = `$(Base.julia_cmd()) $gen $dir --nsta $nsta --stf-sigma $stf_sigma --strike $strike --dip $dip --rake $rake --lat $lat --lon $lon --depth $depth --iso $iso --clvd $clvd --origin-shift $origin_shift`
+    args = String[
+        gen,
+        dir,
+        "--nsta",
+        string(nsta),
+        "--stf-sigma",
+        string(stf_sigma),
+        "--strike",
+        string(strike),
+        "--dip",
+        string(dip),
+        "--rake",
+        string(rake),
+        "--lat",
+        string(lat),
+        "--lon",
+        string(lon),
+        "--depth",
+        string(depth),
+        "--iso",
+        string(iso),
+        "--clvd",
+        string(clvd),
+        "--origin-shift",
+        string(origin_shift),
+    ]
+    if moment_scale !== nothing
+        append!(args, ["--moment-scale", string(moment_scale)])
+    end
+    cmd = `$(Base.julia_cmd()) $args`
     r = run_cmd(cmd)
     @assert r.ok "synthetic_data.jl failed: $(r.stderr)"
     return r

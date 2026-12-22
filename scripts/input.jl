@@ -45,6 +45,8 @@ rake_vals = mt_grid.rake
 isos = mt_grid.iso
 clvds = mt_grid.clvd
 durations = Config.durations()
+gf_moment = Config.resolve_gf_moment()
+magnitude_method = Config.resolve_magnitude_method()
 
 n_bands = length(freq_bands)
 n_locations = length(locations)
@@ -70,6 +72,8 @@ freq_vals = sort(unique(Float64[v for (low, high) in freq_bands for v in (low, h
 @info "  locations      = $locations (lat, lon, depth)"
 @info "  mt_grid        = strike($n_strikes: $(first(strike_vals))..$(last(strike_vals))), dip($n_dips: $(first(dip_vals))..$(last(dip_vals))), rake($n_rakes: $(first(rake_vals))..$(last(rake_vals))), iso=$isos, clvd=$clvds"
 @info "  durations      = $durations s (Gaussian σ)"
+@info "  gf_moment      = $gf_moment N·m"
+@info "  magnitude_mthd = $magnitude_method"
 
 # === 4. Read external data (via Config.load_*()) ===
 @info "Reading external data via Config.load_*() ..."
@@ -401,7 +405,11 @@ paraspace = Dict{String, Any}(
     "duration" => Float64.(durations),
 )
 
-db_config = Dict{String, Any}("misfit_modules" => misfit_modules)
+db_config = Dict{String, Any}(
+    "misfit_modules" => misfit_modules,
+    "gf_moment" => gf_moment,
+    "magnitude_method" => magnitude_method,
+)
 objective_exprs = Config.objectives()
 if !isempty(objective_exprs)
     db_config["objectives"] = Dict{String, Any}(

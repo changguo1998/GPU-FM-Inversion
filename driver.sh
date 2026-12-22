@@ -6,10 +6,10 @@ set -euo pipefail
 # Stages: input (once) → loop: [preprocess → forward → assess] → output → report
 #
 # assess.jl writes .decision.txt: non-empty = continue, empty = converged → output.jl
-# Usage: bash driver.sh --data-dir <dir> [--trial-budget <N>]
+# Usage: bash driver.sh --data-dir <dir> [--trial-budget <N>] [--magnitude-method <method>]
 
 help() {
-    echo "Usage: bash driver.sh --data-dir <dir> [--trial-budget <N>]"
+    echo "Usage: bash driver.sh --data-dir <dir> [--trial-budget <N>] [--magnitude-method <method>]"
 }
 
 # Defaults
@@ -17,6 +17,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 CALL_FORWARD="${FM_FORWARD_EXE:-$SCRIPT_DIR/forward/build/forward}"
 DATA_DIR=""
 TRIAL_BUDGET=""
+MAGNITUDE_METHOD=""
 LOG_FILE=""
 
 # Parse CLI
@@ -36,6 +37,14 @@ while [[ $# -gt 0 ]]; do
                 exit 1
             }
             TRIAL_BUDGET="$2"
+            shift 2
+            ;;
+        --magnitude-method)
+            [[ $# -ge 2 ]] || {
+                help >&2
+                exit 1
+            }
+            MAGNITUDE_METHOD="$2"
             shift 2
             ;;
         -h | --help)
@@ -131,6 +140,10 @@ export DATA_DIR
 if [[ -n "$TRIAL_BUDGET" ]]; then
     export FM_TRIAL_BUDGET="$TRIAL_BUDGET"
     info "trial budget: $TRIAL_BUDGET"
+fi
+if [[ -n "$MAGNITUDE_METHOD" ]]; then
+    export FM_MAGNITUDE_METHOD="$MAGNITUDE_METHOD"
+    info "magnitude method: $MAGNITUDE_METHOD"
 fi
 
 # Stage 1: input (once)

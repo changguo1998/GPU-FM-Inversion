@@ -11,12 +11,14 @@ input → [preprocess → forward → assess] → output → report
 ## Usage
 
 ```bash
-bash driver.sh --data-dir <dir> [--trial-budget <N>]
+bash driver.sh --data-dir <dir> [--trial-budget <N>] [--magnitude-method <method>]
 ```
 
 `<dir>/config.jl` 必须存在。`driver.sh` 导出 `DATA_DIR`，创建
 `status/`，并将 `input.jl` 生成的 `status_0.h5` 移入该目录。
 `--trial-budget <N>` 设置每轮 Cartesian trial 数上限；省略时使用完整搜索空间。
+`--magnitude-method <method>` 导出 `FM_MAGNITUDE_METHOD`，覆盖 `output.jl`
+震级估计方法（`rms_median`/`rms_mean`/`lsq_median`/`lsq_global`）。
 
 如果 `<dir>/Project.toml` 存在，driver 会优先使用该数据目录的 Julia 环境；
 否则使用仓库根环境。这允许不同事例声明自己的 SAC、Green's function 等依赖。

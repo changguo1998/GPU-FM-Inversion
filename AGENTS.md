@@ -65,6 +65,7 @@ See `doc/schema.md` for details.
 - **Moment tensor**: 6 components in NED: `[Mxx, Myy, Mzz, Mxy, Mxz, Myz]`
 - **Source params**: strike \[0,360), dip [0,90], rake [-90,90] (degrees), Zhu & Ben-Zion (2013) `iso` (ζ ∈ [-1,1]), `clvd` (χ ∈ [-0.5,0.5]), 3D location `(lat, lon, depth)`
 - **Origin time**: derived post-inversion in `output.jl` from best-trial signed phase lags (`mean(best_lag * dt)`), no grid search
+- **Magnitude (M0/Mw)**: derived post-inversion in `output.jl` from best-trial lag-aligned `obs`/`gf` energies and inner products via `MT.estimate_magnitude` (`rms_median`/`rms_mean`/`lsq_median`/`lsq_global`) scaled by `Config.gf_moment()` (N·m, default `1.0`). `solution/moment_tensor` stays unit-norm.
 - **Green's functions**: 6-component waveforms per station, pre-computed externally, keyed by 1-based `location_idx`
 - **Misfit modules**: XcorrP/S、LagP/S、Psr、PolarityP active。PSR = `abs2(Δlog(rms(S)/rms(P)))`；PolarityP = 归一化 signed amplitude 的 L1 差。RelShift = Aggregate.StdDev composer（基线 config 未注册）。CAP — cancelled.
 - **Trial**: one combination of variable params (SDR, depth, frequency, STF duration)

@@ -22,6 +22,9 @@ include("test_util.jl")
                 "longitude" => 120.75,
                 "depth" => 10.0,
                 "location_idx" => 2.0,
+                "magnitude" => 4.5,
+                "scalar_moment" => 7.079457843841373e15,
+                "magnitude_method" => "rms_median",
                 "origin_time" => "2024-01-01T00:00:00.250",
                 "origin_time_shift" => 0.25,
                 "duration" => 0.2,
@@ -39,6 +42,7 @@ include("test_util.jl")
                 "latitude_range" => [31.2, 31.3],
                 "longitude_range" => [120.7, 120.8],
                 "depth_range" => [9.0, 11.0],
+                "magnitude_std" => 0.02,
                 "origin_time_std" => 0.01,
                 "freq_test_misfit_curve" => [[NaN]],
             ),
@@ -84,6 +88,10 @@ include("test_util.jl")
         @test occursin("CLVD (χ)", report)
         @test occursin("Latitude (deg)", report)
         @test occursin("Longitude (deg)", report)
+        @test occursin("| Magnitude (Mw) | 4.5 |", report)
+        @test occursin("Scalar moment M0 (N·m)", report)
+        @test occursin("| Magnitude method | rms_median |", report)
+        @test occursin("| Magnitude std (Mw) | 0.02 |", report)
         @test occursin("Origin time", report)
         @test occursin("2024-01-01T00:00:00.250", report)
         @test occursin("Origin time shift (s)", report)
@@ -164,6 +172,10 @@ include("test_util.jl")
             @test occursin("format_version=2", run.stderr)
             report = read(joinpath(dir, "report.md"), String)
             @test occursin("| Origin time | N/A |", report)
+            @test occursin("| Magnitude (Mw) | N/A |", report)
+            @test occursin("| Scalar moment M0 (N·m) | N/A |", report)
+            @test occursin("| Magnitude method | N/A |", report)
+            @test occursin("| Magnitude std (Mw) | N/A |", report)
             @test occursin("| Frequency test misfit curve | N/A |", report)
             @test !occursin("[[N/A]]", report)
             @test occursin("Misfit Mod\\|A", report)

@@ -11,8 +11,9 @@
 
 using Test
 using HDF5
+using LinearAlgebra
 using Statistics
-using IO
+using IO, MT
 
 include("test_util.jl")
 
@@ -99,6 +100,11 @@ include("test_util.jl")
                 @test origin_time_shift == 0.0
                 @test origin_time == "2024-01-01T00:00:00.000"
                 @test misfit ≈ 0.0020625275112775465 rtol = 1.0e-9
+                @test String(read(s["magnitude_method"])) == "rms_median"
+                m0 = read(s["scalar_moment"])
+                @test m0 ≈ 1.0 / norm(mt_true) rtol = 1.0e-2
+                @test read(s["magnitude"]) ≈ MT.moment_to_mw(m0) atol = 1.0e-12
+                @test read(f["/uncertainty/magnitude_std"]) < 0.05
 
                 smry = f["/summary"]
                 @test read(smry["total_trials"]) == 2_429_568
@@ -110,6 +116,9 @@ end
 
 @testset "non-DC, shifted epicenter, and origin-time recovery" begin
     mktempdir() do dir
+        target_mw = 4.5
+        gf_ref = 1.0e13
+        target_m0 = MT.mw_to_moment(target_mw)
         make_synthetic(
             dir;
             nsta = 6,
@@ -123,6 +132,7 @@ end
             clvd = -0.2,
             origin_shift = 0.25,
             stf_sigma = 0.2,
+            moment_scale = target_m0 / gf_ref,
         )
         config = write_test_config(dir)
         cfg = read(config, String)
@@ -144,6 +154,7 @@ end
             r"Config\.mt_grid\(\) =[\s\S]*?\)\n?" => "Config.mt_grid() = (strike = 25:5:35, dip = 55:5:65, rake = 80:5:90, iso = [-0.2, 0.0, 0.2], clvd = [-0.2, 0.0, 0.2])\n",
         )
         cfg = replace(cfg, r"Config\.durations\(\) = .*" => "Config.durations() = [0.2]")
+        cfg *= "\nConfig.gf_moment() = 1.0e13\n"
         write(config, cfg)
 
         @test run_stage_script(joinpath("scripts", "input.jl"), [config]).ok
@@ -188,6 +199,9 @@ end
             @test read(s["moment_tensor"]) ≈ sdr_to_mt(30.0, 60.0, 90.0, 0.2, -0.2) atol = 1.0e-12
             @test read(s["origin_time_shift"]) ≈ 0.25 atol = 0.01
             @test String(read(s["origin_time"])) == "2024-01-01T00:00:00.250"
+            @test read(s["magnitude"]) ≈ target_mw atol = 0.01
+            @test read(s["scalar_moment"]) ≈ target_m0 rtol = 0.02
+            @test read(f["/uncertainty/magnitude_std"]) < 0.05
         end
     end
 end
