@@ -205,5 +205,159 @@ include("test_util.jl")
                   ["LagP", "LagS", "PolarityP", "Psr", "XcorrP", "XcorrS"]
             @test parsed["summary"]["total_trials"] == N_trials
         end
+
+        function _clone_data_dir(name)
+            sub = joinpath(dir, name)
+            sub_status = joinpath(sub, "status")
+            mkpath(sub_status)
+            db_sub = joinpath(sub, "database.h5")
+            st_sub = joinpath(sub_status, "status_0.h5")
+            cp(db, db_sub; force = true)
+            cp(status0, st_sub; force = true)
+            return sub, db_sub, st_sub
+        end
+
+        function _replace_dset!(path, dset, value)
+            h5open(path, "r+") do f
+                haskey(f, dset) && delete_object(f, dset)
+                f[dset] = value
+            end
+        end
+
+        @testset "single-trial neighborhood and negative best misfit" begin
+            sub_a, _, st_a = _clone_data_dir("case_single")
+            tot_a = fill(10.0, N_trials)
+            tot_a[1] = 0.0
+            _replace_dset!(st_a, "/aggregate/total", tot_a)
+            r_a = run_stage_script(
+                joinpath("scripts", "output.jl"),
+                String[];
+                env = Dict("DATA_DIR" => sub_a),
+            )
+            @test r_a.ok
+            h5open(joinpath(sub_a, "output.h5"), "r") do f
+                u = f["/uncertainty"]
+                @test read(u["strike_std"]) == 0.0
+                @test read(u["dip_std"]) == 0.0
+                @test read(u["rake_std"]) == 0.0
+                @test read(u["iso_std"]) == 0.0
+                @test read(u["clvd_std"]) == 0.0
+                @test read(u["latitude_range"]) == [_LAT[_TLOC[1]], _LAT[_TLOC[1]]]
+                @test read(u["longitude_range"]) == [_LON[_TLOC[1]], _LON[_TLOC[1]]]
+                @test read(u["depth_range"]) == [_DEPTH[_TLOC[1]], _DEPTH[_TLOC[1]]]
+            end
+
+            sub_b, _, st_b = _clone_data_dir("case_neg")
+            tot_b = fill(10.0, N_trials)
+            tot_b[1] = -2.0
+            tot_b[2] = -1.95
+            _replace_dset!(st_b, "/aggregate/total", tot_b)
+            r_b = run_stage_script(
+                joinpath("scripts", "output.jl"),
+                String[];
+                env = Dict("DATA_DIR" => sub_b),
+            )
+            @test r_b.ok
+            h5open(joinpath(sub_b, "output.h5"), "r") do f
+                @test read(f["/solution/misfit"]) ≈ -2.0 atol = 1e-12
+                @test read(f["/uncertainty/strike_std"]) ≈ std(_STRIKE[_TS[1:2]]) atol = 1e-12
+            end
+        end
+
+        @testset "circular strike_std across 0/360 wrap" begin
+            sub_c, _, st_c = _clone_data_dir("case_wrap")
+            i0 = only(findall(==(0.0), _STRIKE))
+            i355 = only(findall(==(355.0), _STRIKE))
+            i5 = only(findall(==(5.0), _STRIKE))
+            i180 = only(findall(==(180.0), _STRIKE))
+            s_idx_new = copy(_TS)
+            s_idx_new[1:4] .= Int32[i0, i355, i5, i180]
+            _replace_dset!(st_c, "/trials/strike_idx", s_idx_new)
+            tot_c = fill(50.0, N_trials)
+            tot_c[1:3] .= [1.0, 1.01, 1.02]
+            _replace_dset!(st_c, "/aggregate/total", tot_c)
+
+            r_c = run_stage_script(
+                joinpath("scripts", "output.jl"),
+                String[];
+                env = Dict("DATA_DIR" => sub_c),
+            )
+            @test r_c.ok
+            h5open(joinpath(sub_c, "output.h5"), "r") do f
+                @test read(f["/uncertainty/strike_std"]) ≈ std([0.0, -5.0, 5.0]) atol = 1e-12
+            end
+        end
+
+        @testset "custom Xcorr module names and station-level module" begin
+            sub_m, db_m, st_m = _clone_data_dir("case_custom")
+            h5open(db_m, "r+") do f
+                mods = String.(read(f["/config/misfit_modules"]))
+                mods_new = [m == "XcorrP" ? "WaveformP" : m for m in mods]
+                push!(mods_new, "RelShift")
+                delete_object(f, "/config/misfit_modules")
+                f["/config/misfit_modules"] = mods_new
+
+                HDF5.move_link(f, "/config/XcorrP", f, "/config/WaveformP")
+                HDF5.move_link(f, "/XcorrP", f, "/WaveformP")
+                for m in mods
+                    bpath = "/config/$m/bases"
+                    haskey(f, bpath) || continue
+                    bs = String.(read(f[bpath]))
+                    if "XcorrP" in bs
+                        delete_object(f, bpath)
+                        f[bpath] = [b == "XcorrP" ? "WaveformP" : b for b in bs]
+                    end
+                end
+                rs_grp = create_group(f["/config"], "RelShift")
+                rs_grp["is_composed"] = Int8(1)
+                rs_grp["operator"] = "StdDev"
+                rs_grp["output"] = "relative_offset"
+                rs_grp["bases"] = ["LagP", "LagS"]
+            end
+
+            rel_vals = [0.1, 0.2, 0.3]
+            rel_mat = zeros(Float64, 3, N_trials)
+            rel_mat[:, best_idx] .= rel_vals
+            h5open(st_m, "r+") do f
+                HDF5.move_link(f, "/misfits/XcorrP", f, "/misfits/WaveformP")
+                HDF5.move_link(f, "/misfit_index/XcorrP", f, "/misfit_index/WaveformP")
+                f["/misfits/RelShift"] = rel_mat
+            end
+
+            r_m = run_stage_script(
+                joinpath("scripts", "output.jl"),
+                String[];
+                env = Dict("DATA_DIR" => sub_m),
+            )
+            @test r_m.ok
+            h5open(joinpath(sub_m, "output.h5"), "r") do f
+                pp = f["/per_phase"]
+                pids = String.(read(pp["phase_id"]))
+                st_ids_p = String.(read(pp["station_id"]))
+                @test length(pids) == length(_CH)
+                @test all(isfinite, read(pp["cross_correlation"]))
+                @test all(isfinite, read(pp["time_shift"]))
+                parsed_m = TOML.parsefile(joinpath(sub_m, "result.toml"))
+                mod_names = parsed_m["per_phase"]["misfit_modules"]
+                rs_row = only(findall(==("RelShift"), mod_names))
+                mpm_p = read(pp["misfit_per_module"])
+                uniq_sta = String.(read(f["/per_station_summary/station_id"]))
+                sta_map = Dict(s => rel_vals[i] for (i, s) in enumerate(uniq_sta))
+                @test mpm_p[rs_row, :] ≈ [sta_map[s] for s in st_ids_p] atol = 1e-12
+                mpm_s = read(f["/per_station_summary/misfit_per_module"])
+                @test mpm_s[rs_row, :] ≈ rel_vals atol = 1e-12
+            end
+        end
+
+        @testset "all non-finite aggregate misfit fails cleanly" begin
+            sub_nf, _, st_nf = _clone_data_dir("case_all_inf")
+            _replace_dset!(st_nf, "/aggregate/total", fill(Inf, N_trials))
+            r_nf = run_stage_script(
+                joinpath("scripts", "output.jl"),
+                String[];
+                env = Dict("DATA_DIR" => sub_nf),
+            )
+            @test !r_nf.ok
+        end
     end
 end

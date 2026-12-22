@@ -2,11 +2,11 @@
 #
 # output.jl - Compile final output.
 #
-# Reads /misfits and /trials from the latest status_N.h5 plus database metadata,
-# selects the best trial, and writes output.h5 groups.
+# Reads only the best-trial slices from the latest status_N.h5 plus database
+# metadata, resolves physical values via /paraspace, and writes output.h5 and
+# result.toml.
 #
 # Current limitations:
-#   - assess sums objectives channel → station → trial;
 #   - /uncertainty.freq_test_misfit_curve is NaN (not implemented);
 #   - /summary/convergence_reason is fixed to "single iteration".
 #
@@ -22,8 +22,44 @@ using StageLog
 
 using IO, MT
 
+safe_std(vals::AbstractVector{<:Real})::Float64 = length(vals) >= 2 ? Float64(std(vals)) : 0.0
+
+function circular_strike_std(strikes::AbstractVector{<:Real}, ref::Float64)::Float64
+    length(strikes) >= 2 || return 0.0
+    diffs = [mod(Float64(s) - ref + 180.0, 360.0) - 180.0 for s in strikes]
+    return Float64(std(diffs))
+end
+
+function intermediate_key(mcfg)::String
+    key = string(mcfg["operator"], mcfg["phase"])
+    ch = String(get(mcfg, "channel", ""))
+    !isempty(ch) && (key *= "_" * ch)
+    return key
+end
+
+function read_intermediate_row(h5::HDF5.File, key::String, field::String, idx::Int)::Vector{Float64}
+    path = "/intermediates/$key/$field"
+    haskey(h5, path) || error("output: missing intermediate dataset $path")
+    dset = h5[path]
+    ndims(dset) == 2 || error("output: $path is not a 2D matrix")
+    1 <= idx <= size(dset, 1) ||
+        error("output: $path trial index $idx out of range 1:$(size(dset, 1))")
+    return Float64.(vec(dset[idx, :]))
+end
+
+function module_phase_types(cfg, module_name::String)::Vector{String}
+    mcfg = get(cfg, module_name, Dict{String, Any}())
+    haskey(mcfg, "phase") && return [String(mcfg["phase"])]
+    phases = String[]
+    for base in String.(get(mcfg, "bases", String[]))
+        haskey(cfg, base) && haskey(cfg[base], "phase") && push!(phases, String(cfg[base]["phase"]))
+    end
+    return unique(phases)
+end
+
 data_dir = ENV["DATA_DIR"]
 StageLog.setup_logger!("output", joinpath(data_dir, "output.log"))
+t_start = time_ns()
 
 db_path = joinpath(data_dir, "database.h5")
 status_dir = joinpath(data_dir, "status")
@@ -33,12 +69,14 @@ status_path, iter_n = IO.find_latest_status(status_dir)
 
 @info "output stage started (status $status_path, iteration $iter_n)"
 
-# === 1. Read trials and misfits ===
+# === 1. Read database metadata and best-trial slices (hyperslab, reused handles) ===
 trials = IO.read_trials(status_path)
-misfits = IO.read_misfits(status_path)  # Dict{Symbol, Matrix{Float64}} [entries × trials]
-modules = sort(collect(keys(misfits)))
 cfg = IO.read_config(db_path)
 event = IO.read_event(db_path)
+stations = IO.read_stations(db_path)
+uniq_stations = [s.id for s in stations]
+station_pos = Dict(id => i for (i, id) in enumerate(uniq_stations))
+
 # Physical axis values live only in /paraspace; trials carry indices.
 _ps = IO.read_paraspace(db_path)
 paraspace_strike = Float64.(_ps["strike"])
@@ -52,13 +90,114 @@ paraspace_depth = Float64.(_ps["depth"])
 paraspace_duration = Float64.(_ps["duration"])
 
 n_trials = length(trials.strike_idx)
+n_trials > 0 || error("output: status has no trials")
 
-# === 2. best trial: use assess's hierarchical sum ===
-total = h5open(status_path, "r") do f
-    haskey(f, "/aggregate/total") || error("output: missing /aggregate/total")
-    return Float64.(read(f["/aggregate/total"]))
+snapshot = h5open(db_path, "r") do db_h5
+    h5open(status_path, "r") do status_h5
+        haskey(status_h5, "/aggregate/total") || error("output: missing /aggregate/total")
+        total = Float64.(read(status_h5["/aggregate/total"]))
+        length(total) == n_trials ||
+            error("output: /aggregate/total length $(length(total)) != N_trials ($n_trials)")
+
+        best_idx = argmin(total)
+        isfinite(total[best_idx]) ||
+            error("output: all trials have non-finite aggregate misfit")
+
+        haskey(status_h5, "/misfits") || error("output: missing /misfits")
+        misfits_grp = status_h5["/misfits"]
+        misfits_best = Dict{String, Vector{Float64}}()
+        misfit_channel_id = Dict{String, Vector{String}}()
+        misfit_station_idx = Dict{String, Vector{Int32}}()
+        for raw_name in keys(misfits_grp)
+            name = String(raw_name)
+            dset = misfits_grp[raw_name]
+            ndims(dset) == 2 || error("output: /misfits/$name is not a 2D matrix")
+            size(dset, 2) == n_trials || error(
+                "output: /misfits/$name trial count $(size(dset, 2)) != N_trials ($n_trials)",
+            )
+            misfits_best[name] = Float64.(vec(dset[:, best_idx]))
+
+            idx_ch_path = "/misfit_index/$name/channel_id"
+            if haskey(status_h5, idx_ch_path)
+                misfit_channel_id[name] = String.(read(status_h5[idx_ch_path]))
+            elseif haskey(db_h5, "/$name/channel_id")
+                misfit_channel_id[name] = String.(read(db_h5["/$name/channel_id"]))
+            end
+
+            idx_st_path = "/misfit_index/$name/station_idx"
+            if haskey(status_h5, idx_st_path)
+                misfit_station_idx[name] = Int32.(read(status_h5[idx_st_path]))
+            end
+        end
+
+        # Discover Xcorr base modules dynamically from /config metadata.
+        candidate_names =
+            haskey(cfg, "misfit_modules") ? String.(cfg["misfit_modules"]) :
+            sort(collect(keys(misfits_best)))
+        seen_keys = Set{String}()
+        xcorr_bases = Vector{NamedTuple{(:name, :phase, :key), Tuple{String, String, String}}}()
+        for m_name in candidate_names
+            mcfg = get(cfg, m_name, nothing)
+            mcfg isa AbstractDict || continue
+            Int8(get(mcfg, "is_composed", 0)) == 0 || continue
+            String(get(mcfg, "operator", "")) == "Xcorr" || continue
+            haskey(mcfg, "phase") || continue
+            haskey(db_h5, "/$m_name/channel_id") || continue
+            key = intermediate_key(mcfg)
+            key in seen_keys && continue
+            push!(seen_keys, key)
+            push!(xcorr_bases, (name = m_name, phase = String(mcfg["phase"]), key = key))
+        end
+        sort!(xcorr_bases; by = b -> (b.phase == "P" ? 0 : b.phase == "S" ? 1 : 2, b.name))
+
+        xcorr_data = Dict{
+            String,
+            NamedTuple{
+                (:chs, :sta_idxs, :cc_row, :lag_row),
+                Tuple{Vector{String}, Vector{Int}, Vector{Float64}, Vector{Float64}},
+            },
+        }()
+        for base in xcorr_bases
+            chs = String.(read(db_h5["/$(base.name)/channel_id"]))
+            sta_idxs = Int.(read(db_h5["/$(base.name)/station_idx"]))
+            cc_row = read_intermediate_row(status_h5, base.key, "cc_max", best_idx)
+            lag_row = read_intermediate_row(status_h5, base.key, "best_lag", best_idx)
+            xcorr_data[base.name] =
+                (chs = chs, sta_idxs = sta_idxs, cc_row = cc_row, lag_row = lag_row)
+        end
+
+        st_tot_dset = status_h5["/aggregate/station/total"]
+        size(st_tot_dset, 1) == length(uniq_stations) ||
+            error("output: station aggregate does not match station table")
+        size(st_tot_dset, 2) == n_trials || error(
+            "output: station aggregate trial count $(size(st_tot_dset, 2)) != N_trials ($n_trials)",
+        )
+        station_misfit_total = Float64.(vec(st_tot_dset[:, best_idx]))
+
+        return (
+            total = total,
+            best_idx = best_idx,
+            misfits_best = misfits_best,
+            misfit_channel_id = misfit_channel_id,
+            misfit_station_idx = misfit_station_idx,
+            xcorr_bases = xcorr_bases,
+            xcorr_data = xcorr_data,
+            station_misfit_total = station_misfit_total,
+        )
+    end
 end
-best_idx = argmin(total)
+total = snapshot.total
+best_idx = snapshot.best_idx
+misfits_best = snapshot.misfits_best
+misfit_channel_id = snapshot.misfit_channel_id
+misfit_station_idx = snapshot.misfit_station_idx
+xcorr_bases = snapshot.xcorr_bases
+xcorr_data = snapshot.xcorr_data
+station_misfit_total = snapshot.station_misfit_total
+
+modules = sort(collect(keys(misfits_best)))
+
+# === 2. Best trial summary ===
 best = (
     strike = paraspace_strike[trials.strike_idx[best_idx]],
     dip = paraspace_dip[trials.dip_idx[best_idx]],
@@ -96,124 +235,80 @@ solution = Dict{String, Any}(
 )
 
 # === 4. Uncertainty: parameter spread in the best neighborhood ===
-thr = best.misfit * 1.05
-nb = findall(total .<= thr)
-nb2 = length(nb) >= 2 ? nb : [best_idx]
+thr = best.misfit + 0.05 * abs(best.misfit)
+nb = findall(x -> isfinite(x) && x <= thr, total)
+isempty(nb) && (nb = [best_idx])
 uncertainty = Dict{String, Any}(
-    "strike_std" => std(paraspace_strike[trials.strike_idx[nb2]]),
-    "dip_std" => std(paraspace_dip[trials.dip_idx[nb2]]),
-    "rake_std" => std(paraspace_rake[trials.rake_idx[nb2]]),
-    "iso_std" => std(paraspace_iso[trials.iso_idx[nb2]]),
-    "clvd_std" => std(paraspace_clvd[trials.clvd_idx[nb2]]),
+    "strike_std" => circular_strike_std(paraspace_strike[trials.strike_idx[nb]], best.strike),
+    "dip_std" => safe_std(paraspace_dip[trials.dip_idx[nb]]),
+    "rake_std" => safe_std(paraspace_rake[trials.rake_idx[nb]]),
+    "iso_std" => safe_std(paraspace_iso[trials.iso_idx[nb]]),
+    "clvd_std" => safe_std(paraspace_clvd[trials.clvd_idx[nb]]),
     "latitude_range" => [
-        minimum(paraspace_lat[li] for li in trials.location_idx[nb2]),
-        maximum(paraspace_lat[li] for li in trials.location_idx[nb2]),
+        minimum(paraspace_lat[li] for li in trials.location_idx[nb]),
+        maximum(paraspace_lat[li] for li in trials.location_idx[nb]),
     ],
     "longitude_range" => [
-        minimum(paraspace_lon[li] for li in trials.location_idx[nb2]),
-        maximum(paraspace_lon[li] for li in trials.location_idx[nb2]),
+        minimum(paraspace_lon[li] for li in trials.location_idx[nb]),
+        maximum(paraspace_lon[li] for li in trials.location_idx[nb]),
     ],
     "depth_range" => [
-        minimum(paraspace_depth[li] for li in trials.location_idx[nb2]),
-        maximum(paraspace_depth[li] for li in trials.location_idx[nb2]),
+        minimum(paraspace_depth[li] for li in trials.location_idx[nb]),
+        maximum(paraspace_depth[li] for li in trials.location_idx[nb]),
     ],
     "freq_test_misfit_curve" => fill(NaN, 1, 1),
 )
 
-# === 5. per_phase: XcorrP/XcorrS entries at the best trial ===
-function module_has(mod_name::String, field::String)::Bool
-    return h5open(f -> haskey(f, "/$mod_name/$field"), db_path, "r")
-end
-
-function read_module_field(mod_name::String, field::String)
-    return h5open(f -> read(f["/$mod_name/$field"]), db_path, "r")
-end
-
+# === 5. per_phase: entries across discovered Xcorr base modules at best_idx ===
 phase_ids = String[]
 stations_phase = String[]
 phase_types = String[]
-for (mod_name, ptype) in ((:XcorrP, "P"), (:XcorrS, "S"))
-    if haskey(misfits, mod_name)
-        chs = read_module_field(string(mod_name), "channel_id")
-        append!(phase_ids, [string(c, ".", ptype) for c in chs])
-        append!(phase_types, fill(ptype, length(chs)))
-        append!(stations_phase, [join(split(c, ".")[1:2], ".") for c in chs])
+seen_pids = Set{String}()
+for base in xcorr_bases
+    for c in xcorr_data[base.name].chs
+        pid = string(c, ".", base.phase)
+        pid in seen_pids && continue
+        push!(seen_pids, pid)
+        push!(phase_ids, pid)
+        push!(phase_types, base.phase)
+        push!(stations_phase, join(split(c, ".")[1:2], "."))
     end
 end
 n_phases = length(phase_ids)
+phase_pos = Dict(pid => i for (i, pid) in enumerate(phase_ids))
 
-misfit_per_module = zeros(length(modules), n_phases)
-stations = IO.read_stations(db_path)
-
-function module_phase_types(module_name::String)::Vector{String}
-    mcfg = cfg[module_name]
-    haskey(mcfg, "phase") && return [String(mcfg["phase"])]
-    phases = String[]
-    for base in String.(get(mcfg, "bases", String[]))
-        haskey(cfg[base], "phase") && push!(phases, String(cfg[base]["phase"]))
-    end
-    return unique(phases)
-end
-
+misfit_per_module = fill(NaN, length(modules), n_phases)
 for (ri, m) in enumerate(modules)
-    if haskey(misfits, m)
-        misfit_per_module[ri, :] .= NaN
-        index_path = "/misfit_index/$(string(m))"
-        mids, phase_types_for_module = h5open(status_path, "r") do f
-            if haskey(f, "$index_path/channel_id")
-                return String.(read(f["$index_path/channel_id"])), module_phase_types(string(m))
-            elseif module_has(string(m), "channel_id")
-                return String.(read_module_field(string(m), "channel_id")),
-                module_phase_types(string(m))
+    vals = misfits_best[m]
+    mids = get(misfit_channel_id, m, String[])
+    if !isempty(mids) && length(mids) == length(vals)
+        # Channel-indexed objectives may apply to more than one phase (for example PSR).
+        for ptype in module_phase_types(cfg, m)
+            for (ei, c) in enumerate(mids)
+                pi = get(phase_pos, string(c, ".", ptype), nothing)
+                pi !== nothing && (misfit_per_module[ri, pi] = vals[ei])
             end
-            return String[], String[]
         end
-        isempty(mids) && continue
-        if length(mids) == size(misfits[m], 1)
-            # A composed channel objective may apply to more than one phase (for example PSR).
-            for ptype in phase_types_for_module
-                mids_phase = [string(c, ".", ptype) for c in mids]
-                for (pi, pid) in enumerate(phase_ids)
-                    ei = findfirst(==(pid), mids_phase)
-                    ei !== nothing && (misfit_per_module[ri, pi] = misfits[m][ei, best_idx])
-                end
-            end
-        else
-            # Rows represent stations (for example Polarity/RelShift). The unique
-            # station order matches the forward kernel; Polarity row 1 is the
-            # C++ 0-based dummy row, followed by physical stations.
-            uids = sort(unique(stations_phase))
-            nrows = size(misfits[m], 1)
-            for (pi, st) in enumerate(stations_phase)
-                k = findfirst(==(st), uids)
-                k === nothing && continue
-                row = nrows == length(uids) + 1 ? k + 1 : k
-                row <= nrows && (misfit_per_module[ri, pi] = misfits[m][row, best_idx])
-            end
+    elseif isempty(mids) && length(vals) == length(uniq_stations)
+        # Native station-level objective aligned with /station/id (for example StdDev).
+        for (pi, st) in enumerate(stations_phase)
+            si = get(station_pos, st, nothing)
+            si !== nothing && (misfit_per_module[ri, pi] = vals[si])
         end
     end
 end
 
-# Cross-correlation and signed time shift: read XcorrP/S cc_max & best_lag at best_idx.
-function read_intermediate_row(key::String, field::String, idx::Int)
-    return h5open(f -> read(f["/intermediates/$key/$field"])[idx, :], status_path, "r")
-end
-
+# Cross-correlation and signed time shift at best_idx.
 cross_corr = fill(NaN, n_phases)
 time_shift = fill(NaN, n_phases)
-for (mod_name, ptype) in ((:XcorrP, "P"), (:XcorrS, "S"))
-    if haskey(misfits, mod_name)
-        chs = read_module_field(string(mod_name), "channel_id")
-        sta_idxs = Int.(read_module_field(string(mod_name), "station_idx"))
-        cc_col = Float64.(read_intermediate_row(string(mod_name), "cc_max", best_idx))
-        lag_col = Float64.(read_intermediate_row(string(mod_name), "best_lag", best_idx))
-        if length(cc_col) == length(chs) && length(lag_col) == length(chs)
-            for (i, c) in enumerate(chs)
-                pi = findfirst(==(string(c, ".", ptype)), phase_ids)
-                if pi !== nothing
-                    cross_corr[pi] = cc_col[i]
-                    time_shift[pi] = lag_col[i] * stations[sta_idxs[i]].dt
-                end
+for base in xcorr_bases
+    d = xcorr_data[base.name]
+    if length(d.cc_row) == length(d.chs) && length(d.lag_row) == length(d.chs)
+        for (i, c) in enumerate(d.chs)
+            pi = get(phase_pos, string(c, ".", base.phase), nothing)
+            if pi !== nothing
+                cross_corr[pi] = d.cc_row[i]
+                time_shift[pi] = d.lag_row[i] * stations[d.sta_idxs[i]].dt
             end
         end
     end
@@ -246,50 +341,42 @@ per_phase = Dict{String, Any}(
 )
 
 # === 6. per_station_summary ===
-uniq_stations = [s.id for s in stations]
-n_st_cross = [0.0 for _ in uniq_stations]
-for (pi, st) in enumerate(stations_phase)
-    si = findfirst(==(st), uniq_stations)
-    si !== nothing && (n_st_cross[si] += 1.0)
+n_st_cross = zeros(Int32, length(uniq_stations))
+for st in stations_phase
+    si = get(station_pos, st, nothing)
+    si !== nothing && (n_st_cross[si] += Int32(1))
 end
 mean_cc = zeros(length(uniq_stations))
 for (si, st) in enumerate(uniq_stations)
     phis = findall(==(st), stations_phase)
-    isempty(phis) || (mean_cc[si] = mean(cross_corr[phis]))
+    isempty(phis) && continue
+    valid_cc = filter(isfinite, cross_corr[phis])
+    mean_cc[si] = isempty(valid_cc) ? NaN : mean(valid_cc)
 end
 
 station_misfit_per_module = zeros(length(modules), length(uniq_stations))
-for (ri, module_name) in enumerate(modules)
-    name = string(module_name)
-    values = misfits[module_name][:, best_idx]
-    mcfg = cfg[name]
+for (ri, name) in enumerate(modules)
+    values = misfits_best[name]
+    mcfg = get(cfg, name, Dict{String, Any}())
     make_absolute =
-        Int8(mcfg["is_composed"]) == 0 &&
-        String(mcfg["operator"]) == "Xcorr" &&
-        String(mcfg["output"]) == "best_lag"
-    station_idx = h5open(status_path, "r") do f
-        path = "/misfit_index/$name/station_idx"
-        return haskey(f, path) ? Int32.(read(f[path])) : nothing
-    end
+        Int8(get(mcfg, "is_composed", 0)) == 0 &&
+        String(get(mcfg, "operator", "")) == "Xcorr" &&
+        String(get(mcfg, "output", "")) == "best_lag"
+    station_idx = get(misfit_station_idx, name, nothing)
     if station_idx === nothing
         length(values) == length(uniq_stations) || continue
         station_idx = Int32.(1:length(uniq_stations))
     end
     for (value, si) in zip(values, station_idx)
         isfinite(value) || continue
+        1 <= si <= length(uniq_stations) || continue
         station_misfit_per_module[ri, si] += make_absolute ? abs(value) : value
     end
-end
-station_misfit_total = h5open(status_path, "r") do f
-    dataset = f["/aggregate/station/total"]
-    size(dataset, 1) == length(uniq_stations) ||
-        error("output: station aggregate does not match station table")
-    return Float64.(dataset[:, best_idx])
 end
 
 per_station_summary = Dict{String, Any}(
     "station_id" => uniq_stations,
-    "n_phases" => Int32.(n_st_cross),
+    "n_phases" => n_st_cross,
     "mean_cross_correlation" => mean_cc,
     "misfit_per_module" => station_misfit_per_module,
     "misfit_total" => station_misfit_total,
@@ -322,14 +409,14 @@ text_result = Dict{String, Any}(
     "per_phase" => merge(
         per_phase,
         Dict(
-            "misfit_modules" => String.(modules),
+            "misfit_modules" => modules,
             "misfit_per_module" => toml_rows(per_phase["misfit_per_module"]),
         ),
     ),
     "per_station_summary" => merge(
         per_station_summary,
         Dict(
-            "misfit_modules" => String.(modules),
+            "misfit_modules" => modules,
             "misfit_per_module" => toml_rows(per_station_summary["misfit_per_module"]),
         ),
     ),
@@ -339,3 +426,4 @@ open(text_path, "w") do io
     TOML.print(io, text_result)
 end
 @info "wrote $text_path"
+@info "output: timing ms: total=$(round((time_ns() - t_start) / 1.0e6; digits = 1))"

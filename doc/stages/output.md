@@ -2,11 +2,12 @@
 
 ## Role
 
-Runs once after the assess loop converges. Reads `status_N.h5:/misfits` and
-`/trials` plus `database.h5` metadata, selects the best trial from the XCorr
-misfits, resolves it to physical values via `/paraspace`, and writes the final
-`solution` / `uncertainty` / `per_phase` / `per_station_summary` / `summary`
-groups to `output.h5` and a compact machine-readable `result.toml` report.
+Runs once after the assess loop converges. Reads `/trials`, `/aggregate/total`,
+and best-trial hyperslab slices from `status_N.h5` plus `database.h5` metadata,
+selects the best trial from `/aggregate/total`, resolves it to physical values
+via `/paraspace`, and writes the final `solution` / `uncertainty` / `per_phase` /
+`per_station_summary` / `summary` groups to `output.h5` and a compact
+machine-readable `result.toml` report.
 
 ## Usage
 
@@ -20,8 +21,12 @@ Files located via `ENV["DATA_DIR"]` (exported by driver.sh): `database.h5`,
 ## Best-trial selection
 
 1. Read `/aggregate/total`, produced by assess through channel → station → trial sums.
-1. `best_idx = argmin(total)`. Physical values are resolved exclusively
-   through `/paraspace` and the trial index vectors.
+1. `best_idx = argmin(total)` (errors if `best_idx` has non-finite aggregate misfit).
+   Physical values are resolved exclusively through `/paraspace` and the trial
+   index vectors.
+1. Read only the best-trial slices via HDF5 hyperslabs on reused read handles:
+   `/misfits/*[:, best_idx]`, `/aggregate/station/total[:, best_idx]`, and
+   `/intermediates/{key}/{cc_max,best_lag}[best_idx, :]`.
 
 ## Outputs (`output.h5`)
 
@@ -53,5 +58,15 @@ Waveforms, Green's functions, and other large intermediate arrays are omitted.
 ## Notes
 
 - HDF5.jl reads the C++ C-order `cc_max` as `[N_trials × N_phases]`; the
-  per-phase cross-correlation column is taken as the best-trial row.
+  per-phase cross-correlation column is fetched via hyperslab `[best_idx, :]`
+  without loading the full intermediate or misfit matrices.
+- XCorr base modules (and their canonical intermediate keys) are discovered
+  dynamically from `/config` metadata (`is_composed == 0`, `operator == "Xcorr"`).
+- Neighborhood uncertainty uses `thr = best + 0.05 * abs(best)` over finite
+  trials, returns `0.0` for single-trial neighborhoods, and computes circular
+  `strike_std` across the `0°/360°` wrap relative to `best.strike`.
+- Native station-level objectives (without `/misfit_index/{m}/channel_id`) map
+  onto `/per_phase` rows by `/station/id`. `mean_cross_correlation` skips
+  non-finite phase correlations (`NaN` if a station has phases but none finite).
+- Logs total runtime as `output: timing ms: total=...`.
 - Baseline (2026-12-21): 2,429,568 trials, best = `(lat=0.0, lon=0.0, depth=10.0 km, loc_idx=2), iso=0.0, clvd=0.0, σ=0.2 s, origin_time_shift=0.0 s`, misfit ≈ `2.06253e-3`；moment tensor 与真值 `(30, 60, 90, 0, 0)` 相同。
