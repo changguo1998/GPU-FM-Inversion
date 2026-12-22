@@ -102,6 +102,7 @@ Each module group also carries misfit-decomposition metadata (see
 | `is_composed` | Int8 | scalar | 0=Level 1 base, 1=Level 2 composed |
 | `phase` | String | scalar | Phase type (`"P"`/`"S"`) — Level 1 only |
 | `channel` | String | scalar | Channel filter (`""`=none, `"Z"`/`"N"`/`"E"`) - Level 1 only |
+| `intermediate_key` | String | scalar | Canonical `/intermediates/{key}` group name (Level 1 only; legacy default `{operator}{phase}[_{channel}]`) |
 | `bases` | String | `[k]` | Base misfit names — Level 2 only |
 | `primitives` | String | `[k]` | DSL primitive requirements (`max_cc`/`lag_cc`/`energy`/`rms`/`amp_scale`/`sign_scale`) — `Expression` only |
 
@@ -111,7 +112,7 @@ DSL 目标函数注册后写入 `/config/objectives/{ObjectiveName}/`。表达�
 | `kind` | String | `"input"`、`"waveform"`、`"literal"` 或 `"call"` |
 | `name` | String | 输入节点名称，仅 `input` 节点存在 |
 | `role` / `phase` | String | `observed`/`synthetic` 与 `P`/`S`，仅 `waveform` 节点存在 |
-| `band` / `window` | Float64 | 两元数组，仅 `waveform` 节点存在 |
+| `band` / `window` | Float64 | 单频带为 `[2]` 向量；多频带候选为 `[K × 2]` 矩阵（`window` 为 `[2]`），仅 `waveform` 节点存在 |
 | `channel` / `filter_order` | String / Int | 通道过滤与滤波器阶数，仅 `waveform` 节点存在 |
 | `value` | Number | 常量值，仅 `literal` 节点存在 |
 | `op` | String | 算子名称，仅 `call` 节点存在 |
@@ -284,9 +285,10 @@ best-trial/uncertainty).
 ### `/intermediates`
 
 Raw kernel intermediate products (written by C++ forward, consumed by
-Julia `assess.jl`). Grouped by canonical key `{Operator}{Phase}[_{channel}]`
-(e.g. `XcorrP`, `XcorrS`). Multiple misfit instances sharing the same
-(operator, phase, channel) share one intermediate group.
+Julia `assess.jl`). Grouped by `/config/{Module}/intermediate_key` (legacy
+default `{Operator}{Phase}[_{channel}]`, e.g. `XcorrP`, `XcorrS`; distinct
+groups are evaluated independently across phases, bands, windows, and maxlags).
+Multiple misfit instances sharing the exact same configuration share one group.
 
 | Group | Dataset | Type | Shape | Description |
 |--------------|--------------|---------|-------------------------|-------------------------------------------------|
@@ -377,7 +379,7 @@ Phase-level misfit breakdown for the best trial.
 
 | Dataset | Type | Shape | Description |
 |---------------------|---------|--------------------------|-----------------------------------|
-| `phase_id` | String | `[N_phases]` | Phase identifiers |
+| `phase_id` | String | `[N_phases]` | Phase identifiers (when multiple active bands share a phase, suffixed with `@{intermediate_key}`) |
 | `station_id` | String | `[N_phases]` | Station identifiers |
 | `phase_type` | String | `[N_phases]` | "P" or "S" |
 | `misfit_per_module` | Float64 | `[N_modules x N_phases]` | Final misfit per module per phase |

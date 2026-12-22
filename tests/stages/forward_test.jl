@@ -797,7 +797,7 @@ end
             replace_dataset!(mismatch_db, "/config/XcorrP/max_lag_periods", 4.0)
             mismatch_run = run_forward(mismatch_db, status0)
             @test !mismatch_run.ok
-            @test occursin("XCorr P/S configuration mismatch", mismatch_run.stderr)
+            @test occursin("XCorr configuration mismatch", mismatch_run.stderr)
 
             dt_mismatch_db = joinpath(dir, "database_dt_mismatch.h5")
             cp(db, dt_mismatch_db)
@@ -808,7 +808,7 @@ end
             replace_dataset!(dt_mismatch_db, "/station/dt", station_dt)
             dt_mismatch_run = run_forward(dt_mismatch_db, status0)
             @test !dt_mismatch_run.ok
-            @test occursin("XCorr P/S sampling interval mismatch", dt_mismatch_run.stderr)
+            @test occursin("sampling interval mismatch", dt_mismatch_run.stderr)
 
             missing_gf_db = joinpath(dir, "database_missing_gf.h5")
             cp(db, missing_gf_db)
@@ -843,14 +843,13 @@ end
 
             window_db = joinpath(dir, "database_window_mismatch.h5")
             cp(db, window_db)
-            obs_p, gf_p = h5open(window_db, "r") do f
-                read(f["/XcorrP/obs/1/obs"]), read(f["/XcorrP/gf/1/1/1/gf"])
+            gf_p = h5open(window_db, "r") do f
+                read(f["/XcorrP/gf/1/1/1/gf"])
             end
-            replace_dataset!(window_db, "/XcorrP/obs/1/obs", obs_p[:, 1:(end - 1)])
             replace_dataset!(window_db, "/XcorrP/gf/1/1/1/gf", gf_p[:, :, 1:(end - 1)])
             window_run = run_forward(window_db, status0)
             @test !window_run.ok
-            @test occursin("P/S XCorr window lengths differ", window_run.stderr)
+            @test occursin("invalid shape for /XcorrP/gf/1/1/1/gf", window_run.stderr)
 
             for path in (status0, short_status, bad_index_status)
                 h5open(path, "r") do f
@@ -951,5 +950,241 @@ end
             end
         end
         @test max_dcc < 1e-9
+    end
+end
+
+@testset "multi-band independent XCorr groups (CPU FP64/FP32 and optional CUDA)" begin
+    mktempdir() do dir
+        make_synthetic(dir; nsta = 3, npts = 4000)
+        config = write_test_config(dir)
+        cfg = read(config, String)
+        cfg = replace(cfg, "nt = 2000" => "nt = 4000")
+        obj_start = findfirst("p_observed = ", cfg)
+        obj_end = findfirst("Config.freq_bands()", cfg)
+        new_objs = """
+        p_hi_obs = observed(P; band = (0.5, 2.0), window = (-2, 8), filter_order = 4)
+        p_hi_syn = synthetic(P; band = (0.5, 2.0), window = (-2, 8), filter_order = 4)
+        p_lo_obs = observed(P; band = (0.1, 0.5), window = (-0.5, 2.5), filter_order = 4)
+        p_lo_syn = synthetic(P; band = (0.1, 0.5), window = (-0.5, 2.5), filter_order = 4)
+        s_lo_obs = observed(S; band = (0.1, 0.5), window = (-0.5, 2.5), filter_order = 4)
+        s_lo_syn = synthetic(S; band = (0.1, 0.5), window = (-0.5, 2.5), filter_order = 4)
+
+        Config.@objective XcorrP_hi = 1 - maxCC(p_hi_obs, p_hi_syn; maxlag = 3)
+        Config.@objective XcorrP_lo = 1 - maxCC(p_lo_obs, p_lo_syn; maxlag = 1.5)
+        Config.@objective XcorrS = 1 - maxCC(s_lo_obs, s_lo_syn; maxlag = 1.5)
+        Config.@objective Psr_cross =
+            abs2(log(rms(s_lo_obs) / rms(p_hi_obs)) - log(rms(s_lo_syn) / rms(p_hi_syn)))
+        p_signed = ampScale(p_hi_obs) * signScale(p_hi_obs)
+        p_syn_signed = ampScale(p_hi_syn) * signScale(p_hi_syn)
+        Config.@objective PolarityP =
+            abs(p_signed / energy(p_signed)^0.5 - p_syn_signed / energy(p_syn_signed)^0.5)
+
+        """
+        cfg = cfg[1:(first(obj_start) - 1)] * new_objs * cfg[first(obj_end):end]
+        cfg = replace(
+            cfg,
+            r"Config\.freq_bands\(\) = .*" => "Config.freq_bands() = [(0.1, 0.5), (0.5, 2.0)]",
+        )
+        write(config, cfg)
+
+        r = run_stage_script(joinpath("scripts", "input.jl"), [config])
+        @test r.ok
+        db = joinpath(dir, "database.h5")
+        status_dir = joinpath(dir, "status")
+        mkpath(status_dir)
+        status0 = joinpath(status_dir, "status_0.h5")
+        mv(joinpath(dir, "status_0.h5"), status0)
+
+        strat = IO.Strategy(
+            Int32[1, 2],
+            Int32[1, 2],
+            Int32[1, 2],
+            Int32[1],
+            Int32[1],
+            Int32[1, 2],
+            Int32[1],
+            Int32[1, 2],
+            Int32(0),
+        )
+        trials = Search.generate_trials(strat)
+        IO.write_trials(status0, trials)
+        N_trials = length(trials.strike_idx)
+
+        group_specs = [
+            ("XcorrP_hi", "XcorrP_hi", 150, 501),
+            ("XcorrP_lo", "XcorrP_lo", 300, 601),
+            ("XcorrS", "XcorrS", 300, 601),
+        ]
+
+        ref_data = h5open(db, "r") do f
+            @test String(read(f["/config/XcorrP_hi/intermediate_key"])) == "XcorrP_hi"
+            @test String(read(f["/config/XcorrP_lo/intermediate_key"])) == "XcorrP_lo"
+            @test String(read(f["/config/XcorrS/intermediate_key"])) == "XcorrS"
+            (
+                strike = read(f["/paraspace/strike"]),
+                dip = read(f["/paraspace/dip"]),
+                rake = read(f["/paraspace/rake"]),
+                iso = read(f["/paraspace/iso"]),
+                clvd = read(f["/paraspace/clvd"]),
+                obs = Dict(m => read(f["/$m/obs/1/obs"]) for (m, _, _, _) in group_specs),
+                obsn2 = Dict(m => read(f["/$m/obs/1/obs_norm2"]) for (m, _, _, _) in group_specs),
+                gfs = Dict(
+                    (m, loc, dur) => read(f["/$m/gf/$loc/1/$dur/gf"]) for
+                    (m, _, _, _) in group_specs for loc in 1:2 for dur in 1:2
+                ),
+            )
+        end
+        for (m, _, _, expected_nt) in group_specs
+            @test size(ref_data.obs[m], 2) == expected_nt
+        end
+
+        fwd_cpu64 = run_forward(db, status0; backend = "cpu", precision = "fp64")
+        @test fwd_cpu64.ok
+        cpu64_cc = Dict{String, Matrix{Float64}}()
+        h5open(status0, "r") do f
+            for (m, key, maxlag, _) in group_specs
+                cc = read(f["/intermediates/$key/cc_max"])
+                lag = read(f["/intermediates/$key/best_lag"])
+                en = read(f["/intermediates/$key/syn_energy"])
+                amp = read(f["/intermediates/$key/amp_scale"])
+                sgn = read(f["/intermediates/$key/sign_scale"])
+                cpu64_cc[key] = cc
+                n_ent = size(cc, 2)
+                @test size(cc) == (N_trials, n_ent)
+                for t in 1:N_trials
+                    loc = Int(trials.location_idx[t])
+                    dur = Int(trials.duration_idx[t])
+                    mt = sdr_to_mt(
+                        ref_data.strike[trials.strike_idx[t]],
+                        ref_data.dip[trials.dip_idx[t]],
+                        ref_data.rake[trials.rake_idx[t]],
+                        ref_data.iso[trials.iso_idx[t]],
+                        ref_data.clvd[trials.clvd_idx[t]],
+                    )
+                    for ph in 1:n_ent
+                        rb, rl = reference_cc(
+                            vec(ref_data.obs[m][ph, :]),
+                            ref_data.gfs[(m, loc, dur)][ph, :, :],
+                            mt,
+                            ref_data.obsn2[m][ph],
+                            min(maxlag, (size(ref_data.obs[m], 2) - 1) ÷ 2),
+                        )
+                        ws = reference_waveform_scale(ref_data.gfs[(m, loc, dur)][ph, :, :], mt)
+                        @test cc[t, ph] ≈ rb atol = 1e-9
+                        @test lag[t, ph] == rl
+                        @test en[t, ph] ≈ ws.energy rtol = 1e-9 atol = 1e-9
+                        @test amp[t, ph] ≈ ws.amp_scale rtol = 1e-9 atol = 1e-9
+                        @test sgn[t, ph] == ws.sign_scale
+                    end
+                end
+            end
+        end
+
+        st_f32 = joinpath(status_dir, "status_mb_f32.h5")
+        cp(status0, st_f32)
+        fwd_cpu32 = run_forward(db, st_f32; backend = "cpu", precision = "fp32")
+        @test fwd_cpu32.ok
+        h5open(st_f32, "r") do f
+            for (_, key, _, _) in group_specs
+                @test read(f["/intermediates/$key/cc_max"]) ≈ cpu64_cc[key] atol = 1e-5 rtol = 1e-5
+            end
+        end
+
+        if get(ENV, "FM_TEST_CUDA", "0") == "1"
+            st_gpu = joinpath(status_dir, "status_mb_gpu.h5")
+            cp(status0, st_gpu)
+            fwd_gpu = run_forward(db, st_gpu; backend = "cuda", precision = "fp64")
+            @test fwd_gpu.ok
+            h5open(st_gpu, "r") do f
+                for (_, key, _, _) in group_specs
+                    @test read(f["/intermediates/$key/cc_max"]) ≈ cpu64_cc[key] atol = 1e-9 rtol =
+                        1e-9
+                end
+            end
+        end
+    end
+end
+
+@testset "multi-band candidate frequency search (freq_indices = [1, 2])" begin
+    mktempdir() do dir
+        make_synthetic(dir; nsta = 3, npts = 4000)
+        config = write_test_config(dir)
+        cfg = read(config, String)
+        cfg = replace(cfg, "nt = 2000" => "nt = 4000")
+        cfg = replace(cfg, "band = (0.5, 2.0)" => "band = [(0.2, 0.8), (0.5, 2.0)]")
+        cfg = replace(
+            cfg,
+            r"Config\.freq_bands\(\) = .*" => "Config.freq_bands() = [(0.2, 0.8), (0.5, 2.0)]",
+        )
+        cfg = replace(cfg, r"Config\.durations\(\) = .*" => "Config.durations() = [0.2]")
+        write(config, cfg)
+
+        r = run_stage_script(joinpath("scripts", "input.jl"), [config])
+        @test r.ok
+        db = joinpath(dir, "database.h5")
+        status_dir = joinpath(dir, "status")
+        mkpath(status_dir)
+        status0 = joinpath(status_dir, "status_0.h5")
+        mv(joinpath(dir, "status_0.h5"), status0)
+
+        h5open(status0, "r") do f
+            @test read(f["/strategy/freq_indices"]) == Int32[1, 2]
+        end
+
+        strat = IO.Strategy(
+            Int32[1, 2],
+            Int32[1, 2],
+            Int32[1],
+            Int32[1],
+            Int32[1],
+            Int32[2],
+            Int32[1, 2],
+            Int32[1],
+            Int32(0),
+        )
+        trials = Search.generate_trials(strat)
+        IO.write_trials(status0, trials)
+        N_trials = length(trials.strike_idx)
+
+        fwd = run_forward(db, status0; backend = "cpu", precision = "fp64")
+        @test fwd.ok
+
+        h5open(db, "r") do fdb
+            strike = read(fdb["/paraspace/strike"])
+            dip = read(fdb["/paraspace/dip"])
+            rake = read(fdb["/paraspace/rake"])
+            iso = read(fdb["/paraspace/iso"])
+            clvd = read(fdb["/paraspace/clvd"])
+            obs1 = read(fdb["/XcorrP/obs/1/obs"])
+            obs2 = read(fdb["/XcorrP/obs/2/obs"])
+            @test size(obs1, 2) == 1251  # (-2, 8) at 0.8 Hz, dt=0.01
+            @test size(obs2, 2) == 501   # (-2, 8) at 2.0 Hz, dt=0.01
+            obsn1 = read(fdb["/XcorrP/obs/1/obs_norm2"])
+            obsn2 = read(fdb["/XcorrP/obs/2/obs_norm2"])
+            gf1 = read(fdb["/XcorrP/gf/2/1/1/gf"])
+            gf2 = read(fdb["/XcorrP/gf/2/2/1/gf"])
+            h5open(status0, "r") do fst
+                cc = read(fst["/intermediates/XcorrP/cc_max"])
+                lag = read(fst["/intermediates/XcorrP/best_lag"])
+                for t in 1:N_trials
+                    fidx = Int(trials.freq_idx[t])
+                    mt = sdr_to_mt(
+                        strike[trials.strike_idx[t]],
+                        dip[trials.dip_idx[t]],
+                        rake[trials.rake_idx[t]],
+                        iso[trials.iso_idx[t]],
+                        clvd[trials.clvd_idx[t]],
+                    )
+                    obs_m, obsn_v, gf_a, maxlag =
+                        fidx == 1 ? (obs1, obsn1, gf1, 375) : (obs2, obsn2, gf2, 150)
+                    for ph in 1:size(cc, 2)
+                        rb, rl =
+                            reference_cc(vec(obs_m[ph, :]), gf_a[ph, :, :], mt, obsn_v[ph], maxlag)
+                        @test cc[t, ph] ≈ rb atol = 1e-9
+                        @test lag[t, ph] == rl
+                    end
+                end
+            end
+        end
     end
 end

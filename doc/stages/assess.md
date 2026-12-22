@@ -12,12 +12,16 @@ Also emits the iteration convergence decision consumed by `driver.sh`.
 ## Usage
 
 ```bash
-julia scripts/assess.jl <database.h5> <status_N.h5>
+julia scripts/assess.jl [--modules Mod1,Mod2,...] <database.h5> <status_N.h5>
 ```
 
 When `DATA_DIR` is set in the environment, `assess.log` is written via
 `StageLog` and an empty `.decision.txt` is written into it (converged). Exit
 code 0 on success.
+
+Optional `--modules` (or env `FM_ASSESS_MODULES`, CLI takes precedence) selects
+a subset of `/config/misfit_modules` to evaluate and aggregate without rerunning
+`forward`. Existing `/misfits` is replaced on write so no stale datasets remain.
 
 Optional environment variable `FM_ASSESS_CHUNK_TRIALS` controls the trial chunk
 size for multithreaded DSL evaluation (positive integer, default `16384`).
@@ -47,9 +51,12 @@ size for multithreaded DSL evaluation (positive integer, default `16384`).
    within one shared read-only HDF5 handle pair. Legacy non-DSL extractors
    transpose via a multithreaded L1-tiled helper.
 
-1. **DSL objectives**：从 `/config/objectives` 恢复表达式树；先在主线程对齐
-   channel、按需加载所需中间量字段、按 trial 的 `freq_idx` 预计算观测原语和
-   合成 `RMSOp` 样本数（单频带以 `[N_entries × 1]` 列广播，不展开拷贝），再按
+1. **DSL objectives**：从 `/config/objectives` 恢复表达式树；按完整波形签名
+   （`phase`/`channel`/`band`/`trim`/`filter_order`/`max_lag_periods`）解析
+   基础模块，支持跨震相、跨频带自由组合（如 P `0.5–2.0 Hz` + S `0.1–0.5 Hz`）。
+   先在主线程对齐 channel、按需加载所需中间量字段、按基础模块本地频带索引
+   `local_band_idx` 预计算观测原语和合成 `RMSOp` 样本数（固定单频带或单
+   `freq_idx` 运行以 `[N_entries × 1]` 列广播，不展开拷贝），再按
    `FM_ASSESS_CHUNK_TRIALS`（默认 `16384`）分块多线程并行调用
    `Misfit.evaluate_pipeline`（含子树 CSE 去重缓存）并用 L1 分块 gather 转置
    写入输出矩阵。`lagCC` 按逐entry台站 `dt` 换算；基础运算逐元素执行，派生

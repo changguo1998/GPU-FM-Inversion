@@ -220,10 +220,62 @@ end
         end
 
         @testset "non-1 and multi-band freq_idx observations" begin
-            db_mb = joinpath(dir, "database_mb.h5")
-            cp(db, db_mb; force = true)
+            mb_dir = joinpath(dir, "mb_obs")
+            make_synthetic(mb_dir; nsta = 3, npts = 4000)
+            mb_config = write_test_config(mb_dir)
+            mb_cfg = read(mb_config, String)
+            mb_cfg = replace(mb_cfg, "nt = 2000" => "nt = 4000")
+            mb_cfg = replace(
+                mb_cfg,
+                "band = (0.5, 2.0), window = (-2, 8)" => "band = [(0.1, 0.5), (0.5, 2.0)], window = (-0.5, 2.5)",
+            )
+            mb_cfg = replace(mb_cfg, "maxlag = 3" => "maxlag = 1.5")
+            mb_cfg = replace(
+                mb_cfg,
+                r"Config\.freq_bands\(\) = .*" => "Config.freq_bands() = [(0.1, 0.5), (0.5, 2.0)]",
+            )
+            mb_cfg = replace(mb_cfg, r"Config\.durations\(\) = .*" => "Config.durations() = [0.2]")
+            mb_cfg *= """
+
+            p_fix_o = observed(P; band = (0.5, 2.0), window = (-2, 8), filter_order = 4)
+            p_fix_s = synthetic(P; band = (0.5, 2.0), window = (-2, 8), filter_order = 4)
+            Config.@objective XcorrP_fixed = 1 - maxCC(p_fix_o, p_fix_s; maxlag = 3)
+            p_fix_o_signed = ampScale(p_fix_o) * signScale(p_fix_o)
+            p_fix_s_signed = ampScale(p_fix_s) * signScale(p_fix_s)
+            Config.@objective PolarityP_fixed = abs(
+                p_fix_o_signed / energy(p_fix_o_signed)^0.5 -
+                p_fix_s_signed / energy(p_fix_s_signed)^0.5,
+            )
+            """
+            write(mb_config, mb_cfg)
+
+            @test run_stage_script(joinpath("scripts", "input.jl"), [mb_config]).ok
+            db_mb = joinpath(mb_dir, "database.h5")
+            mb_status_dir = joinpath(mb_dir, "status")
+            mkpath(mb_status_dir)
+            st_mb_base = joinpath(mb_status_dir, "status_0.h5")
+            mv(joinpath(mb_dir, "status_0.h5"), st_mb_base)
+
+            mb_strat = IO.Strategy(
+                Int32[1, 2],
+                Int32[1, 2],
+                Int32[1],
+                Int32[1],
+                Int32[1],
+                Int32[2],
+                Int32[1, 2],
+                Int32[1],
+                Int32(0),
+            )
+            mb_trials = Search.generate_trials(mb_strat)
+            IO.write_trials(st_mb_base, mb_trials)
+            N_mb = length(mb_trials.strike_idx)
+            @test N_mb == 8
+            @test run_forward(db_mb, st_mb_base).ok
+
             p_obs1 = h5open(f -> read(f["/XcorrP/obs/1/obs"]), db_mb, "r")
             s_obs1 = h5open(f -> read(f["/XcorrS/obs/1/obs"]), db_mb, "r")
+            p_fix_obs1 = h5open(f -> read(f["/XcorrP_fixed/obs/1/obs"]), db_mb, "r")
             # Band 2 has distinct amplitude scaling and shorter sample window.
             p_obs2 = p_obs1[:, 1:(end - 20)] .* 2.5
             s_obs2 = s_obs1[:, 1:(end - 10)] .* 0.5
@@ -266,12 +318,28 @@ end
                 return psr, pol
             end
 
+            function manual_fixed_pol(amp_pf, sgn_pf)
+                n_t = size(amp_pf, 2)
+                pol = Matrix{Float64}(undef, size(p_fix_obs1, 1), n_t)
+                obs_signed = [
+                    Misfit.ampScale(view(p_fix_obs1, r, :)) *
+                    Misfit.signScale(view(p_fix_obs1, r, :)) for r in axes(p_fix_obs1, 1)
+                ]
+                obs_norm = sqrt(sum(abs2, obs_signed))
+                for t in 1:n_t
+                    syn_signed = Float64.(amp_pf[:, t]) .* Float64.(sgn_pf[:, t])
+                    syn_norm = sqrt(sum(abs2, syn_signed))
+                    pol[:, t] = abs.(obs_signed ./ obs_norm .- syn_signed ./ syn_norm)
+                end
+                return pol
+            end
+
             for (label, fidx_vec) in [
-                ("all band 2", fill(Int32(2), N_trials)),
-                ("mixed bands 1 and 2", Int32[isodd(t) ? 1 : 2 for t in 1:N_trials]),
+                ("all band 2", fill(Int32(2), N_mb)),
+                ("mixed bands 1 and 2", Int32[isodd(t) ? 1 : 2 for t in 1:N_mb]),
             ]
-                st_mb = joinpath(status_dir, "status_mb_" * replace(label, " " => "_") * ".h5")
-                cp(status0, st_mb; force = true)
+                st_mb = joinpath(mb_status_dir, "status_mb_" * replace(label, " " => "_") * ".h5")
+                cp(st_mb_base, st_mb; force = true)
                 _replace_h5_dataset!(st_mb, "/trials/freq_idx", fidx_vec)
                 @test run_stage_script(joinpath("scripts", "assess.jl"), [db_mb, st_mb]).ok
                 h5open(st_mb, "r") do f
@@ -279,9 +347,13 @@ end
                     syn_es = permutedims(read(f["/intermediates/XcorrS/syn_energy"]))
                     amp_p = permutedims(read(f["/intermediates/XcorrP/amp_scale"]))
                     sgn_p = permutedims(read(f["/intermediates/XcorrP/sign_scale"]))
+                    amp_pf = permutedims(read(f["/intermediates/XcorrP_fixed/amp_scale"]))
+                    sgn_pf = permutedims(read(f["/intermediates/XcorrP_fixed/sign_scale"]))
                     exp_psr, exp_pol = manual_psr_pol(fidx_vec, syn_ep, syn_es, amp_p, sgn_p)
+                    exp_pol_fixed = manual_fixed_pol(amp_pf, sgn_pf)
                     @test read(f["/misfits/Psr"]) ≈ exp_psr atol = 1e-12
                     @test read(f["/misfits/PolarityP"]) ≈ exp_pol atol = 1e-12
+                    @test read(f["/misfits/PolarityP_fixed"]) ≈ exp_pol_fixed atol = 1e-12
                 end
             end
         end
@@ -351,6 +423,115 @@ end
                         1e-12
                 end
             end
+        end
+    end
+end
+
+@testset "multi-band assess combination and selective --modules" begin
+    mktempdir() do dir
+        make_synthetic(dir; nsta = 3, npts = 4000)
+        config = write_test_config(dir)
+        cfg = read(config, String)
+        cfg = replace(cfg, "nt = 2000" => "nt = 4000")
+        obj_start = findfirst("p_observed = ", cfg)
+        obj_end = findfirst("Config.freq_bands()", cfg)
+        new_objs = """
+        p_lo_o = observed(P; band = (0.1, 0.5), window = (-0.5, 2.5), filter_order = 4)
+        p_lo_s = synthetic(P; band = (0.1, 0.5), window = (-0.5, 2.5), filter_order = 4)
+        p_hi_o = observed(P; band = (0.5, 2.0), window = (-2, 8), filter_order = 4)
+        p_hi_s = synthetic(P; band = (0.5, 2.0), window = (-2, 8), filter_order = 4)
+        s_lo_o = observed(S; band = (0.1, 0.5), window = (-0.5, 2.5), filter_order = 4)
+        s_lo_s = synthetic(S; band = (0.1, 0.5), window = (-0.5, 2.5), filter_order = 4)
+        s_hi_o = observed(S; band = (0.5, 2.0), window = (-2, 8), filter_order = 4)
+        s_hi_s = synthetic(S; band = (0.5, 2.0), window = (-2, 8), filter_order = 4)
+
+        Config.@objective XcorrP_lo = 1 - maxCC(p_lo_o, p_lo_s; maxlag = 1.5)
+        Config.@objective XcorrP_hi = 1 - maxCC(p_hi_o, p_hi_s; maxlag = 3)
+        Config.@objective XcorrS_lo = 1 - maxCC(s_lo_o, s_lo_s; maxlag = 1.5)
+        Config.@objective XcorrS_hi = 1 - maxCC(s_hi_o, s_hi_s; maxlag = 3)
+        Config.@objective Psr_Cross =
+            abs2(log(rms(s_lo_o) / rms(p_hi_o)) - log(rms(s_lo_s) / rms(p_hi_s)))
+
+        """
+        cfg = cfg[1:(first(obj_start) - 1)] * new_objs * cfg[first(obj_end):end]
+        cfg = replace(
+            cfg,
+            r"Config\.freq_bands\(\) = .*" => "Config.freq_bands() = [(0.1, 0.5), (0.5, 2.0)]",
+        )
+        cfg = replace(cfg, r"Config\.durations\(\) = .*" => "Config.durations() = [0.2]")
+        write(config, cfg)
+
+        @test run_stage_script(joinpath("scripts", "input.jl"), [config]).ok
+        db = joinpath(dir, "database.h5")
+        status_dir = joinpath(dir, "status")
+        mkpath(status_dir)
+        status0 = joinpath(status_dir, "status_0.h5")
+        mv(joinpath(dir, "status_0.h5"), status0)
+
+        strat = IO.Strategy(
+            Int32[1, 2],
+            Int32[1, 2],
+            Int32[1],
+            Int32[1],
+            Int32[1],
+            Int32[2],
+            Int32[1],
+            Int32[1],
+            Int32(0),
+        )
+        IO.write_trials(status0, Search.generate_trials(strat))
+        @test run_forward(db, status0).ok
+
+        # Full assess across all 5 objectives.
+        r_full = run_stage_script(joinpath("scripts", "assess.jl"), [db, status0])
+        @test r_full.ok
+        h5open(status0, "r") do f
+            @test Set(String.(keys(f["/misfits"]))) ==
+                  Set(["XcorrP_lo", "XcorrP_hi", "XcorrS_lo", "XcorrS_hi", "Psr_Cross"])
+            @test isfinite(minimum(read(f["/aggregate/total"])))
+        end
+        @test run_stage_script(
+            joinpath("scripts", "output.jl"),
+            String[];
+            env = Dict("DATA_DIR" => dir),
+        ).ok
+        h5open(joinpath(dir, "output.h5"), "r") do f
+            pids = String.(read(f["/per_phase/phase_id"]))
+            @test any(id -> occursin(".P@XcorrP_hi", id), pids)
+            @test any(id -> occursin(".P@XcorrP_lo", id), pids)
+            @test any(id -> occursin(".S@XcorrS_hi", id), pids)
+            @test any(id -> occursin(".S@XcorrS_lo", id), pids)
+        end
+
+        # Selective re-assess leaves zero stale misfits and computes cross-band Psr_Cross accurately.
+        r_sel = run_stage_script(
+            joinpath("scripts", "assess.jl"),
+            ["--modules", "XcorrP_hi,XcorrS_lo,Psr_Cross", db, status0],
+        )
+        @test r_sel.ok
+        h5open(status0, "r") do f
+            @test Set(String.(keys(f["/misfits"]))) == Set(["XcorrP_hi", "XcorrS_lo", "Psr_Cross"])
+            tot = read(f["/aggregate/total"])
+            exp_tot =
+                vec(sum(read(f["/misfits/XcorrP_hi"]); dims = 1)) .+
+                vec(sum(read(f["/misfits/XcorrS_lo"]); dims = 1)) .+
+                vec(sum(read(f["/misfits/Psr_Cross"]); dims = 1))
+            @test tot ≈ exp_tot atol = 1e-12
+        end
+        @test run_stage_script(
+            joinpath("scripts", "output.jl"),
+            String[];
+            env = Dict("DATA_DIR" => dir),
+        ).ok
+        @test run_stage_script(
+            joinpath("scripts", "report.jl"),
+            String[];
+            env = Dict("DATA_DIR" => dir),
+        ).ok
+        h5open(joinpath(dir, "output.h5"), "r") do f
+            pids = String.(read(f["/per_phase/phase_id"]))
+            @test all(id -> !occursin("@", id), pids)
+            @test all(id -> endswith(id, ".P") || endswith(id, ".S"), pids)
         end
     end
 end

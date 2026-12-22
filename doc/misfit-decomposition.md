@@ -55,8 +55,10 @@ Julia assess：
 
 ## 5. /intermediates schema（status\_{N}.h5）
 
-按 **(operator, phase, channel)** 去重存储——共享 kernel 运行的实例共用一份。
-组名：`{Operator}{Phase}[_{channel}]`（如 `XcorrP`、`XcorrS_N`）。
+按 `/config/{Module}/intermediate_key` 去重存储——共享完全相同配置（算子、震相、
+通道、频带、窗长、滤波阶数、maxlag）的实例共用一份；不同频带或不同 P/S 配置各自独立。
+组名默认 `{Operator}{Phase}[_{channel}]`（如 `XcorrP`、`XcorrS_N`）；同 `(operator, phase, channel)`
+存在多种配置时，按各自首个注册模块名命名（如 `XcorrP_lo`、`XcorrP_hi`）。
 
 | 组 | 字段 | 类型 | 形状 | 含义 |
 |--------------|--------------|---------|-------------------------|------------------------------------------------|
@@ -72,8 +74,8 @@ kernel 同时记录 signed CC 最大值的 `best_k`，输出 `cc_max_out` 与
 ## 6. /config 元数据（database.h5）
 
 `/config/{ModuleName}/`：`operator`（`"Xcorr"`/`"Expression"`/`"StdDev"`）、
-`phase`（P/S，Level 1）、`output`、`channel`（Level 1 可选）、`bases`（Level 2）、
-`primitives`（Expression 所需数学原语）、`is_composed`（0/1）。
+`phase`（P/S，Level 1）、`output`、`channel`（Level 1 可选）、`intermediate_key`（Level 1）、
+`bases`（Level 2）、`primitives`（Expression 所需数学原语）、`is_composed`（0/1）。
 
 ## 7. Legacy Extractor 与 Composer 注册表
 

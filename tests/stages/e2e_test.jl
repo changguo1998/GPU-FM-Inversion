@@ -205,3 +205,56 @@ end
         end
     end
 end
+
+@testset "cross-band P/S joint inversion end-to-end" begin
+    mktempdir() do dir
+        make_synthetic(dir; nsta = 6, npts = 4000, strike = 30.0, dip = 60.0, rake = 90.0)
+        config = write_test_config(dir)
+        cfg = read(config, String)
+        cfg = replace(cfg, "nt = 2000" => "nt = 4000")
+        cfg = replace(
+            cfg,
+            "s_observed = observed(S; band = (0.5, 2.0), window = (-2, 8), filter_order = 4)" => "s_observed = observed(S; band = (0.1, 0.5), window = (-0.5, 2.5), filter_order = 4)",
+        )
+        cfg = replace(
+            cfg,
+            "s_synthetic = synthetic(S; band = (0.5, 2.0), window = (-2, 8), filter_order = 4)" => "s_synthetic = synthetic(S; band = (0.1, 0.5), window = (-0.5, 2.5), filter_order = 4)",
+        )
+        cfg = replace(
+            cfg,
+            "Config.@objective XcorrS = 1 - maxCC(s_observed, s_synthetic; maxlag = 3)" => "Config.@objective XcorrS = 1 - maxCC(s_observed, s_synthetic; maxlag = 1.5)",
+        )
+        cfg = replace(
+            cfg,
+            "Config.@objective LagS = lagCC(s_observed, s_synthetic; maxlag = 3)" => "Config.@objective LagS = lagCC(s_observed, s_synthetic; maxlag = 1.5)",
+        )
+        cfg = replace(
+            cfg,
+            r"Config\.freq_bands\(\) = .*" => "Config.freq_bands() = [(0.1, 0.5), (0.5, 2.0)]",
+        )
+        cfg = replace(
+            cfg,
+            r"Config\.locations\(\) = .*" => "Config.locations() = [(0.0, 0.0, 5.0), (0.0, 0.0, 10.0)]",
+        )
+        cfg = replace(
+            cfg,
+            r"Config\.mt_grid\(\) =[\s\S]*?\)\n?" => "Config.mt_grid() = (strike = 25:5:35, dip = 55:5:65, rake = 85:5:90, iso = [0.0], clvd = [0.0])\n",
+        )
+        cfg = replace(cfg, r"Config\.durations\(\) = .*" => "Config.durations() = [0.2]")
+        write(config, cfg)
+
+        drv = run_cmd(`bash $(joinpath(PROJECT_ROOT, "driver.sh")) --data-dir $dir`)
+        @test drv.ok
+        h5open(joinpath(dir, "output.h5"), "r") do f
+            s = f["/solution"]
+            @test read(s["depth"]) == 10.0
+            @test read(s["origin_time_shift"]) == 0.0
+            @test read(s["moment_tensor"]) ≈ sdr_to_mt(30.0, 60.0, 90.0, 0.0, 0.0) atol = 1.0e-12
+        end
+        plot_wf = run_cmd(
+            `bash $(joinpath(PROJECT_ROOT, "plot_waveforms.sh")) --data-dir $dir --backend gnuplot`,
+        )
+        @test plot_wf.ok
+        @test isfile(joinpath(dir, "figures", "waveform_comparison.png"))
+    end
+end

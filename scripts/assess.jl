@@ -195,10 +195,52 @@ function write_chunk_result!(
     return nonfinite
 end
 
-function intermediate_key(mcfg)
+function intermediate_key(mcfg)::String
+    explicit = String(get(mcfg, "intermediate_key", ""))
+    !isempty(explicit) && return explicit
     key = string(mcfg["operator"], mcfg["phase"])
-    mcfg["channel"] != "" && (key *= "_" * mcfg["channel"])
+    ch = String(get(mcfg, "channel", ""))
+    !isempty(ch) && (key *= "_" * ch)
     return key
+end
+
+function parse_assess_args(args::Vector{String})
+    cli_modules = nothing
+    positional = String[]
+    i = 1
+    while i <= length(args)
+        flag = args[i]
+        if flag == "--modules"
+            i < length(args) || error("assess: missing value for --modules")
+            cli_modules = args[i + 1]
+            i += 2
+        elseif startswith(flag, "--")
+            error("assess: unknown option '$flag'")
+        else
+            push!(positional, flag)
+            i += 1
+        end
+    end
+    length(positional) == 2 ||
+        error("Usage: julia scripts/assess.jl [--modules M1,M2,...] <database.h5> <status_N.h5>")
+    return (modules = cli_modules, db_path = positional[1], status_path = positional[2])
+end
+
+function parse_module_list(raw::AbstractString, available::Vector{String})::Vector{String}
+    selected = String[strip(s) for s in split(raw, ',') if !isempty(strip(s))]
+    isempty(selected) && error("assess: module selection list must not be empty")
+    avail_set = Set(available)
+    dedup = String[]
+    seen = Set{String}()
+    for m in selected
+        m in avail_set ||
+            error("assess: requested module '$m' not found in /config/misfit_modules ($available)")
+        if !(m in seen)
+            push!(dedup, m)
+            push!(seen, m)
+        end
+    end
+    return dedup
 end
 
 function primitive_intermediate_field(op)::String
@@ -212,8 +254,9 @@ function primitive_intermediate_field(op)::String
 end
 
 t_start = time_ns()
-db_path = ARGS[1]
-status_path = ARGS[2]
+cli = parse_assess_args(ARGS)
+db_path = cli.db_path
+status_path = cli.status_path
 
 if haskey(ENV, "DATA_DIR")
     StageLog.setup_logger!("assess", joinpath(ENV["DATA_DIR"], "assess.log"))
@@ -223,7 +266,15 @@ chunk_trials = parse_chunk_trials()
 
 # === 1. Read /config metadata ===
 cfg = IO.read_config(db_path)
-modules = cfg["misfit_modules"]
+all_modules = String.(cfg["misfit_modules"])
+env_modules = strip(get(ENV, "FM_ASSESS_MODULES", ""))
+modules = if cli.modules !== nothing
+    parse_module_list(cli.modules, all_modules)
+elseif !isempty(env_modules)
+    parse_module_list(env_modules, all_modules)
+else
+    all_modules
+end
 
 # === 2. Read alignment context ===
 stations = IO.read_stations(db_path)
@@ -294,7 +345,12 @@ function entry_dt_vector(base::String, rows::AbstractVector{<:Integer})::Vector{
     return dts
 end
 
-function evaluate_dsl_objective(name::String, db_h5::HDF5.File, status_r::HDF5.File)
+function evaluate_dsl_objective(
+    name::String,
+    db_h5::HDF5.File,
+    status_r::HDF5.File,
+    paraspace_freq::Vector{Float64},
+)
     mcfg = cfg[name]
     expr = Misfit.decode_expression(cfg["objectives"][name])
     bases = Int8(mcfg["is_composed"]) == 1 ? String.(mcfg["bases"]) : [name]
@@ -314,15 +370,52 @@ function evaluate_dsl_objective(name::String, db_h5::HDF5.File, status_r::HDF5.F
         end for base in bases
     )
     base_keys = Dict(base => intermediate_key(cfg[base]) for base in bases)
+    base_band_counts = Dict(base => length(cfg[base]["band_low"]) for base in bases)
+    function local_band_idx(base::String, fidx::Int)::Int
+        n = base_band_counts[base]
+        n == 1 && return 1
+        1 <= fidx <= n || error("assess: trial freq_idx $fidx out of range 1:$n for module $base")
+        return fidx
+    end
 
-    function waveform_base(node)::String
+    function module_bands(bcfg)::Vector{NTuple{2, Float64}}
+        bl = Int.(bcfg["band_low"])
+        bh = Int.(bcfg["band_high"])
+        return NTuple{2, Float64}[
+            (paraspace_freq[bl[i]], paraspace_freq[bh[i]]) for i in eachindex(bl)
+        ]
+    end
+
+    function waveform_base(node, call_op = nothing, call_kwargs = nothing)::String
         target_channel = something(node.channel, "")
+        target_bands = Misfit.waveform_bands(node)
+        target_trim = [Float64(node.window[1]), Float64(node.window[2])]
         candidates = filter(bases) do base
             bcfg = cfg[base]
-            bcfg["phase"] == string(node.phase) && bcfg["channel"] == target_channel
+            String(bcfg["phase"]) == string(node.phase) &&
+                String(bcfg["channel"]) == target_channel &&
+                module_bands(bcfg) == target_bands &&
+                Float64.(bcfg["trim"]) == target_trim &&
+                Int(get(bcfg, "filter_order", 4)) == node.filter_order
         end
-        length(candidates) == 1 ||
-            error("assess: objective $name cannot uniquely resolve $(node.phase) waveform base")
+        if call_op isa Union{Misfit.MaxCCOp, Misfit.LagCCOp} &&
+           call_kwargs !== nothing &&
+           hasproperty(call_kwargs, :maxlag)
+            req_ml = Float64(call_kwargs.maxlag)
+            cc_matches = filter(candidates) do base
+                Float64(cfg[base]["max_lag_periods"]) == req_ml
+            end
+            !isempty(cc_matches) && (candidates = cc_matches)
+        end
+        if length(candidates) > 1
+            # Multiple bases may share identical waveform config (e.g. XcorrP + LagP);
+            # pick the first matching base since they share the same intermediate group.
+            first_key = base_keys[first(candidates)]
+            all(b -> base_keys[b] == first_key, candidates) && return first(candidates)
+        end
+        length(candidates) == 1 || error(
+            "assess: objective $name cannot uniquely resolve $(node.phase) waveform base (matched $candidates)",
+        )
         return only(candidates)
     end
 
@@ -337,7 +430,7 @@ function evaluate_dsl_objective(name::String, db_h5::HDF5.File, status_r::HDF5.F
         op = node.op
         if op isa Union{Misfit.MaxCCOp, Misfit.LagCCOp}
             wf = node.args[1]
-            base = waveform_base(wf)
+            base = waveform_base(wf, op, node.kwargs)
             field = primitive_intermediate_field(op)
             raw_cache[(base, field)] =
                 read_intermediate_field(status_r, base_keys[base], field, length(base_ids[base]))
@@ -349,24 +442,26 @@ function evaluate_dsl_objective(name::String, db_h5::HDF5.File, status_r::HDF5.F
             op isa Union{Misfit.EnergyOp, Misfit.RMSOp} && only(node.args) isa Misfit.WaveformNode
         )
             wf = only(node.args)
-            base = waveform_base(wf)
+            base = waveform_base(wf, op, node.kwargs)
             rows = base_rows[base]
             if wf.role == :observed
                 cache_key = (base, typeof(op))
                 if !haskey(obs_prim_cache, cache_key)
                     per_freq = Dict{Int, Vector{Float64}}()
                     for fidx in unique_freqs
-                        obs = view(read_obs(db_h5, base, fidx, length(base_ids[base])), rows, :)
+                        lf = local_band_idx(base, fidx)
+                        haskey(per_freq, lf) && continue
+                        obs = view(read_obs(db_h5, base, lf, length(base_ids[base])), rows, :)
                         if op isa Misfit.EnergyOp
-                            per_freq[fidx] = Float64.(vec(sum(abs2, obs; dims = 2)))
+                            per_freq[lf] = Float64.(vec(sum(abs2, obs; dims = 2)))
                         elseif op isa Misfit.RMSOp
-                            per_freq[fidx] =
+                            per_freq[lf] =
                                 Float64.(sqrt.(vec(sum(abs2, obs; dims = 2)) ./ size(obs, 2)))
                         elseif op isa Misfit.AmpScaleOp
-                            per_freq[fidx] =
+                            per_freq[lf] =
                                 Float64[Misfit.ampScale(view(obs, row, :)) for row in axes(obs, 1)]
                         elseif op isa Misfit.SignScaleOp
-                            per_freq[fidx] =
+                            per_freq[lf] =
                                 Float64[Misfit.signScale(view(obs, row, :)) for row in axes(obs, 1)]
                         else
                             error("assess: objective $name has unsupported primitive $(typeof(op))")
@@ -385,8 +480,9 @@ function evaluate_dsl_objective(name::String, db_h5::HDF5.File, status_r::HDF5.F
                 if op isa Misfit.RMSOp && !haskey(n_samples_cache, base)
                     ns = Vector{Float64}(undef, max_freq_idx)
                     for fidx in unique_freqs
+                        lf = local_band_idx(base, fidx)
                         ns[fidx] =
-                            Float64(size(read_obs(db_h5, base, fidx, length(base_ids[base])), 2))
+                            Float64(size(read_obs(db_h5, base, lf, length(base_ids[base])), 2))
                     end
                     n_samples_cache[base] = ns
                 end
@@ -406,24 +502,26 @@ function evaluate_dsl_objective(name::String, db_h5::HDF5.File, status_r::HDF5.F
     function resolve_chunk(call, t_range::UnitRange{Int})
         op = call.op
         node = op isa Union{Misfit.MaxCCOp, Misfit.LagCCOp} ? call.args[1] : only(call.args)
-        base = waveform_base(node)
+        base = waveform_base(node, op, call.kwargs)
         rows = base_rows[base]
         if op isa Misfit.MaxCCOp
             return gather_chunk(raw_cache[(base, "cc_max")], rows, t_range)
         elseif op isa Misfit.LagCCOp
             return gather_chunk_scaled(raw_cache[(base, "best_lag")], rows, t_range, dt_cache[base])
         end
+        base_is_single = base_band_counts[base] == 1 || single_band
         if node.role == :observed
             per_freq = obs_prim_cache[(base, typeof(op))]
-            if single_band
-                return reshape(per_freq[single_fidx], :, 1)
+            if base_is_single
+                lf = base_band_counts[base] == 1 ? 1 : single_fidx
+                return reshape(per_freq[lf], :, 1)
             end
             n_rows = length(rows)
             n_cols = length(t_range)
             t0 = first(t_range) - 1
             out = Matrix{Float64}(undef, n_rows, n_cols)
             @inbounds for j in 1:n_cols
-                col = per_freq[Int(trial_freq_idx[t0 + j])]
+                col = per_freq[local_band_idx(base, Int(trial_freq_idx[t0 + j]))]
                 for i in 1:n_rows
                     out[i, j] = col[i]
                 end
@@ -434,12 +532,13 @@ function evaluate_dsl_objective(name::String, db_h5::HDF5.File, status_r::HDF5.F
                 return gather_chunk(raw_cache[(base, "syn_energy")], rows, t_range)
             elseif op isa Misfit.RMSOp
                 ns = n_samples_cache[base]
-                if single_band
+                if base_is_single
+                    f_ref = base_band_counts[base] == 1 ? first(unique_freqs) : single_fidx
                     return gather_chunk_rms(
                         raw_cache[(base, "syn_energy")],
                         rows,
                         t_range,
-                        ns[single_fidx],
+                        ns[f_ref],
                     )
                 end
                 return gather_chunk_rms_multiband(
@@ -487,7 +586,8 @@ t_eval_start = time_ns()
 db_h5 = h5open(db_path, "r")
 status_r = h5open(status_path, "r")
 try
-    for m_name in modules
+    paraspace_freq = Float64.(read(db_h5["/paraspace/frequency"]))
+    for m_name in all_modules
         grp = "/" * m_name * "/station_idx"
         haskey(db_h5, grp) && (module_station_idx[m_name] = Int32.(read(db_h5[grp])))
     end
@@ -534,7 +634,7 @@ try
     # === 4. DSL objectives: evaluate stored expression trees from primitive intermediates ===
     for m_name in modules
         m_name in dsl_names || continue
-        evaluated = evaluate_dsl_objective(m_name, db_h5, status_r)
+        evaluated = evaluate_dsl_objective(m_name, db_h5, status_r, paraspace_freq)
         misfits[m_name] = evaluated.values
         misfit_channel_id[m_name] = evaluated.channel_id
         misfit_station_idx[m_name] = evaluated.station_idx
@@ -604,9 +704,9 @@ aggregate_ms = (time_ns() - t_agg_start) / 1.0e6
 # === 7. Write misfits, indices, and aggregate hierarchy in one transaction ===
 t_write_start = time_ns()
 h5open(status_path, "r+") do f
-    !haskey(f, "misfits") && create_group(f, "misfits")
+    haskey(f, "misfits") && delete_object(f, "misfits")
+    create_group(f, "misfits")
     for (m_name, m) in misfits
-        haskey(f["misfits"], m_name) && delete_object(f["misfits"], m_name)
         f["misfits"][m_name] = m
     end
     haskey(f, "misfit_index") && delete_object(f, "misfit_index")

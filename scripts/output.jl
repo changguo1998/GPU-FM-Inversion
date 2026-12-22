@@ -31,10 +31,38 @@ function circular_strike_std(strikes::AbstractVector{<:Real}, ref::Float64)::Flo
 end
 
 function intermediate_key(mcfg)::String
+    explicit = String(get(mcfg, "intermediate_key", ""))
+    !isempty(explicit) && return explicit
     key = string(mcfg["operator"], mcfg["phase"])
     ch = String(get(mcfg, "channel", ""))
     !isempty(ch) && (key *= "_" * ch)
     return key
+end
+
+function collect_base_xcorr_names(cfg, start_names::AbstractVector{String})::Set{String}
+    visited = Set{String}()
+    bases = Set{String}()
+    stack = copy(String.(start_names))
+    while !isempty(stack)
+        m_name = pop!(stack)
+        m_name in visited && continue
+        push!(visited, m_name)
+        mcfg = get(cfg, m_name, nothing)
+        mcfg isa AbstractDict || continue
+        if Int8(get(mcfg, "is_composed", 0)) == 0
+            String(get(mcfg, "operator", "")) == "Xcorr" && push!(bases, m_name)
+        else
+            for b in String.(get(mcfg, "bases", String[]))
+                push!(stack, b)
+            end
+        end
+    end
+    return bases
+end
+
+function module_target_keys(cfg, module_name::String)::Set{String}
+    bases = collect_base_xcorr_names(cfg, [module_name])
+    return Set{String}(intermediate_key(cfg[b]) for b in bases if haskey(cfg[b], "phase"))
 end
 
 function read_intermediate_row(h5::HDF5.File, key::String, field::String, idx::Int)::Vector{Float64}
@@ -45,16 +73,6 @@ function read_intermediate_row(h5::HDF5.File, key::String, field::String, idx::I
     1 <= idx <= size(dset, 1) ||
         error("output: $path trial index $idx out of range 1:$(size(dset, 1))")
     return Float64.(vec(dset[idx, :]))
-end
-
-function module_phase_types(cfg, module_name::String)::Vector{String}
-    mcfg = get(cfg, module_name, Dict{String, Any}())
-    haskey(mcfg, "phase") && return [String(mcfg["phase"])]
-    phases = String[]
-    for base in String.(get(mcfg, "bases", String[]))
-        haskey(cfg, base) && haskey(cfg[base], "phase") && push!(phases, String(cfg[base]["phase"]))
-    end
-    return unique(phases)
 end
 
 function parse_output_args(args::Vector{String})
@@ -192,10 +210,15 @@ snapshot = h5open(db_path, "r") do db_h5
             end
         end
 
-        # Discover Xcorr base modules dynamically from /config metadata.
-        candidate_names =
+        # Discover active Xcorr base modules from evaluated misfits (and their composed bases).
+        all_cfg_names =
             haskey(cfg, "misfit_modules") ? String.(cfg["misfit_modules"]) :
             sort(collect(keys(misfits_best)))
+        active_base_names = collect_base_xcorr_names(cfg, collect(keys(misfits_best)))
+        candidate_names = [n for n in all_cfg_names if n in active_base_names]
+        for n in sort(collect(active_base_names))
+            !(n in candidate_names) && push!(candidate_names, n)
+        end
         seen_keys = Set{String}()
         xcorr_bases = Vector{NamedTuple{(:name, :phase, :key), Tuple{String, String, String}}}()
         for m_name in candidate_names
@@ -237,8 +260,10 @@ snapshot = h5open(db_path, "r") do db_h5
             syn_e = fill(NaN, n_entries)
             dot_os = fill(NaN, n_entries)
 
-            obs_path = "/$(base.name)/obs/$best_freq_idx/obs"
-            gf_path = "/$(base.name)/gf/$best_loc_idx/$best_freq_idx/$best_dur_idx/gf"
+            base_band_count = length(cfg[base.name]["band_low"])
+            local_freq_idx = base_band_count == 1 ? 1 : best_freq_idx
+            obs_path = "/$(base.name)/obs/$local_freq_idx/obs"
+            gf_path = "/$(base.name)/gf/$best_loc_idx/$local_freq_idx/$best_dur_idx/gf"
             if haskey(db_h5, obs_path) && haskey(db_h5, gf_path)
                 obs_mat = Float64.(read(db_h5[obs_path]))
                 gf_arr = Float64.(read(db_h5[gf_path]))
@@ -383,32 +408,43 @@ uncertainty = Dict{String, Any}(
 )
 
 # === 5. per_phase: entries across discovered Xcorr base modules at best_idx ===
+phase_base_count = Dict{String, Int}()
+for base in xcorr_bases
+    phase_base_count[base.phase] = get(phase_base_count, base.phase, 0) + 1
+end
+
 phase_ids = String[]
+phase_channels = String[]
+phase_keys = String[]
 stations_phase = String[]
 phase_types = String[]
-seen_pids = Set{String}()
+phase_pos = Dict{Tuple{String, String}, Int}()
 for base in xcorr_bases
+    multi = phase_base_count[base.phase] > 1
     for c in xcorr_data[base.name].chs
-        pid = string(c, ".", base.phase)
-        pid in seen_pids && continue
-        push!(seen_pids, pid)
+        pkey = (c, base.key)
+        haskey(phase_pos, pkey) && continue
+        pid = multi ? string(c, ".", base.phase, "@", base.key) : string(c, ".", base.phase)
         push!(phase_ids, pid)
+        push!(phase_channels, c)
+        push!(phase_keys, base.key)
         push!(phase_types, base.phase)
         push!(stations_phase, join(split(c, ".")[1:2], "."))
+        phase_pos[pkey] = length(phase_ids)
     end
 end
 n_phases = length(phase_ids)
-phase_pos = Dict(pid => i for (i, pid) in enumerate(phase_ids))
 
 misfit_per_module = fill(NaN, length(modules), n_phases)
 for (ri, m) in enumerate(modules)
     vals = misfits_best[m]
     mids = get(misfit_channel_id, m, String[])
     if !isempty(mids) && length(mids) == length(vals)
-        # Channel-indexed objectives may apply to more than one phase (for example PSR).
-        for ptype in module_phase_types(cfg, m)
+        # Channel-indexed objectives may apply to more than one phase/band group (e.g. PSR).
+        target_keys = module_target_keys(cfg, m)
+        for pkey_target in target_keys
             for (ei, c) in enumerate(mids)
-                pi = get(phase_pos, string(c, ".", ptype), nothing)
+                pi = get(phase_pos, (c, pkey_target), nothing)
                 pi !== nothing && (misfit_per_module[ri, pi] = vals[ei])
             end
         end
@@ -431,7 +467,7 @@ for base in xcorr_bases
     d = xcorr_data[base.name]
     if length(d.cc_row) == length(d.chs) && length(d.lag_row) == length(d.chs)
         for (i, c) in enumerate(d.chs)
-            pi = get(phase_pos, string(c, ".", base.phase), nothing)
+            pi = get(phase_pos, (c, base.key), nothing)
             if pi !== nothing
                 cross_corr[pi] = d.cc_row[i]
                 time_shift[pi] = d.lag_row[i] * stations[d.sta_idxs[i]].dt

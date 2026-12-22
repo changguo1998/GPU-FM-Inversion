@@ -65,7 +65,10 @@ Waveforms, Green's functions, and other large intermediate arrays are omitted.
   per-phase cross-correlation column is fetched via hyperslab `[best_idx, :]`
   without loading the full intermediate or misfit matrices.
 - XCorr base modules (and their canonical intermediate keys) are discovered
-  dynamically from `/config` metadata (`is_composed == 0`, `operator == "Xcorr"`).
+  dynamically from `/misfits` (plus bases referenced by active composed modules)
+  using `/config/{m}/intermediate_key` (legacy fallback `{operator}{phase}[_{channel}]`).
+  When multiple active bands share the same phase, `/per_phase/phase_id` adds
+  `@{intermediate_key}` to disambiguate rows.
 - Neighborhood uncertainty uses `thr = best + 0.05 * abs(best)` over finite
   trials, returns `0.0` for single-trial neighborhoods, and computes circular
   `strike_std` across the `0°/360°` wrap relative to `best.strike`.

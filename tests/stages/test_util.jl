@@ -76,6 +76,7 @@ using `tests/synthetic_data.jl`. Deterministic (fixed RNG seeds).
 function make_synthetic(
     dir::AbstractString;
     nsta::Int = 3,
+    npts::Int = 2000,
     stf_sigma::Float64 = 0.2,
     strike::Float64 = 30.0,
     dip::Float64 = 60.0,
@@ -95,6 +96,8 @@ function make_synthetic(
         dir,
         "--nsta",
         string(nsta),
+        "--npts",
+        string(npts),
         "--stf-sigma",
         string(stf_sigma),
         "--strike",

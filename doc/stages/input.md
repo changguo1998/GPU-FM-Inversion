@@ -34,10 +34,10 @@ Runs once at the start of the pipeline (before the main loop). Reads `config.jl`
       与 /trials/location_idx), 同深度不同震中不会冲突
 
 6. 预处理波形 (Layer 0 共享预处理 + 算子 process)
-   ├─ Layer 0: 对每个频带和 duration 候选, GF 逐分量卷积 Gaussian STF，
-   │    再与 obs 一起执行 Signal.preprocess_waveform!（duration 为 σ，单位秒）
-   ├─ 算子 process(): XcorrP/XcorrS 分别输出 obs/obs_norm2 + per-lag
-   │    synamp_lag[depth][band][duration] + dot_obs_gf_lag[band][duration]
+   ├─ Layer 0: 对每个 (freq_band, filter_order) 与 duration 候选, GF 逐分量卷积 Gaussian STF，
+   │    再与 obs 一起执行 Signal.preprocess_waveform!(...; order=filter_order)
+   ├─ 算子 process(): 按模块独立过滤 channel（如有）与多频带公共窗，输出 obs/obs_norm2 + per-lag
+   │    synamp_lag[loc][local_band][duration] + dot_obs_gf_lag[local_band][duration]
    └─ 各深度独立预处理 GF；Expression 复用 XCorr 窗口，不产生独立预处理数据
 
 
@@ -59,7 +59,7 @@ Runs once at the start of the pipeline (before the main loop). Reads `config.jl`
    └─ IO.Strategy(strike_indices=[1..n_strikes], dip_indices=[1..n_dips],
                    rake_indices=[1..n_rakes], iso_indices=[1..n_isos],
                    clvd_indices=[1..n_clvds], location_indices=[1..n_locations],
-                   freq_indices=[1..n_bands], duration_indices=[1..n_durations],
+                   freq_indices=[1..n_search_bands], duration_indices=[1..n_durations],
                    iteration=0)
    └─ IO.write_strategy(status0_path, strategy)
 ```
@@ -92,7 +92,7 @@ Runs once at the start of the pipeline (before the main loop). Reads `config.jl`
 | 位置 | 存什么 | 示例 |
 |--------------|--------------------------------------------------------|--------------------------------------------------------------------------------|
 | `/paraspace` | 展开的浮点值 (`Float64[N]`) | `strike[72]`, `dip[19]`, `rake[37]`, `iso[2]`, `clvd[2]`, `latitude[4]`, `longitude[4]`, `depth[4]`, `frequency[2]`, `duration[3]` |
-| `/config` | 算法参数和元数据，可含模块参数引用，不含物理浮点参数值 | `misfit_modules`, `gf_moment`, `magnitude_method`, `{ModuleName}/trim`, `max_lag_periods`, `band_low/high` |
+| `/config` | 算法参数和元数据，可含模块参数引用，不含物理浮点参数值 | `misfit_modules`, `gf_moment`, `magnitude_method`, `{ModuleName}/{trim, max_lag_periods, band_low, band_high, intermediate_key}` |
 | `/strategy` | 整数索引 (`Int32[N]`) 指向 `/paraspace` | `strike_indices`, `dip_indices`, `rake_indices`, `iso_indices`, `clvd_indices`, `location_indices`, `freq_indices`, `duration_indices`, `iteration` |
 
 关于频率：`Config.freq_bands()` 返回 `[(low, high), ...]`，input.jl 提取所有唯一边界、排序后写入 `/paraspace/frequency`。Freq-dependent 模块（XCorr/Psr）通过 `band_low()`/`band_high()` 指向该数组；`/strategy` 保存 `freq_indices`（1..N_bands）作为迭代搜索范围。

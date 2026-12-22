@@ -28,15 +28,42 @@ function best_trial_row(
 end
 
 function intermediate_key(mcfg)::String
+    explicit = String(get(mcfg, "intermediate_key", ""))
+    !isempty(explicit) && return explicit
     key = string(mcfg["operator"], mcfg["phase"])
     ch = String(get(mcfg, "channel", ""))
     !isempty(ch) && (key *= "_" * ch)
     return key
 end
 
-function discover_phase_modules(cfg, database::HDF5.File)
-    candidate_names =
+function active_base_names(cfg, status::HDF5.File)::Set{String}
+    haskey(status, "/misfits") || return Set{String}()
+    visited = Set{String}()
+    bases = Set{String}()
+    stack = String.(keys(status["/misfits"]))
+    while !isempty(stack)
+        m_name = pop!(stack)
+        m_name in visited && continue
+        push!(visited, m_name)
+        mcfg = get(cfg, m_name, nothing)
+        mcfg isa AbstractDict || continue
+        if Int8(get(mcfg, "is_composed", 0)) == 0
+            String(get(mcfg, "operator", "")) == "Xcorr" && push!(bases, m_name)
+        else
+            for b in String.(get(mcfg, "bases", String[]))
+                push!(stack, b)
+            end
+        end
+    end
+    return bases
+end
+
+function discover_phase_modules(cfg, database::HDF5.File, status::HDF5.File)
+    all_names =
         haskey(cfg, "misfit_modules") ? String.(cfg["misfit_modules"]) : sort(collect(keys(cfg)))
+    active = active_base_names(cfg, status)
+    preferred = [n for n in all_names if n in active]
+    candidate_names = isempty(preferred) ? all_names : preferred
     found = Dict{String, NamedTuple{(:name, :phase, :key), Tuple{String, String, String}}}()
     found_is_full = Dict{String, Bool}()
     for m_name in candidate_names
@@ -135,9 +162,8 @@ h5open(database_path, "r") do database
     frequencies = Float64.(read(database["/paraspace/frequency"]))
     durations = Float64.(read(database["/paraspace/duration"]))
     duration = durations[duration_index]
-    phase_modules = discover_phase_modules(cfg, database)
-
     h5open(status_path, "r") do status
+        phase_modules = discover_phase_modules(cfg, database, status)
         for phase in ("P", "S")
             if !haskey(phase_modules, phase)
                 for station_index in eachindex(station_ids)
@@ -155,7 +181,17 @@ h5open(database_path, "r") do database
             length(station_indices) == channel_count ||
                 error("$module_name channel and station indices differ in length")
 
-            saved_observed = Float64.(read(database["$module_path/obs/$frequency_index/obs"]))
+            trim = Float64.(read(database["/config/$module_name/trim"]))
+            band_low_indices = Int.(read(database["/config/$module_name/band_low"]))
+            band_high_indices = Int.(read(database["/config/$module_name/band_high"]))
+            local_frequency_index = length(band_low_indices) == 1 ? 1 : frequency_index
+            filter_order_path = "/config/$module_name/filter_order"
+            filter_order =
+                haskey(database, filter_order_path) ? Int(read(database[filter_order_path])) : 4
+            low_frequency = frequencies[band_low_indices[local_frequency_index]]
+            high_frequency = frequencies[band_high_indices[local_frequency_index]]
+
+            saved_observed = Float64.(read(database["$module_path/obs/$local_frequency_index/obs"]))
             size(saved_observed, 1) == channel_count ||
                 error("unexpected $module_name observation shape: $(size(saved_observed))")
 
@@ -164,15 +200,6 @@ h5open(database_path, "r") do database
             lags = Int.(best_trial_row(status, lag_path, best_index, trial_count, channel_count))
             correlations =
                 Float64.(best_trial_row(status, cc_path, best_index, trial_count, channel_count))
-
-            trim = Float64.(read(database["/config/$module_name/trim"]))
-            band_low_indices = Int.(read(database["/config/$module_name/band_low"]))
-            band_high_indices = Int.(read(database["/config/$module_name/band_high"]))
-            filter_order_path = "/config/$module_name/filter_order"
-            filter_order =
-                haskey(database, filter_order_path) ? Int(read(database[filter_order_path])) : 4
-            low_frequency = frequencies[band_low_indices[frequency_index]]
-            high_frequency = frequencies[band_high_indices[frequency_index]]
             sample_count = size(saved_observed, 2)
             ref_dt = isempty(station_indices) ? station_dt[1] : station_dt[station_indices[1]]
 

@@ -237,24 +237,25 @@ for s in stations
     ch_dt["$(s.network).$(s.station).$(s.channel)"] = s.dt
 end
 
-# collect unique (low_cut, high_cut) bands from all freq-dependent modules
-all_bands = Set{Tuple{Float64, Float64}}()
+# collect unique (low_cut, high_cut, filter_order) preprocessing variants from all freq-dependent modules
+all_bands = Set{Tuple{Float64, Float64, Int}}()
 for (_, mod) in module_instances
     mod.is_freq_dependent() || continue
     bl, bh = mod.band_low(), mod.band_high()
+    fo = isdefined(mod, :filter_order) ? Int(mod.filter_order()) : 4
     for i in 1:length(bl)
-        push!(all_bands, (freq_vals[bl[i]], freq_vals[bh[i]]))
+        push!(all_bands, (freq_vals[bl[i]], freq_vals[bh[i]], fo))
     end
 end
 
-prepro_obs = Dict{Tuple{Float64, Float64}, Dict{String, Vector{Float64}}}()       # (lo,hi) -> ch_id -> wf
-prepro_gf = Dict{Tuple{Float64, Float64, Int}, Dict{Int, Dict{String, Matrix{Float64}}}}()  # (lo,hi,duration_idx) -> loc_idx -> ch_id -> gf
-for (lo, hi) in all_bands
+prepro_obs = Dict{Tuple{Float64, Float64, Int}, Dict{String, Vector{Float64}}}()       # (lo,hi,order) -> ch_id -> wf
+prepro_gf = Dict{Tuple{Float64, Float64, Int, Int}, Dict{Int, Dict{String, Matrix{Float64}}}}()  # (lo,hi,order,duration_idx) -> loc_idx -> ch_id -> gf
+for (lo, hi, fo) in all_bands
     po = Dict{String, Vector{Float64}}()
     for (ch_id, wf_raw) in channel_data
-        po[ch_id] = Signal.preprocess_waveform!(copy(wf_raw), ch_dt[ch_id], lo, hi)
+        po[ch_id] = Signal.preprocess_waveform!(copy(wf_raw), ch_dt[ch_id], lo, hi; order = fo)
     end
-    prepro_obs[(lo, hi)] = po
+    prepro_obs[(lo, hi, fo)] = po
     for (duration_idx, duration) in enumerate(durations)
         pg = Dict{Int, Dict{String, Matrix{Float64}}}()
         for loc_idx in 1:n_locations
@@ -264,19 +265,20 @@ for (lo, hi) in all_bands
                     g = copy(gf_raw)
                     for c in 1:size(g, 2)
                         g[:, c] = Signal.convolve_gaussian_stf(g[:, c], duration, ch_dt[ch_id])
-                        g[:, c] = Signal.preprocess_waveform!(g[:, c], ch_dt[ch_id], lo, hi)
+                        g[:, c] =
+                            Signal.preprocess_waveform!(g[:, c], ch_dt[ch_id], lo, hi; order = fo)
                     end
                     pd[ch_id] = g
                 end
             end
             pg[loc_idx] = pd
         end
-        prepro_gf[(lo, hi, duration_idx)] = pg
+        prepro_gf[(lo, hi, fo, duration_idx)] = pg
     end
 end
 
 # Polarity and PSR expressions reuse XCorr's preprocessed windows and reductions.
-@info "  Layer 0 complete: $(length(prepro_obs)) bands x $n_durations durations x $n_locations locations x $(length(channel_data)) channels"
+@info "  Layer 0 complete: $(length(prepro_obs)) (band,order) variants x $n_durations durations x $n_locations locations x $(length(channel_data)) channels"
 
 # Shared preprocessing context (NamedTuple keeps helper signatures compact).
 ctx = (
@@ -330,13 +332,65 @@ function merge_duration_result(prev, r, duration_idx)
     return prev
 end
 
+"""Filter phase entries so multi-band modules share an identical channel_id list."""
+function filter_common_band_phases(mod, phases_pt, ptype, ctx, band_low, band_high, fo)
+    length(band_low) <= 1 && return phases_pt
+    min_hi = minimum(ctx.freq_vals[hi_i] for hi_i in band_high)
+    trim_win = mod.trim()
+    pre_periods = abs(trim_win[1])
+    post_periods = abs(trim_win[2])
+    filtered = Tuple{String, Int}[]
+    for (pid, si) in phases_pt
+        s = ctx.stations[si]
+        dt = s.dt
+        pick = ctx.picks[ctx.station_to_idx[s.id]]
+        ch_id = "$(s.network).$(s.station).$(s.channel)"
+        # Check obs availability under every band of this module.
+        obs_ok = true
+        n_samples = 0
+        for local_idx in 1:length(band_low)
+            lo = ctx.freq_vals[band_low[local_idx]]
+            hi = ctx.freq_vals[band_high[local_idx]]
+            obs_full = get(ctx.prepro_obs[(lo, hi, fo)], ch_id, nothing)
+            if obs_full === nothing
+                obs_ok = false
+                break
+            end
+            n_samples = length(obs_full)
+        end
+        obs_ok || continue
+        begin_unix = IO.parse_time_iso(s.begin_time)
+        pick_time = IO.parse_time_iso(getfield(pick, ctx.pf[ptype]))
+        arrival_sample = if isnan(begin_unix) || isnan(pick_time)
+            n_samples ÷ 2
+        else
+            clamp(round(Int, (pick_time - begin_unix) / dt) + 1, 1, n_samples)
+        end
+        pre_n = max(1, round(Int, pre_periods / min_hi / dt))
+        post_n = max(1, round(Int, post_periods / min_hi / dt))
+        nt_win = pre_n + post_n + 1
+        start_idx = max(1, arrival_sample - pre_n)
+        end_idx = min(n_samples, arrival_sample + post_n)
+        (end_idx - start_idx + 1 >= nt_win) || continue
+        push!(filtered, (pid, si))
+    end
+    return filtered
+end
+
 """Preprocess one module and merge its result; return nothing when no data is valid.
 
 Frequency-dependent modules are merged across bands; other modules run once."""
-function preprocess_module(mod, phases_pt, ptype, ctx, prev)
+function preprocess_module(mod, phases_pt, ptype, ctx, prev, channel_filter = nothing)
     if mod.is_freq_dependent()
         band_low = mod.band_low()
         band_high = mod.band_high()
+        fo = isdefined(mod, :filter_order) ? Int(mod.filter_order()) : 4
+        if channel_filter !== nothing && !isempty(channel_filter)
+            phases_pt =
+                [(pid, si) for (pid, si) in phases_pt if ctx.stations[si].channel == channel_filter]
+        end
+        phases_pt = filter_common_band_phases(mod, phases_pt, ptype, ctx, band_low, band_high, fo)
+        isempty(phases_pt) && return prev
         result = prev
         for local_idx in 1:length(band_low)
             lo = ctx.freq_vals[band_low[local_idx]]
@@ -348,8 +402,8 @@ function preprocess_module(mod, phases_pt, ptype, ctx, prev)
                     ctx.stations,
                     ctx.picks,
                     ctx.station_to_idx,
-                    ctx.prepro_obs[(lo, hi)],
-                    ctx.prepro_gf[(lo, hi, duration_idx)],
+                    ctx.prepro_obs[(lo, hi, fo)],
+                    ctx.prepro_gf[(lo, hi, fo, duration_idx)],
                     ctx.location_indices,
                     hi,
                     local_idx,
@@ -375,7 +429,8 @@ for ptype in phase_types
     for (m_name, mod) in module_instances
         Config.phase_type(Symbol(m_name)) != ptype && continue
         prev = get(module_results, m_name, nothing)
-        result = preprocess_module(mod, phases_pt, ptype, ctx, prev)
+        ch_filter = Config.channel_of(Symbol(m_name))
+        result = preprocess_module(mod, phases_pt, ptype, ctx, prev, ch_filter)
         result !== nothing && (module_results[m_name] = result)
     end
 end
@@ -419,6 +474,7 @@ end
 
 # Write /config/{ModuleName}/.
 # Level 1 instances have an inner module and preprocessing parameters.
+inter_keys = Config.intermediate_key_map(misfit_modules)
 for (m_name, mod) in module_instances
     sym = Symbol(m_name)
     cfg_entry = Dict{String, Any}()
@@ -448,6 +504,7 @@ for (m_name, mod) in module_instances
     cfg_entry["phase"] = Config.phase_type(sym)
     ch = Config.channel_of(sym)
     cfg_entry["channel"] = ch === nothing ? "" : ch
+    haskey(inter_keys, m_name) && (cfg_entry["intermediate_key"] = inter_keys[m_name])
     db_config[m_name] = cfg_entry
 end
 
@@ -576,6 +633,19 @@ mod_summary = join(
 # /strategy: full index ranges into /paraspace for all 8 axes, iteration 0.
 @info "Writing status_0.h5 ..."
 
+# Determine search-axis band count: fixed-band modules have length 1; multi-band
+# candidate-search modules must share the same length > 1.
+band_lens = Int[
+    length(mod.band_low()) for
+    mod in values(module_instances) if mod.is_freq_dependent() && isdefined(mod, :band_low)
+]
+n_search_bands = isempty(band_lens) ? n_bands : maximum(band_lens)
+for blen in band_lens
+    (blen == 1 || blen == n_search_bands) || error(
+        "incompatible candidate band counts across modules: $band_lens (expected 1 or $n_search_bands)",
+    )
+end
+
 strategy = IO.Strategy(
     Int32.(1:n_strikes),
     Int32.(1:n_dips),
@@ -583,7 +653,7 @@ strategy = IO.Strategy(
     Int32.(1:n_isos),
     Int32.(1:n_clvds),
     Int32.(1:n_locations),
-    Int32.(1:n_bands),
+    Int32.(1:n_search_bands),
     Int32.(1:n_durations),
     Int32(0),
 )
