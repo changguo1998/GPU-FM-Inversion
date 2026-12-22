@@ -11,6 +11,7 @@ report.md
 driver.log
 input.log
 preprocess.log
+assess.log
 output.log
 report.log
 .decision.txt

@@ -12,6 +12,7 @@ rm -f \
     "$SCRIPT_DIR/driver.log" \
     "$SCRIPT_DIR/input.log" \
     "$SCRIPT_DIR/preprocess.log" \
+    "$SCRIPT_DIR/assess.log" \
     "$SCRIPT_DIR/output.log" \
     "$SCRIPT_DIR/report.log" \
     "$SCRIPT_DIR/.decision.txt"
