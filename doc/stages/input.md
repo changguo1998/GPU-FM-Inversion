@@ -95,7 +95,7 @@ Runs once at the start of the pipeline (before the main loop). Reads `config.jl`
 | `/config` | 算法参数和元数据，可含模块参数引用，不含物理浮点参数值 | `misfit_modules`, `gf_moment`, `magnitude_method`, `{ModuleName}/{trim, max_lag_periods, band_low, band_high, intermediate_key}` |
 | `/strategy` | 整数索引 (`Int32[N]`) 指向 `/paraspace` | `strike_indices`, `dip_indices`, `rake_indices`, `iso_indices`, `clvd_indices`, `location_indices`, `freq_indices`, `duration_indices`, `iteration` |
 
-关于频率：`Config.freq_bands()` 返回 `[(low, high), ...]`，input.jl 提取所有唯一边界、排序后写入 `/paraspace/frequency`。Freq-dependent 模块（XCorr/Psr）通过 `band_low()`/`band_high()` 指向该数组；`/strategy` 保存 `freq_indices`（1..N_bands）作为迭代搜索范围。
+关于频率：`Config.freq_bands()` 定义允许的频带池 `[(low, high), ...]`，`input.jl` 提取所有唯一边界、排序后写入 `/paraspace/frequency`。Level 1 频带相关模块通过 `band_low()`/`band_high()` 指向该数组（固定单频带模块长度为 `1`，候选频带搜索模块长度为 `K > 1`，所有 `K > 1` 模块必须共享相同的 `K`）。`/strategy/freq_indices` 保存 `1:n_search_bands`，其中 `n_search_bands = max(length(band_low))`（全部为固定单频带模块时为 `1`）。
 
 ## Responsibilities
 

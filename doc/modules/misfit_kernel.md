@@ -82,8 +82,9 @@ energy_out   // optional [N_phases × N_trials] center-lag energy
 and `sign_scale`, the sign of whichever global minimum/maximum occurs first.
 One work item handles one `(phase, trial)` pair; OpenMP (`launch_waveform_openmp`)
 uses 8-trial SIMD blocking matching the work item bit-for-bit, and CUDA calls
-the same work item. Both `XcorrP` and `XcorrS` outputs are written when waveform
-scaling is active.
+the same work item. Outputs are written for every active XCorr intermediate
+group (`active_groups`, keyed by `intermediate_key`) when waveform scaling is
+active.
 
 Legacy standalone Polarity (`polarity_kernel.h`) and PSR (`psr_kernel.h`) kernel
 headers have been removed from `forward/src/kernels/`; active PSR and polarity

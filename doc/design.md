@@ -56,7 +56,7 @@ input.jl (once) → loop: [preprocess → forward → assess → [repeat]] → o
 | `database.h5` | `/config` | **参数**：模块设置和算法元数据；可含模块参数引用，不存物理参数值 | `misfit_modules`, `{ModuleName}/trim`, `band_low/high` |
 | `status_{N}.h5` | `/strategy` | **网格定义**：全部 8 轴整数索引指向 `/paraspace` | `strike_indices`, `dip_indices`, `rake_indices`, `iso_indices`, `clvd_indices`, `location_indices`, `freq_indices`, `duration_indices`, `iteration` |
 
-规则：`/paraspace` 只存物理浮点值；`/strategy` 和 `/trials` 存搜索轴索引；`/config` 存算法参数及模块参数引用。`freq_indices` 选搜索频带（1..N_bands），模块经 `/config/{ModuleName}/{band_low,band_high}` 指向 `/paraspace/frequency`；`location_indices` 选 3D 震源位置 `(lat, lon, depth)`；`iso_indices`/`clvd_indices` 选 Zhu & Ben-Zion (2013) 非双力偶分量；发震时刻在 `output.jl` 由最优试次各震相 `best_lag * dt` 派生，不做网格搜索。
+规则：`/paraspace` 只存物理浮点值；`/strategy` 和 `/trials` 存搜索轴索引；`/config` 存算法参数及模块参数引用。`freq_indices` 保存 `1..n_search_bands`（固定单频带模块锁定本地频带 `1`，候选频带搜索模块随 `freq_idx` 切换 `1..K`），各模块经 `/config/{ModuleName}/{band_low,band_high}` 指向 `/paraspace/frequency`；`forward` 按 `/config/{ModuleName}/intermediate_key` 为不同波形/maxlag 签名独立建组并写入 `/intermediates/{intermediate_key}`，`assess.jl` 支持跨震相/跨频带组合及 `--modules` / `FM_ASSESS_MODULES` 选择性重算；`location_indices` 选 3D 震源位置 `(lat, lon, depth)`；`iso_indices`/`clvd_indices` 选 Zhu & Ben-Zion (2013) 非双力偶分量；发震时刻与标量地震矩/矩震级（`M0`/`Mw`）在 `output.jl` 中基于最优试次派生，不做网格搜索。
 
 ## Key Design Rules
 
@@ -91,7 +91,7 @@ p_syn = synthetic(P; band = (0.5, 2.0), window = (-2, 8), filter_order = 4)
 Config.@objective XcorrP = 1 - maxCC(p_obs, p_syn; maxlag = 3)
 ```
 
-`input.jl` 将表达式编译为基础 XCorr 计算和通用 `Expression` 依赖；forward 按原语需求产出中间量，assess 解释完整表达式。
+`input.jl` 将表达式编译为基础 XCorr 计算和通用 `Expression` 依赖：`observed`/`synthetic` 的 `band` 支持单个 `(lo, hi)` 或候选频带列表 `[(lo1, hi1), ...]`，不同的 `(phase, band, window, channel, filter_order, maxlag)` 签名映射到独立的 `/intermediates/{intermediate_key}` 分组。forward 按原语需求产出中间量，assess 解释完整表达式。
 
 多实例/多输出扩展见 `doc/misfit-decomposition.md`。
 

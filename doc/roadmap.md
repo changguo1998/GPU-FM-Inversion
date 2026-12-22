@@ -7,11 +7,11 @@
 | 范围 | 实现 |
 |--------------|------------------------------------------------------------------------------------------------|
 | 数据与预处理 | `input.jl`、Layer 0 共享预处理、XCorr P/S reductions、Gaussian STF duration 候选 |
-| 目标函数 DSL | 六个数学原语、表达式序列化、基础 XCorr 编译、通用 Expression 编译与 assess 求值 |
+| 目标函数 DSL | 六个数学原语、表达式序列化、基础 XCorr 编译、通用 Expression 编译与 assess 求值；支持多频带 `band` 配置（固定多频带与候选频带搜索）及 `intermediate_key` 映射 |
 | 搜索空间 | strike/dip/rake/iso/clvd/location/frequency/duration 全参数索引化（3D 震源点与非 DC）、8 轴笛卡尔积与预算约束初始采样规划 |
-| Forward | OpenMP CPU/CUDA 共用 XCorr/能量/振幅/符号公式；Zhu & Ben-Zion (2013) 非 DC 矩张量；CUDA 显存复用、分批、preflight 与 HDF5 事务提交 |
-| Assess | DSL 通用表达式求值、XCorr、signed lag、PSR、归一化极性、composer 框架与单轮收敛决策 |
-| 输出 | `output.h5`（含 3D 位置、ISO/CLVD、派生发震时刻与逐震相时移）、机器可读 `result.toml`、人工可读 `report.md` |
+| Forward | OpenMP CPU/CUDA 共用 XCorr/能量/振幅/符号公式；按 `intermediate_key` 独立分组计算多频带与 P/S 震相；Zhu & Ben-Zion (2013) 非 DC 矩张量；CUDA 显存复用、分批、preflight 与 HDF5 事务提交 |
+| Assess | DSL 通用表达式求值、XCorr、signed lag、PSR、归一化极性、跨震相/跨频带组合、`--modules` / `FM_ASSESS_MODULES` 选择性重算、composer 框架与单轮收敛决策 |
+| 输出 | `output.h5`（含 3D 位置、ISO/CLVD、派生发震时刻、标量地震矩 `M0` 与矩震级 `Mw` 估计及逐震相时移）、机器可读 `result.toml`、人工可读 `report.md` |
 | 编排 | `driver.sh` 贯通 input → preprocess → forward → assess → output → report |
 | 验证 | package/stage 测试、CPU/GPU parity、CUDA e2e、compute-sanitizer 与失败恢复 |
 

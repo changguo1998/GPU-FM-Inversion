@@ -34,6 +34,8 @@ bash driver.sh --data-dir <dir> [--trial-budget <N>] [--magnitude-method <method
 
 `FM_FORWARD_EXE` 可指定 CPU-only 或 CUDA build。`FM_FORWARD_BACKEND`、
 `FM_CUDA_BATCH_TRIALS` 由 forward 解析，详见 `doc/stages/forward.md`。
+`FM_ASSESS_MODULES` 透传给 `assess.jl` 用于选择性重算指定模块，详见
+`doc/stages/assess.md`。
 `FM_JULIA_THREADS` 控制传给 Julia 阶段的 `--threads`（默认 `auto`）。
 
 ## Outputs

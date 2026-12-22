@@ -36,7 +36,7 @@ CPU-only build 不启用 CUDA language、不链接 cudart。CUDA build 仍可强
 
 | File | Access | Used for |
 |---------------|------------|----------------------------------------------------------------------------------|
-| `database.h5` | read-only | `/paraspace` axis values, `/config/{Module}`, `/XcorrP|XcorrS/obs|gf`,`/station` |
+| `database.h5` | read-only | `/paraspace` axis values, `/config/{Module}`, `/{ModuleName}/obs|gf`, `/station` |
 | `status_N.h5` | read-write | `/trials` (read), `/intermediates/*` (write) |
 
 ### Lag half-width is derived per group and per band from config

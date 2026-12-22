@@ -36,12 +36,18 @@ bash plot_waveforms.sh --data-dir <dir> --backend gnuplot
 
 `scripts/extract_waveform_comparison.jl` finds the best trial in the latest
 status file (rejecting empty or non-finite aggregate misfits), dynamically
-discovers Xcorr `P`/`S` base modules from `/config` (preferring full-component
-modules and using their canonical `/intermediates/{operator}{phase}[_{channel}]`
-keys), reads only the best-trial row via HDF5 hyperslab slicing, reconstructs
-synthetic waveforms from the selected Green's functions and solution moment
-tensor, and applies each channel's signed `best_lag` to the full preprocessed
-waveform before trimming the plotting window. If one phase is absent, it emits
+discovers Xcorr `P`/`S` base modules from `/config` (preferring active base
+modules present in `status:/misfits` or referenced by active composed modules
+before falling back to all configured modules, preferring full-component
+modules per phase, and resolving each module's intermediate group via
+`/config/<module>/intermediate_key` with legacy fallback
+`{operator}{phase}[_{channel}]`), reads only the best-trial row via HDF5
+hyperslab slicing, resolves each module's local frequency band index as
+`length(band_low) == 1 ? 1 : frequency_index` when reading saved `obs` and
+filtering full waveforms, reconstructs synthetic waveforms from the selected
+Green's functions and solution moment tensor, and applies each channel's signed
+`best_lag` to the full preprocessed waveform before trimming the plotting
+window. If one phase is absent, it emits
 an empty NaN placeholder panel so the remaining phase still plots cleanly. When
 `/config/<module>/filter_order` is absent, it defaults to `4`. Before writing
 temporary Gnuplot data, it separately verifies the stored `cc_max` using the
