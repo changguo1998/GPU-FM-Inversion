@@ -55,6 +55,7 @@ target_include_directories(forward_core PUBLIC src)
 target_link_libraries(forward_core PUBLIC OpenMP::OpenMP_CXX hdf5)
 target_compile_options(forward_core PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>
+    $<$<COMPILE_LANGUAGE:CXX>:-fno-math-errno>
     $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>
 )
 
@@ -65,7 +66,7 @@ endif()
 
 add_executable(forward src/main.cpp)
 target_link_libraries(forward PRIVATE forward_core)
-target_compile_options(forward PRIVATE -ffp-contract=off)
+target_compile_options(forward PRIVATE -ffp-contract=off -fno-math-errno)
 
 if(BUILD_TESTING)
     add_executable(preflight_test tests/preflight_test.cpp)
@@ -82,10 +83,12 @@ if(BUILD_TESTING)
 
     add_executable(xcorr_math_test tests/xcorr_math_test.cpp)
     target_link_libraries(xcorr_math_test PRIVATE forward_core)
+    target_compile_options(xcorr_math_test PRIVATE -ffp-contract=off -fno-math-errno)
     add_test(NAME xcorr_math COMMAND xcorr_math_test)
 
     add_executable(waveform_math_test tests/waveform_math_test.cpp)
     target_link_libraries(waveform_math_test PRIVATE forward_core)
+    target_compile_options(waveform_math_test PRIVATE -ffp-contract=off -fno-math-errno)
     add_test(NAME waveform_math COMMAND waveform_math_test)
 
     add_executable(mt_utils_test tests/mt_utils_test.cpp)

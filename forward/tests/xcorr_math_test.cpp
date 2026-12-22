@@ -208,6 +208,71 @@ void test_fp32_normalized_parity_and_range() {
     }
 }
 
+void test_fp32_simd_edge_cases() {
+    constexpr int n_phases = 4;
+    constexpr int n_trials = 17; // 16-trial SIMD block + 1-trial tail
+    constexpr int maxlag = 1;
+    constexpr int cc_rows = 2 * maxlag + 1;
+
+    std::vector<float> mt(n_trials * 6, 0.0f);
+    // Trial 0 is zero MT -> degenerate syn_norm2 <= 1e-12f inside the first SIMD block.
+    for (int t = 1; t < n_trials; ++t)
+        mt[static_cast<size_t>(t) * 6] = 1.0f;
+
+    const float cc_vals[n_phases][cc_rows] = {
+        {-0.9f, -0.5f, -0.7f}, // phase 0: all negative -> -0.5 at lag 0
+        {0.5f, 0.5f, 0.4f},    // phase 1: exact tie -> 0.5 at lag -1
+        {1.05f, 0.5f, 0.2f},   // phase 2: exceeds +1 -> clamp to +1.0 at lag -1
+        {-1.05f, -1.2f, -1.1f} // phase 3: exceeds -1 -> clamp to -1.0 at lag -1
+    };
+
+    std::vector<float> cc(n_phases * cc_rows * 6, 0.0f);
+    std::vector<float> synamp(n_phases * cc_rows * fm::XCORR_GRAM_SIZE, 0.0f);
+    const double syn_scale[n_phases] = {1.0, 1.0, 1.0, 1.0};
+    const uint8_t obs_valid[n_phases] = {1, 1, 1, 1};
+    for (int p = 0; p < n_phases; ++p) {
+        for (int k = 0; k < cc_rows; ++k) {
+            cc[(static_cast<size_t>(p) * cc_rows + k) * 6] = cc_vals[p][k];
+            synamp[(static_cast<size_t>(p) * cc_rows + k) * fm::XCORR_GRAM_SIZE] = 1.0f;
+        }
+    }
+
+    const size_t out_count = static_cast<size_t>(n_phases) * n_trials;
+    std::vector<double> cc_ref(out_count, -9.0);
+    std::vector<int32_t> lag_ref(out_count, -99);
+    std::vector<double> energy_ref(out_count, -9.0);
+    for (int idx = 0; idx < static_cast<int>(out_count); ++idx) {
+        fm::xcorr_work_item_f32(mt.data(), cc.data(), synamp.data(), syn_scale, obs_valid,
+                                cc_ref.data(), lag_ref.data(), energy_ref.data(), n_phases,
+                                n_trials, cc_rows, maxlag, idx);
+    }
+
+    std::vector<double> cc_omp(out_count, -9.0);
+    std::vector<int32_t> lag_omp(out_count, -99);
+    std::vector<double> energy_omp(out_count, -9.0);
+    fm::launch_xcorr_openmp_f32(mt.data(), cc.data(), synamp.data(), syn_scale, obs_valid,
+                                cc_omp.data(), lag_omp.data(), energy_omp.data(), n_phases,
+                                n_trials, cc_rows, maxlag);
+
+    const double expected_cc[n_phases] = {-0.5, 0.5, 1.0, -1.0};
+    const int32_t expected_lag[n_phases] = {0, -1, -1, -1};
+    for (int p = 0; p < n_phases; ++p) {
+        for (int t = 0; t < n_trials; ++t) {
+            const size_t i = static_cast<size_t>(p) * n_trials + t;
+            require(cc_omp[i] == cc_ref[i], "FP32 SIMD edge cc_max != work item");
+            require(lag_omp[i] == lag_ref[i], "FP32 SIMD edge best_lag != work item");
+            require(energy_omp[i] == energy_ref[i], "FP32 SIMD edge energy != work item");
+            if (t == 0) {
+                require(cc_omp[i] == 0.0 && lag_omp[i] == 0,
+                        "FP32 SIMD degenerate syn_norm2 must return neutral");
+            } else {
+                require(cc_omp[i] == expected_cc[p] && lag_omp[i] == expected_lag[p],
+                        "FP32 SIMD edge case unexpected result");
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -234,5 +299,6 @@ int main() {
 
     test_simd_block_parity();
     test_fp32_normalized_parity_and_range();
+    test_fp32_simd_edge_cases();
     return 0;
 }

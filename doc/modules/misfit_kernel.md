@@ -30,10 +30,13 @@ fast-math.
 Opt-in normalized FP32 kernels (`kernels/fp32_norm.h`, `xcorr_kernel_f32.cu`,
 `waveform_kernel_f32.cu`) normalize `synamp`/`cc`/`gf` per phase in FP64 into
 `O(1)` `float` arrays and rescale `energy`/`amp_scale` back to `double`.
-OpenMP FP32 launchers use 16-trial blocking (without `std::fmaf`); CUDA FP32
-kernels use 2D `(trial, phase)` grids, shared-memory tiling (`32` lags for
-XCorr, `64` samples for waveform), explicit `fmaf`, and `rsqrtf` with
-`XCORR_F32_MIN_SYN_NORM2 = 1e-12f`.
+CPU OpenMP FP32 aligns with GPU FP32's per-lag normalized comparison formula
+using branchless 16-trial SIMD (`best_cc = -2.0f` sentinel, branchless clamp
+without `libm` `fminf`/`fmaxf` calls, branchless waveform min/max masks, and
+C++ `-fno-math-errno` for packed `sqrtps`/`divps`, without `std::fmaf`),
+matching GPU FP32 within `~1e-6`. CUDA FP32 kernels retain 2D `(trial, phase)`
+grids, shared-memory tiling (`32` lags for XCorr, `64` samples for waveform),
+explicit `fmaf`, and `rsqrtf` with `XCORR_F32_MIN_SYN_NORM2 = 1e-12f`.
 
 ## XCorr Kernel
 

@@ -106,6 +106,52 @@ void test_fp32_normalized_parity_and_range() {
     }
 }
 
+void test_fp32_simd_edge_cases() {
+    constexpr int n_phases = 2;
+    constexpr int n_trials = 17; // 16-trial SIMD block + 1-trial tail
+    constexpr int n_samples = 6;
+
+    // Repeated min/max extrema verify strict < / > selects the earlier sample.
+    const float phase0[n_samples] = {0.0f, -2.0f, 2.0f, -2.0f, 2.0f, 0.0f};
+    const float phase1[n_samples] = {0.0f, 3.0f, -3.0f, 3.0f, -3.0f, 0.0f};
+    std::vector<float> gf(n_phases * n_samples * 6, 0.0f);
+    for (int s = 0; s < n_samples; ++s) {
+        gf[(static_cast<size_t>(0) * n_samples + s) * 6] = phase0[s];
+        gf[(static_cast<size_t>(1) * n_samples + s) * 6] = phase1[s];
+    }
+
+    std::vector<float> mt(n_trials * 6, 0.0f);
+    for (int t = 0; t < n_trials; ++t)
+        mt[static_cast<size_t>(t) * 6] = (t % 2 == 0) ? 1.0f : -1.0f;
+
+    const double gf_scale[n_phases] = {1.0, 1.0};
+    const size_t out_count = static_cast<size_t>(n_phases) * n_trials;
+    std::vector<double> amp_ref(out_count, -1.0);
+    std::vector<int8_t> sign_ref(out_count, 9);
+    for (int idx = 0; idx < static_cast<int>(out_count); ++idx) {
+        fm::waveform_scale_work_item_f32(mt.data(), gf.data(), gf_scale, amp_ref.data(),
+                                         sign_ref.data(), n_phases, n_trials, n_samples, idx);
+    }
+
+    std::vector<double> amp_omp(out_count, -1.0);
+    std::vector<int8_t> sign_omp(out_count, 9);
+    fm::launch_waveform_openmp_f32(mt.data(), gf.data(), gf_scale, amp_omp.data(), sign_omp.data(),
+                                   n_phases, n_trials, n_samples);
+
+    for (int p = 0; p < n_phases; ++p) {
+        const double expected_amp = (p == 0) ? 2.0 : 3.0;
+        const int8_t base_sign = (p == 0) ? int8_t {-1} : int8_t {1};
+        for (int t = 0; t < n_trials; ++t) {
+            const size_t i = static_cast<size_t>(p) * n_trials + t;
+            require(amp_omp[i] == amp_ref[i], "FP32 waveform SIMD tie amp != work item");
+            require(sign_omp[i] == sign_ref[i], "FP32 waveform SIMD tie sign != work item");
+            const int8_t expected_sign = (t % 2 == 0) ? base_sign : static_cast<int8_t>(-base_sign);
+            require(amp_omp[i] == expected_amp && sign_omp[i] == expected_sign,
+                    "FP32 waveform SIMD tie unexpected result");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -146,5 +192,6 @@ int main() {
 
     test_simd_block_parity();
     test_fp32_normalized_parity_and_range();
+    test_fp32_simd_edge_cases();
     return 0;
 }

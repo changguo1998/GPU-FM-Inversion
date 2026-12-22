@@ -259,7 +259,7 @@ inline void launch_waveform_openmp_f32(const float *mt, const float *gf, const d
             continue;
         }
 
-        float m[6][BLOCK];
+        alignas(64) float m[6][BLOCK];
         for (int b = 0; b < BLOCK; ++b) {
             const float *mt_b = mt + static_cast<size_t>(t0 + b) * 6;
             for (int c = 0; c < 6; ++c)
@@ -268,16 +268,17 @@ inline void launch_waveform_openmp_f32(const float *mt, const float *gf, const d
 
         const float *gf_phase =
             gf + static_cast<size_t>(phase) * static_cast<size_t>(n_samples) * 6;
-        float minimum[BLOCK];
-        float maximum[BLOCK];
-        int minimum_index[BLOCK] = {};
-        int maximum_index[BLOCK] = {};
+        alignas(64) float minimum[BLOCK];
+        alignas(64) float maximum[BLOCK];
+        alignas(64) int32_t minimum_index[BLOCK] = {};
+        alignas(64) int32_t maximum_index[BLOCK] = {};
 
         {
             const float *g = gf_phase;
-            float value[BLOCK] = {};
+            alignas(64) float value[BLOCK] = {};
             for (int c = 0; c < 6; ++c) {
                 const float gc = g[c];
+#pragma omp simd
                 for (int b = 0; b < BLOCK; ++b)
                     value[b] += gc * m[c][b];
             }
@@ -289,21 +290,22 @@ inline void launch_waveform_openmp_f32(const float *mt, const float *gf, const d
 
         for (int sample = 1; sample < n_samples; ++sample) {
             const float *g = gf_phase + static_cast<size_t>(sample) * 6;
-            float value[BLOCK] = {};
+            alignas(64) float value[BLOCK] = {};
             for (int c = 0; c < 6; ++c) {
                 const float gc = g[c];
+#pragma omp simd
                 for (int b = 0; b < BLOCK; ++b)
                     value[b] += gc * m[c][b];
             }
+            const int32_t s32 = static_cast<int32_t>(sample);
+#pragma omp simd
             for (int b = 0; b < BLOCK; ++b) {
-                if (value[b] < minimum[b]) {
-                    minimum[b] = value[b];
-                    minimum_index[b] = sample;
-                }
-                if (value[b] > maximum[b]) {
-                    maximum[b] = value[b];
-                    maximum_index[b] = sample;
-                }
+                const int32_t lt_mask = value[b] < minimum[b] ? -1 : 0;
+                minimum[b] = lt_mask ? value[b] : minimum[b];
+                minimum_index[b] = (s32 & lt_mask) | (minimum_index[b] & ~lt_mask);
+                const int32_t gt_mask = value[b] > maximum[b] ? -1 : 0;
+                maximum[b] = gt_mask ? value[b] : maximum[b];
+                maximum_index[b] = (s32 & gt_mask) | (maximum_index[b] & ~gt_mask);
             }
         }
 

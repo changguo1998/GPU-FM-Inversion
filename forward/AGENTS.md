@@ -54,10 +54,13 @@ forward/
 - Optional normalized FP32 compute path (`--precision fp64|fp32` or
   `FM_FORWARD_PRECISION`, default `fp64`): host normalizes `cc`/`synamp`/`gf`
   per phase in FP64 into `O(1)` FP32 arrays (`kernels/fp32_norm.h`) and
-  rescales `energy`/`amp_scale` back to FP64. OpenMP uses 16-trial blocking;
-  CUDA kernels (`*_kernel_f32.cu`) use 2D `(trial, phase)` grids, shared-memory
-  tiling (`32` lags / `64` samples), `fmaf`, and `rsqrtf` while HDF5 outputs
-  remain `Float64`.
+  rescales `energy`/`amp_scale` back to FP64. CPU OpenMP FP32 aligns with GPU
+  FP32's per-lag normalized comparison formula using branchless 16-trial SIMD
+  (`best_cc = -2.0f` sentinel, branchless clamp without `libm` `fminf`/`fmaxf`
+  calls, branchless waveform min/max masks, and C++ `-fno-math-errno` for
+  packed `sqrtps`/`divps`), matching GPU FP32 within `~1e-6` while CUDA kernels
+  (`*_kernel_f32.cu`) keep 2D `(trial, phase)` grids, shared-memory tiling
+  (`32` lags / `64` samples), `fmaf`, and `rsqrtf`; HDF5 outputs remain `Float64`.
 - maxlag derived from the validated common XcorrP/XcorrS config, clamped to
   `(window_len-1)/2` in DataCache; reduction loop uses the clamped stride.
 - station indices 0-based internally, 1-based in HDF5.

@@ -1,4 +1,6 @@
 #include "backends/cuda_runtime.h"
+#include "kernels/fp32_norm.h"
+#include "kernels/waveform_kernel.h"
 #include "kernels/xcorr_kernel.h"
 
 #include <algorithm>
@@ -295,6 +297,41 @@ void test_fp32_cuda() {
                         " arel=" + std::to_string(arel));
                 require(s32[i] == s64[i], "FP32 CUDA sign_scale mismatch");
             }
+        }
+
+        // Direct CPU FP32 vs GPU FP32 parity on the same normalized fixture.
+        std::vector<float> mt_f32;
+        fm::pack_mt_fp32(mt.data(), n_trials, mt_f32);
+        fm::NormalizedComboFP32 norm;
+        fm::normalize_combo_fp32(cc.data(), synamp.data(), obs_norm2, gf.data(), n_phases, cc_rows,
+                                 n_samples, norm);
+        std::vector<double> cc_cpu32(out_count), e_cpu32(out_count), a_cpu32(out_count);
+        std::vector<int32_t> l_cpu32(out_count);
+        std::vector<int8_t> s_cpu32(out_count);
+        fm::launch_xcorr_openmp_f32(mt_f32.data(), norm.cc.data(), norm.synamp.data(),
+                                    norm.syn_scale.data(), norm.obs_valid.data(), cc_cpu32.data(),
+                                    l_cpu32.data(), e_cpu32.data(), static_cast<int>(n_phases),
+                                    static_cast<int>(n_trials), static_cast<int>(cc_rows),
+                                    static_cast<int>(maxlag));
+        fm::launch_waveform_openmp_f32(mt_f32.data(), norm.gf.data(), norm.gf_scale.data(),
+                                       a_cpu32.data(), s_cpu32.data(), static_cast<int>(n_phases),
+                                       static_cast<int>(n_trials), static_cast<int>(n_samples));
+        for (size_t i = 0; i < out_count; ++i) {
+            const size_t p = i / n_trials;
+            const size_t t = i % n_trials;
+            double m_norm2 = 0.0;
+            for (size_t c = 0; c < 6; ++c)
+                m_norm2 += mt[t * 6 + c] * mt[t * 6 + c];
+            require(std::fabs(cc_cpu32[i] - cc32[i]) <= 1e-5,
+                    "CPU FP32 vs GPU FP32 cc_max mismatch");
+            require(l_cpu32[i] == l32[i], "CPU FP32 vs GPU FP32 best_lag mismatch");
+            const double e_denom = std::max({1e-300, std::fabs(e32[i]), syn_max[p] * m_norm2});
+            const double erel = std::fabs(e_cpu32[i] - e32[i]) / e_denom;
+            require(erel <= 1e-5, "CPU FP32 vs GPU FP32 energy mismatch");
+            const double arel =
+                std::fabs(a_cpu32[i] - a32[i]) / std::max(1e-300, std::fabs(a32[i]));
+            require(arel <= 1e-5, "CPU FP32 vs GPU FP32 amp_scale mismatch");
+            require(s_cpu32[i] == s32[i], "CPU FP32 vs GPU FP32 sign_scale mismatch");
         }
     }
 }

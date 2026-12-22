@@ -457,6 +457,7 @@ end
             @test max_dlag == 0
         end
 
+        global _CPU_F32_INTERS = Dict{Tuple{String, String}, Any}()
         @testset "CPU FP32 normalized parity" begin
             cpu_f32_status = joinpath(dir, "status_cpu_fp32.h5")
             cp(status_contiguous, cpu_f32_status)
@@ -471,6 +472,11 @@ end
                     energy = read(f["/intermediates/$key/syn_energy"])
                     amp = read(f["/intermediates/$key/amp_scale"])
                     sgn = read(f["/intermediates/$key/sign_scale"])
+                    _CPU_F32_INTERS[(key, "cc_max")] = cc
+                    _CPU_F32_INTERS[(key, "best_lag")] = lag
+                    _CPU_F32_INTERS[(key, "syn_energy")] = energy
+                    _CPU_F32_INTERS[(key, "amp_scale")] = amp
+                    _CPU_F32_INTERS[(key, "sign_scale")] = sgn
                     @test all(isfinite, cc) && all(-1.0 .<= cc .<= 1.0)
                     @test maximum(abs.(cc[order, :] .- _INTERS[key]["cc_max"])) <= 1e-5
                     @test isapprox(
@@ -681,6 +687,21 @@ end
                                 )
                                 @test count(lag[order, :] .!= cpu_outputs[(key, "best_lag")]) <= 2
                                 @test count(sgn[order, :] .!= cpu_outputs[(key, "sign_scale")]) <= 2
+                                @test maximum(abs.(cc .- _CPU_F32_INTERS[(key, "cc_max")])) <= 1e-5
+                                @test isapprox(
+                                    energy,
+                                    _CPU_F32_INTERS[(key, "syn_energy")];
+                                    rtol = 1e-5,
+                                    atol = 1e-9,
+                                )
+                                @test isapprox(
+                                    amp,
+                                    _CPU_F32_INTERS[(key, "amp_scale")];
+                                    rtol = 1e-5,
+                                    atol = 1e-9,
+                                )
+                                @test count(lag .!= _CPU_F32_INTERS[(key, "best_lag")]) <= 2
+                                @test count(sgn .!= _CPU_F32_INTERS[(key, "sign_scale")]) <= 2
                             end
                         end
                     end

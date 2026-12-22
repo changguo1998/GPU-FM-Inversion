@@ -309,7 +309,9 @@ xcorr_work_item_f32(const float *mt, const float *cc_data, const float *synamp_d
 #else
         const float inv_syn_norm = 1.0f / ::sqrtf(syn_norm2);
 #endif
-        const float cc_norm = ::fminf(1.0f, ::fmaxf(-1.0f, cc_syn * inv_syn_norm));
+        const float raw = cc_syn * inv_syn_norm;
+        const float lo = raw > -1.0f ? raw : -1.0f;
+        const float cc_norm = lo < 1.0f ? lo : 1.0f;
         if (!found_cc || cc_norm > best_cc) {
             best_cc = cc_norm;
             best_k = k;
@@ -348,8 +350,8 @@ inline void launch_xcorr_openmp_f32(const float *mt, const float *cc_data, const
             continue;
         }
 
-        float m[6][BLOCK];
-        float q[XCORR_GRAM_SIZE][BLOCK];
+        alignas(64) float m[6][BLOCK];
+        alignas(64) float q[XCORR_GRAM_SIZE][BLOCK];
         for (int b = 0; b < BLOCK; ++b) {
             const float *mt_b = mt + static_cast<size_t>(t0 + b) * 6;
             for (int c = 0; c < 6; ++c)
@@ -369,9 +371,10 @@ inline void launch_xcorr_openmp_f32(const float *mt, const float *cc_data, const
 
         if (energy_out != nullptr) {
             const float *syn_zero = syn_phase + static_cast<size_t>(maxlag) * XCORR_GRAM_SIZE;
-            float energy[BLOCK] = {};
+            alignas(64) float energy[BLOCK] = {};
             for (int c = 0; c < XCORR_GRAM_SIZE; ++c) {
                 const float s = syn_zero[c];
+#pragma omp simd
                 for (int b = 0; b < BLOCK; ++b)
                     energy[b] += q[c][b] * s;
             }
@@ -389,45 +392,60 @@ inline void launch_xcorr_openmp_f32(const float *mt, const float *cc_data, const
             continue;
         }
 
-        float best_cc[BLOCK] = {};
-        bool found_cc[BLOCK] = {};
-        int best_k[BLOCK];
-        for (int b = 0; b < BLOCK; ++b)
+        alignas(64) float best_cc[BLOCK];
+        alignas(64) int32_t best_k[BLOCK];
+        for (int b = 0; b < BLOCK; ++b) {
+            best_cc[b] = -2.0f;
             best_k[b] = maxlag;
+        }
 
         for (int k = 0; k < cc_pp; ++k) {
             const float *syn_k = syn_phase + static_cast<size_t>(k) * XCORR_GRAM_SIZE;
-            float syn_norm2[BLOCK] = {};
+            alignas(64) float syn_norm2[BLOCK] = {};
             for (int c = 0; c < XCORR_GRAM_SIZE; ++c) {
                 const float s = syn_k[c];
+#pragma omp simd
                 for (int b = 0; b < BLOCK; ++b)
                     syn_norm2[b] += q[c][b] * s;
             }
 
             const float *cc_k = cc_phase + static_cast<size_t>(k) * 6;
-            float cc_syn[BLOCK] = {};
+            alignas(64) float cc_syn[BLOCK] = {};
             for (int i = 0; i < 6; ++i) {
                 const float g = cc_k[i];
+#pragma omp simd
                 for (int b = 0; b < BLOCK; ++b)
                     cc_syn[b] += m[i][b] * g;
             }
 
+            alignas(64) float safe_syn[BLOCK];
+            alignas(64) float inv_syn[BLOCK];
+            alignas(64) float cc_norm[BLOCK];
+#pragma omp simd
+            for (int b = 0; b < BLOCK; ++b)
+                safe_syn[b] = syn_norm2[b] > XCORR_F32_MIN_SYN_NORM2 ? syn_norm2[b] : 1.0f;
+#pragma omp simd
+            for (int b = 0; b < BLOCK; ++b)
+                inv_syn[b] = 1.0f / ::sqrtf(safe_syn[b]);
+#pragma omp simd
             for (int b = 0; b < BLOCK; ++b) {
-                if (syn_norm2[b] <= XCORR_F32_MIN_SYN_NORM2)
-                    continue;
-                const float inv_syn_norm = 1.0f / ::sqrtf(syn_norm2[b]);
-                const float cc_norm = ::fminf(1.0f, ::fmaxf(-1.0f, cc_syn[b] * inv_syn_norm));
-                if (!found_cc[b] || cc_norm > best_cc[b]) {
-                    best_cc[b] = cc_norm;
-                    best_k[b] = k;
-                    found_cc[b] = true;
-                }
+                const float raw = cc_syn[b] * inv_syn[b];
+                const float lo = raw > -1.0f ? raw : -1.0f;
+                const float hi = lo < 1.0f ? lo : 1.0f;
+                cc_norm[b] = syn_norm2[b] > XCORR_F32_MIN_SYN_NORM2 ? hi : -2.0f;
+            }
+            const int32_t k32 = static_cast<int32_t>(k);
+#pragma omp simd
+            for (int b = 0; b < BLOCK; ++b) {
+                const int32_t mask = cc_norm[b] > best_cc[b] ? -1 : 0;
+                best_cc[b] = mask ? cc_norm[b] : best_cc[b];
+                best_k[b] = (k32 & mask) | (best_k[b] & ~mask);
             }
         }
 
         for (int b = 0; b < BLOCK; ++b) {
             cc_max_out[row_base + static_cast<size_t>(b)] =
-                found_cc[b] ? static_cast<double>(best_cc[b]) : 0.0;
+                best_cc[b] >= -1.0f ? static_cast<double>(best_cc[b]) : 0.0;
             best_lag_out[row_base + static_cast<size_t>(b)] =
                 static_cast<int32_t>(best_k[b] - maxlag);
         }

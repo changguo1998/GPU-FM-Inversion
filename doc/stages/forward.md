@@ -70,9 +70,12 @@ cc_max       = max_lag cc_norm[lag]                     (signed Float64)
 可选归一化 FP32 路径（`--precision fp32` / `FM_FORWARD_PRECISION=fp32`）在 host
 侧以 FP64 按震相对 `synamp`/`cc`/`gf` 做最大值归一化（`O(1)` 量级）后转为 `float`，
 防止大/小振幅波形溢出或下溢；`energy` 与 `amp_scale` 输出乘回 FP64 尺度因子，
-HDF5 schema 仍保持 `Float64`。OpenMP FP32 使用 16-trial 分块；CUDA FP32
-使用 `(trial, phase)` 二维网格、共享内存分块（lag tile=32，sample tile=64）、
-`fmaf` 与 `rsqrtf`，消费级 GPU 上可避开 1:64 的 FP64 算力瓶颈。
+HDF5 schema 仍保持 `Float64`。CPU OpenMP FP32 与 GPU FP32 采用相同的逐 lag 归一化
+比较公式，并使用无分支 16-trial SIMD（`-2.0f` 哨兵初值、无 `libm` `fminf`/`fmaxf`
+调用的 clamp、无分支 waveform min/max 掩码，以及 C++ `-fno-math-errno` 生成向量
+`sqrtps`/`divps`），与 GPU FP32 在 `~1e-6` 容差内一致；CUDA FP32 保留 `(trial, phase)`
+二维网格、共享内存分块（lag tile=32，sample tile=64）、`fmaf` 与 `rsqrtf`，消费级
+GPU 上可避开 1:64 的 FP64 算力瓶颈。
 
 The per-lag `synamp` uses the **same shift direction as the dot products**
 (GF shifted by −lag), so the normalization obeys Cauchy–Schwarz and `cc ≤ 1`.
