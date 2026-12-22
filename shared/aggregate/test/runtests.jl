@@ -14,13 +14,8 @@ end
     @test cc ≈ [0.2 1.6; 1.9 0.5]
     sh = Aggregate.EXTRACTORS[(:Xcorr, :best_lag)](inter, ctx)
     @test sh ≈ [1.0 -0.5; 0.0 1.5]
-end
-
-@testset "Polarity extractors" begin
-    inter = Dict("syn_sign" => Int8[1 -1; 1 1], "dot_value" => [0.5 -0.3; 1.2 0.0])
-    ctx = (obs_pol = Int8[1 -1; 1 -1],)
-    m = Aggregate.EXTRACTORS[(:Polarity, :syn_sign)](inter, ctx)
-    @test m ≈ [0.0 0.0; 0.0 1.0]  # match=0, mismatch=1
+    sh_vec = Aggregate.EXTRACTORS[(:Xcorr, :best_lag)](inter, (dt = [0.5, 0.25],))
+    @test sh_vec ≈ [1.0 -0.5; 0.0 0.75]
 end
 
 @testset "StdDev composer" begin
@@ -32,29 +27,6 @@ end
     @test :relative_offset in keys(out)
     @test out[:relative_offset][1, 1] ≈ std([1.0, 3.0])
     @test out[:relative_offset][1, 2] ≈ std([2.0, 4.0])
-end
-
-@testset "PSR residual" begin
-    obs_p = [4.0, 9.0]
-    obs_s = [16.0, 9.0]
-    samples_p = [4, 9]
-    samples_s = [4, 9]
-    syn_p = [1.0 4.0; 9.0 0.0]
-    syn_s = [4.0 4.0; 9.0 1.0]
-    result = Aggregate.psr_residual(obs_p, samples_p, syn_p, obs_s, samples_s, syn_s)
-    @test result[1, 1] == 0.0
-    @test result[1, 2] ≈ log(2.0)^2
-    @test result[2, 1] == 0.0
-    @test isinf(result[2, 2])
-end
-
-@testset "Normalized polarity residual" begin
-    observed = [-3.0, 4.0]
-    amplitude = [3.0 6.0; 4.0 8.0]
-    sign = Int8[-1 1; 1 1]
-    result = Aggregate.normalized_polarity_residual(observed, amplitude, sign)
-    @test result[:, 1] ≈ zeros(2)
-    @test result[:, 2] ≈ [1.2, 0.0]
 end
 
 @testset "Hierarchical misfit sum" begin
@@ -85,4 +57,14 @@ end
     @test result.station_direct_sum == [1000.0 2000.0; 0.0 3000.0]
     @test result.station_total == [1111.0 2222.0; 3.0 3004.0]
     @test result.total == [1114.0, 5226.0]
+
+    # Partial non-finite trial still sums finite values; all-non-finite trial becomes Inf.
+    degenerate = Aggregate.hierarchical_sum(
+        Dict(:PhaseA => [1.0 NaN; Inf Inf], :Station => [10.0 NaN; NaN Inf]),
+        Dict(:PhaseA => ["NET.A.Z", "NET.B.Z"]),
+        Dict(:PhaseA => Int32[1, 2]),
+        Dict(:PhaseA => :phase, :Station => :station),
+        2,
+    )
+    @test degenerate.total == [11.0, Inf]
 end

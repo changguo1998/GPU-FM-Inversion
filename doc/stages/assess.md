@@ -29,25 +29,29 @@ into it (converged). Exit code 0 on success.
 
 1. **Read context**: config modules, stations, trial count.
 
-1. **Level 1 — extract**: for each non-composed module, map its
+1. **Level 1 — extract (non-DSL)**: for each non-DSL non-composed module, map its
    `(operator, output)` to an extractor in `Aggregate.EXTRACTORS`:
 
    | (operator, output) | Extraction |
-   |-----------------------|-----------------------------------------------------------------|
+   |-----------------------|------------------------------------------------------------|
    | `(:Xcorr, :cc_max)` | `1 .− cc_max` (normalized-CC misfit) |
-   | `(:Xcorr, :best_lag)` | `best_lag · dt` (absolute shift, s) |
-   | PSR | `abs2(log(rms(S_obs)/rms(P_obs)) - log(rms(S_syn)/rms(P_syn)))` |
-   | normalized polarity | L1 difference of per-trial L2-normalized signed amplitudes |
+   | `(:Xcorr, :best_lag)` | `best_lag · dt` (per-entry station `dt`, seconds) |
 
-   Intermediate rows are transposed to `[entries × trials]` (the C++ writes
-   C-order `[N_phases × N_trials]`, which HDF5.jl reads reversed).
+   Intermediate groups are cached by canonical key across objectives. Every matrix
+   read from `/intermediates/{key}` is checked against `N_trials` (and expected entry
+   count) and transposed unconditionally from C-order `(N_trials, N_entries)` to
+   `[N_entries × N_trials]`.
 
 1. **DSL objectives**：从 `/config/objectives` 恢复表达式树；根据 `bases`
-   对齐 channel，直接把 `cc_max`、signed lag、能量、振幅和符号中间量代入表达式。
-   基础运算逐元素执行；派生 `energy`/`rms` 按 trial 跨 entry 归约。
+   对齐 channel，按 trial 的 `freq_idx` 读取 `/{base}/obs/{freq_idx}/obs`
+   （单频带以 `[N_entries × 1]` 列广播，不展开拷贝），并用逐entry台站 `dt`
+   换算 `lagCC`。基础运算逐元素执行；派生 `energy`/`rms` 按 trial 跨 entry 归约。
+   部分非有限值（如零合成能量/零振幅）记 warning 并交由分层求和跳过；
+   若某目标全部结果均非有限则报错退出。
 
-1. **Legacy compose**：未使用 DSL 注册的 composed modules 仍按 `bases`
-   拓扑执行 `Aggregate.COMPOSERS`，保留兼容接口。
+1. **Legacy compose (Level 2 non-DSL)**：在 DSL 目标求值完成后，按 `bases`
+   拓扑执行 `Aggregate.COMPOSERS`（如 `StdDev`），可直接消费 Level 1 或 DSL
+   基础目标。
 
 1. **Write `/misfits/`**: one dataset per module, shape `[N_entries × N_trials]`,
    replacing any previous value (idempotent).
@@ -60,7 +64,8 @@ into it (converged). Exit code 0 on success.
    channel-indexed values, sum channels within each station, add native
    station-indexed values, then sum stations into one value per trial. No mean,
    min-max normalization, or objective weighting is applied. Signed Lag contributes
-   its absolute value; raw `/misfits/Lag*` remains signed.
+   its absolute value; raw `/misfits/Lag*` remains signed. Individual non-finite
+   entries are skipped; trials with zero finite contributions receive `total = Inf`.
 
 1. **Convergence decision**: current implementation converges on the first
    iteration (writes an empty `.decision.txt`). The multi-iteration strategy
@@ -86,10 +91,14 @@ Empty file = converged (driver exits the loop). Non-empty = continue.
 
 ## Notes
 
-- `read_intermediate` uses the (N_trials, N_entries) heuristic on the read
-  shape to normalize the C++ C-order storage into `[entries × trials]`.
+- Intermediates are cached per canonical key and transposed unconditionally from
+  C-order `(N_trials, N_entries)` to `[N_entries × N_trials]` (safe even when
+  `N_trials == N_entries`).
+- `LagCC` uses per-entry station `dt` from `/station/dt` via `/{Module}/station_idx`.
+- DSL observation lookup indexes `/{base}/obs/{freq_idx}/obs` per trial; single-band
+  runs broadcast `[N_entries × 1]` columns without materializing `[N_entries × N_trials]`.
 - 当前基线注册 XcorrP/S、LagP/S、Psr、PolarityP。Lag 保留方向符号。
 - assess does NOT modify `/strategy` or `/trials`.
-- Baseline (2026-09-21): hierarchical-sum best trial = (210, 30, 90) @ 10 km,
-  σ=0.2 s, misfit ≈ 2.06561e-3；该解与真值 (30, 60, 90) 的 moment
-  tensor 相同。
+- Baseline (2026-12-21): hierarchical-sum best trial = (loc_idx=2, 0, 0, 10 km),
+  iso=0.0, clvd=0.0, σ=0.2 s, origin_time_shift=0.0 s, misfit ≈ 2.06253e-3
+  (`0.0020625275112775465`); moment tensor matches true `(30, 60, 90, 0, 0)`.

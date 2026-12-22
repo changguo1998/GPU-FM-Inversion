@@ -79,11 +79,9 @@ kernel 同时记录 signed CC 最大值的 `best_k`，输出 `cc_max_out` 与
 
 ```julia
 # shared/aggregate/src/extractors.jl（按 (operator, output) 查找变换）
-EXTRACTORS[(:Xcorr, :cc_max)]     = (intermediate, ctx) -> 1.0 .- intermediate["cc_max"]
-EXTRACTORS[(:Xcorr, :best_lag)]   = (intermediate, ctx) -> intermediate["best_lag"] .* ctx.dt
-EXTRACTORS[(:Polarity, :syn_sign)]= (intermediate, ctx) -> (intermediate["syn_sign"] .== ctx.obs_pol) ? 0.0 : 1.0
-EXTRACTORS[(:Polarity, :dot_value)] = (intermediate, ctx) -> abs.(intermediate["dot_value"])
-# ctx 携带 dt、obs_pol、station_idx 等上下文（读自 database.h5）
+EXTRACTORS[(:Xcorr, :cc_max)]   = (intermediate, ctx) -> 1.0 .- intermediate["cc_max"]
+EXTRACTORS[(:Xcorr, :best_lag)] = (intermediate, ctx) -> Float64.(intermediate["best_lag"]) .* ctx.dt
+# ctx 携带标量或逐 entry 的 dt（读自 database.h5:/station/dt）
 
 # shared/aggregate/src/composers.jl（组合算子按 operator 注册，返回 Dict{Symbol,Matrix}）
 COMPOSERS[:std_dev] = function (base_misfits, base_station_idx, ctx)

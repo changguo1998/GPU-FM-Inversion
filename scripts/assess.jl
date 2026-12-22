@@ -25,6 +25,9 @@ stations = IO.read_stations(db_path)
 N_stations = length(stations)
 trials = IO.read_trials(status_path)
 N_trials = length(trials.strike_idx)
+N_trials > 0 || error("assess: status has no trials")
+unique_freqs = sort!(unique(Int.(trials.freq_idx)))
+all(>=(1), unique_freqs) || error("assess: trial freq_idx must be >= 1")
 
 # station_idx per module (from database.h5 /{Module}/station_idx, 1-based Int32)
 module_station_idx = Dict{String, Vector{Int32}}()
@@ -37,28 +40,67 @@ for m_name in modules
     )
 end
 
-# helper: read an intermediate group into a Dict, transposed to [entries × trials]
-function read_intermediate(status_path, key)
-    grp = "/intermediates/$key"
-    h5open(status_path, "r") do f
-        !haskey(f, grp) && return Dict{String, Any}()
-        d = Dict{String, Any}()
-        for k in keys(f[grp])
-            a = read(f[grp][k])
-            # C++ writes [entries × trials] C-order; Julia reads (trials, entries).
-            # Transpose to [entries × trials] for consistent indexing.
-            if isa(a, AbstractMatrix) && size(a, 1) == N_trials && size(a, 2) != N_trials
-                d[k] = permutedims(a)
-            else
-                d[k] = a
+# Cache intermediates by canonical key and transpose C-order (N_trials, N_entries)
+# unconditionally to [N_entries × N_trials].
+intermediate_store = Dict{String, Dict{String, Any}}()
+function read_intermediate(status_path, key, expected_entries = nothing)
+    cached = get(intermediate_store, key, nothing)
+    if cached === nothing
+        grp = "/intermediates/$key"
+        cached = h5open(status_path, "r") do f
+            !haskey(f, grp) && return Dict{String, Any}()
+            d = Dict{String, Any}()
+            for k in keys(f[grp])
+                a = read(f[grp][k])
+                if a isa AbstractMatrix
+                    size(a, 1) == N_trials ||
+                        error("assess: $grp/$k row count $(size(a, 1)) != N_trials ($N_trials)")
+                    d[k] = permutedims(a)
+                else
+                    d[k] = a
+                end
             end
+            return d
         end
-        return d
+        intermediate_store[key] = cached
     end
+    if expected_entries !== nothing
+        for (k, v) in cached
+            v isa AbstractMatrix || continue
+            size(v, 1) == expected_entries || error(
+                "assess: /intermediates/$key/$k entry count $(size(v, 1)) != expected ($expected_entries)",
+            )
+        end
+    end
+    return cached
 end
 
 function read_database_dataset(path)
     return h5open(f -> read(f[path]), db_path, "r")
+end
+
+obs_store = Dict{Tuple{String, Int}, Matrix{Float64}}()
+function read_obs(base::String, fidx::Int, expected_entries::Int)::Matrix{Float64}
+    mat = get!(obs_store, (base, fidx)) do
+        Float64.(read_database_dataset("/$base/obs/$fidx/obs"))
+    end
+    size(mat, 1) == expected_entries || error(
+        "assess: /$base/obs/$fidx/obs entry count $(size(mat, 1)) != expected ($expected_entries)",
+    )
+    return mat
+end
+
+function entry_dt_vector(base::String, rows::AbstractVector{<:Integer})::Vector{Float64}
+    haskey(module_station_idx, base) || error("assess: missing station_idx for module $base")
+    sidxs = module_station_idx[base]
+    dts = Vector{Float64}(undef, length(rows))
+    for (i, r) in enumerate(rows)
+        sidx = Int(sidxs[r])
+        1 <= sidx <= N_stations ||
+            error("assess: module $base row $r station_idx $sidx out of range 1:$N_stations")
+        dts[i] = stations[sidx].dt
+    end
+    return dts
 end
 
 function intermediate_key(mcfg)
@@ -86,23 +128,33 @@ function evaluate_dsl_objective(name)
             [row_of[id] for id in target_ids]
         end for base in bases
     )
-    intermediate_cache =
-        Dict(base => read_intermediate(status_path, intermediate_key(cfg[base])) for base in bases)
-    observation_cache = Dict(base => read_database_dataset("/$base/obs/1/obs") for base in bases)
+    intermediate_cache = Dict(
+        base =>
+            read_intermediate(status_path, intermediate_key(cfg[base]), length(base_ids[base]))
+        for base in bases
+    )
 
     function waveform_base(node)
+        target_channel = something(node.channel, "")
         candidates = filter(bases) do base
             bcfg = cfg[base]
-            bcfg["phase"] == string(node.phase) &&
-                (bcfg["channel"] == "" || bcfg["channel"] == something(node.channel, ""))
+            bcfg["phase"] == string(node.phase) && bcfg["channel"] == target_channel
         end
         length(candidates) == 1 ||
             error("assess: objective $name cannot uniquely resolve $(node.phase) waveform base")
         return only(candidates)
     end
 
-    function repeated_column(values)
-        return repeat(reshape(Float64.(values), :, 1), 1, N_trials)
+    function observed_values_for_trials(per_freq::Dict{Int, Vector{Float64}})
+        if length(unique_freqs) == 1
+            return reshape(per_freq[only(unique_freqs)], :, 1)
+        end
+        n_rows = length(first(values(per_freq)))
+        out = Matrix{Float64}(undef, n_rows, N_trials)
+        for t in 1:N_trials
+            out[:, t] = per_freq[Int(trials.freq_idx[t])]
+        end
+        return out
     end
 
     function resolve_primitive(call)
@@ -114,28 +166,43 @@ function evaluate_dsl_objective(name)
         if op isa Misfit.MaxCCOp
             return Float64.(inter["cc_max"][rows, :])
         elseif op isa Misfit.LagCCOp
-            return Float64.(inter["best_lag"][rows, :]) .* stations[1].dt
+            return Float64.(inter["best_lag"][rows, :]) .* entry_dt_vector(base, rows)
         end
 
         if node.role == :observed
-            obs = observation_cache[base][rows, :]
-            if op isa Misfit.EnergyOp
-                return repeated_column(vec(sum(abs2, obs; dims = 2)))
-            elseif op isa Misfit.RMSOp
-                return repeated_column(sqrt.(vec(sum(abs2, obs; dims = 2)) ./ size(obs, 2)))
-            elseif op isa Misfit.AmpScaleOp
-                return repeated_column([Misfit.ampScale(view(obs, row, :)) for row in axes(obs, 1)])
-            elseif op isa Misfit.SignScaleOp
-                return repeated_column([
-                    Misfit.signScale(view(obs, row, :)) for row in axes(obs, 1)
-                ])
+            per_freq = Dict{Int, Vector{Float64}}()
+            for fidx in unique_freqs
+                obs = view(read_obs(base, fidx, length(base_ids[base])), rows, :)
+                if op isa Misfit.EnergyOp
+                    per_freq[fidx] = Float64.(vec(sum(abs2, obs; dims = 2)))
+                elseif op isa Misfit.RMSOp
+                    per_freq[fidx] = Float64.(sqrt.(vec(sum(abs2, obs; dims = 2)) ./ size(obs, 2)))
+                elseif op isa Misfit.AmpScaleOp
+                    per_freq[fidx] =
+                        Float64[Misfit.ampScale(view(obs, row, :)) for row in axes(obs, 1)]
+                elseif op isa Misfit.SignScaleOp
+                    per_freq[fidx] =
+                        Float64[Misfit.signScale(view(obs, row, :)) for row in axes(obs, 1)]
+                else
+                    error("assess: objective $name has unsupported primitive $(typeof(op))")
+                end
             end
+            return observed_values_for_trials(per_freq)
         else
             if op isa Misfit.EnergyOp
                 return Float64.(inter["syn_energy"][rows, :])
             elseif op isa Misfit.RMSOp
-                n_samples = size(observation_cache[base], 2)
-                return sqrt.(Float64.(inter["syn_energy"][rows, :]) ./ n_samples)
+                if length(unique_freqs) == 1
+                    n_samples = size(read_obs(base, only(unique_freqs), length(base_ids[base])), 2)
+                    return sqrt.(Float64.(inter["syn_energy"][rows, :]) ./ n_samples)
+                end
+                n_samples_by_f = Dict(
+                    fidx => size(read_obs(base, fidx, length(base_ids[base])), 2) for
+                    fidx in unique_freqs
+                )
+                n_samples_row =
+                    reshape(Float64[n_samples_by_f[Int(f)] for f in trials.freq_idx], 1, N_trials)
+                return sqrt.(Float64.(inter["syn_energy"][rows, :]) ./ n_samples_row)
             elseif op isa Misfit.AmpScaleOp
                 return Float64.(inter["amp_scale"][rows, :])
             elseif op isa Misfit.SignScaleOp
@@ -152,65 +219,22 @@ function evaluate_dsl_objective(name)
         reshape(Float64.(value), 1, N_trials)
     elseif value isa AbstractMatrix && size(value, 2) == N_trials
         Float64.(value)
+    elseif value isa AbstractMatrix && size(value, 2) == 1
+        repeat(Float64.(value), 1, N_trials)
     else
         error("assess: objective $name produced invalid shape $(size(value))")
     end
-    all(isfinite, result) || error("assess: objective $name produced non-finite values")
+    n_nonfinite = count(!isfinite, result)
+    if n_nonfinite > 0
+        n_nonfinite == length(result) &&
+            error("assess: objective $name produced only non-finite values")
+        @warn "assess: objective $name produced $n_nonfinite non-finite values (skipped in hierarchical sum)"
+    end
     station_idx = Int32.(module_station_idx[first(bases)][base_rows[first(bases)]])
     return (values = result, channel_id = target_ids, station_idx = station_idx)
 end
 
-function evaluate_psr(bases)
-    length(bases) == 2 || error("assess: PSR requires P and S bases")
-    p_base = only(filter(base -> cfg[base]["phase"] == "P", bases))
-    s_base = only(filter(base -> cfg[base]["phase"] == "S", bases))
-    p_ids = String.(read_database_dataset("/$p_base/channel_id"))
-    s_ids = String.(read_database_dataset("/$s_base/channel_id"))
-    s_row = Dict(id => row for (row, id) in enumerate(s_ids))
-    p_rows = Int[]
-    s_rows = Int[]
-    for (row, id) in enumerate(p_ids)
-        haskey(s_row, id) || continue
-        push!(p_rows, row)
-        push!(s_rows, s_row[id])
-    end
-    isempty(p_rows) && error("assess: PSR bases have no common channel_id")
-
-    p_inter = read_intermediate(status_path, intermediate_key(cfg[p_base]))
-    s_inter = read_intermediate(status_path, intermediate_key(cfg[s_base]))
-    p_obs = read_database_dataset("/$p_base/obs/1/obs")
-    s_obs = read_database_dataset("/$s_base/obs/1/obs")
-    p_obs_energy = vec(read_database_dataset("/$p_base/obs/1/obs_norm2"))[p_rows]
-    s_obs_energy = vec(read_database_dataset("/$s_base/obs/1/obs_norm2"))[s_rows]
-    p_samples = fill(size(p_obs, 2), length(p_rows))
-    s_samples = fill(size(s_obs, 2), length(s_rows))
-    return Aggregate.psr_residual(
-        p_obs_energy,
-        p_samples,
-        p_inter["syn_energy"][p_rows, :],
-        s_obs_energy,
-        s_samples,
-        s_inter["syn_energy"][s_rows, :],
-    )
-end
-
-function evaluate_polarity(base)
-    mcfg = cfg[base]
-    mcfg["phase"] == "P" || error("assess: normalized polarity requires a P base")
-    inter = read_intermediate(status_path, intermediate_key(mcfg))
-    obs = read_database_dataset("/$base/obs/1/obs")
-    observed_signed = [
-        Misfit.ampScale(view(obs, row, :)) * Misfit.signScale(view(obs, row, :)) for
-        row in axes(obs, 1)
-    ]
-    return Aggregate.normalized_polarity_residual(
-        observed_signed,
-        inter["amp_scale"],
-        inter["sign_scale"],
-    )
-end
-
-# === 3. Level 1: extract ===
+# === 3. Level 1: extract (non-DSL) ===
 misfits = Dict{String, Matrix{Float64}}()
 misfit_channel_id = Dict{String, Vector{String}}()
 misfit_station_idx = Dict{String, Vector{Int32}}()
@@ -227,30 +251,12 @@ for m_name in modules
     op = Symbol(mcfg["operator"])
     out = Symbol(mcfg["output"])
     key = intermediate_key(mcfg)
-    inter = read_intermediate(status_path, key)
+    expected_entries =
+        haskey(module_station_idx, m_name) ? length(module_station_idx[m_name]) : nothing
+    inter = read_intermediate(status_path, key, expected_entries)
     isempty(inter) && continue
-    # build extractor context
-    ctx = if op == :Xcorr
-        (dt = stations[1].dt,)
-    elseif op == :Polarity
-        # obs_pol aligned to intermediate station rows. C++ indexes station_idx
-        # 1-based into a 0-based array, so intermediate row j (1-based) -> station_idx (j-1);
-        # row 1 is a dummy. Size obs_pol to the intermediate's first dim.
-        N_sta = haskey(inter, "syn_sign") ? size(inter["syn_sign"], 1) : length(stations)
-        pol_of_station = try
-            picks = IO.read_phase_picks(db_path)
-            sta_to_pick = Dict(p.station_id => p for p in picks)
-            Int8[
-                get(sta_to_pick, s.id, IO.PhasePick("", "", "", Int8(-128))).P_polarity for
-                s in stations
-            ]
-        catch
-            fill(Int8(-128), length(stations))
-        end
-        obs_pol = Int8[
-            (j - 1 >= 1 && j - 1 <= length(pol_of_station)) ? pol_of_station[j - 1] : Int8(-128) for j in 1:N_sta
-        ]
-        (obs_pol = obs_pol,)
+    ctx = if op == :Xcorr && out == :best_lag
+        (dt = entry_dt_vector(m_name, eachindex(module_station_idx[m_name])),)
     else
         (;)
     end
@@ -261,7 +267,16 @@ for m_name in modules
     end
 end
 
-# === 4. Level 2: compose (topological: bases must be computed first) ===
+# === 4. DSL objectives: evaluate stored expression trees from primitive intermediates ===
+for m_name in modules
+    m_name in dsl_names || continue
+    evaluated = evaluate_dsl_objective(m_name)
+    misfits[m_name] = evaluated.values
+    misfit_channel_id[m_name] = evaluated.channel_id
+    misfit_station_idx[m_name] = evaluated.station_idx
+end
+
+# === 5. Level 2: compose (topological: bases must be computed first) ===
 remaining = copy(level2)
 while !isempty(remaining)
     progressed = false
@@ -271,32 +286,18 @@ while !isempty(remaining)
         if all(b in keys(misfits) for b in bs)
             op = Symbol(mcfg["operator"])
             out = Symbol(mcfg["output"])
-            if op == :Psr
-                misfits[m_name] = evaluate_psr(bs)
-            elseif op == :Polarity
-                misfits[m_name] = evaluate_polarity(only(bs))
-            else
-                base_misfits = [misfits[b] for b in bs]
-                base_station_idx = [get(module_station_idx, b, Int32[]) for b in bs]
-                ctx = (N_stations = N_stations,)
-                res = COMPOSERS[op](base_misfits, base_station_idx, ctx)
-                misfits[m_name] = res[out]
-            end
+            haskey(COMPOSERS, op) || error("assess: unsupported composer operator $op for $m_name")
+            base_misfits = [misfits[b] for b in bs]
+            base_station_idx =
+                [get(misfit_station_idx, b, get(module_station_idx, b, Int32[])) for b in bs]
+            ctx = (N_stations = N_stations,)
+            res = COMPOSERS[op](base_misfits, base_station_idx, ctx)
+            misfits[m_name] = res[out]
             filter!(!=(m_name), remaining)
             progressed = true
         end
     end
     progressed || error("assess: circular or unresolved bases in $remaining")
-end
-
-
-# === 4b. DSL objectives: evaluate stored expression trees from primitive intermediates ===
-for m_name in modules
-    m_name in dsl_names || continue
-    evaluated = evaluate_dsl_objective(m_name)
-    misfits[m_name] = evaluated.values
-    misfit_channel_id[m_name] = evaluated.channel_id
-    misfit_station_idx[m_name] = evaluated.station_idx
 end
 
 misfit_levels = Dict(
@@ -306,7 +307,7 @@ misfit_levels = Dict(
     m_name in keys(misfits)
 )
 
-# === 5. Write channel/native-entry misfits and their indices ===
+# === 6. Write channel/native-entry misfits and their indices ===
 h5open(status_path, "r+") do f
     !haskey(f, "misfits") && create_group(f, "misfits")
     for (m_name, m) in misfits
@@ -323,13 +324,13 @@ h5open(status_path, "r+") do f
     end
 end
 
-# === 6. Hierarchical sum: channel → station → trial ===
+# === 7. Hierarchical sum: channel → station → trial ===
 absolute_modules = Set{String}()
 for m_name in keys(misfits)
     mcfg = cfg[m_name]
     if Int8(mcfg["is_composed"]) == 0 &&
-       String(mcfg["operator"]) == "Xcorr" &&
-       String(mcfg["output"]) == "best_lag"
+       get(mcfg, "operator", "") == "Xcorr" &&
+       get(mcfg, "output", "") == "best_lag"
         push!(absolute_modules, m_name)
     end
 end
@@ -342,7 +343,6 @@ hierarchy = Aggregate.hierarchical_sum(
     absolute_modules = absolute_modules,
 )
 h5open(status_path, "r+") do f
-    haskey(f, "station_misfits") && delete_object(f["station_misfits"])
     haskey(f, "aggregate") && delete_object(f["aggregate"])
     aggregate_group = create_group(f, "aggregate")
 

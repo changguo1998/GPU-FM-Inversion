@@ -13,9 +13,16 @@
 using Test
 using HDF5
 
-using IO, Search
+using IO, Search, Misfit
 
 include("test_util.jl")
+
+function _replace_h5_dataset!(path, dset, value)
+    h5open(path, "r+") do f
+        haskey(f, dset) && delete_object(f, dset)
+        f[dset] = value
+    end
+end
 
 @testset "assess stage" begin
     mktempdir() do dir
@@ -156,6 +163,167 @@ include("test_util.jl")
                 @test length(read(f["/strategy/strike_indices"])) == 72  # input's full grid, untouched by assess
                 @test length(read(f["/trials/strike_idx"])) == N_trials
             end
+        end
+
+        @testset "square-matrix intermediate transpose" begin
+            n_p = h5open(f -> length(read(f["/XcorrP/channel_id"])), db, "r")
+            sq_status = joinpath(status_dir, "status_square.h5")
+            sq_strat = IO.Strategy(
+                Int32.(1:n_p),
+                Int32[1],
+                Int32[1],
+                Int32[1],
+                Int32[1],
+                Int32[1],
+                Int32[1],
+                Int32[1],
+                Int32(0),
+            )
+            h5open(_ -> nothing, sq_status, "w")
+            IO.write_strategy(sq_status, sq_strat)
+            IO.write_trials(sq_status, Search.generate_trials(sq_strat))
+            @test run_forward(db, sq_status).ok
+            sq_a = run_stage_script(joinpath("scripts", "assess.jl"), [db, sq_status])
+            @test sq_a.ok
+            h5open(sq_status, "r") do f
+                cc = read(f["/intermediates/XcorrP/cc_max"])
+                @test size(cc) == (n_p, n_p)
+                @test cc != permutedims(cc)
+                @test read(f["/misfits/XcorrP"]) ≈ 1.0 .- permutedims(cc) atol = 1e-12
+            end
+        end
+
+        @testset "per-station heterogeneous dt" begin
+            db_dt = joinpath(dir, "database_dt.h5")
+            st_dt = joinpath(status_dir, "status_dt.h5")
+            cp(db, db_dt; force = true)
+            cp(status0, st_dt; force = true)
+            old_dt = h5open(f -> read(f["/station/dt"]), db_dt, "r")
+            new_dt = Float64[0.01 + 0.01 * (i - 1) for i in eachindex(old_dt)]
+            _replace_h5_dataset!(db_dt, "/station/dt", new_dt)
+
+            lag_p = h5open(f -> read(f["/intermediates/XcorrP/best_lag"]), st_dt, "r")
+            lag_p_mod = copy(lag_p)
+            lag_p_mod[:, end] .= Int32(3)
+            _replace_h5_dataset!(st_dt, "/intermediates/XcorrP/best_lag", lag_p_mod)
+            p_sidx = h5open(f -> Int.(read(f["/XcorrP/station_idx"])), db_dt, "r")
+
+            @test run_stage_script(joinpath("scripts", "assess.jl"), [db_dt, st_dt]).ok
+            h5open(st_dt, "r") do f
+                got_lag = read(f["/misfits/LagP"])
+                expected = permutedims(Float64.(lag_p_mod)) .* new_dt[p_sidx]
+                @test got_lag ≈ expected atol = 1e-12
+                @test new_dt[p_sidx[end]] != new_dt[1]
+                @test all(got_lag[end, :] .≈ 3.0 * new_dt[p_sidx[end]])
+            end
+        end
+
+        @testset "non-1 and multi-band freq_idx observations" begin
+            db_mb = joinpath(dir, "database_mb.h5")
+            cp(db, db_mb; force = true)
+            p_obs1 = h5open(f -> read(f["/XcorrP/obs/1/obs"]), db_mb, "r")
+            s_obs1 = h5open(f -> read(f["/XcorrS/obs/1/obs"]), db_mb, "r")
+            # Band 2 has distinct amplitude scaling and shorter sample window.
+            p_obs2 = p_obs1[:, 1:(end - 20)] .* 2.5
+            s_obs2 = s_obs1[:, 1:(end - 10)] .* 0.5
+            _replace_h5_dataset!(db_mb, "/XcorrP/obs/2/obs", p_obs2)
+            _replace_h5_dataset!(db_mb, "/XcorrS/obs/2/obs", s_obs2)
+
+            p_ids = h5open(f -> String.(read(f["/XcorrP/channel_id"])), db_mb, "r")
+            s_ids = h5open(f -> String.(read(f["/XcorrS/channel_id"])), db_mb, "r")
+            s_row_of = Dict(id => r for (r, id) in enumerate(s_ids))
+            p_rows = [r for (r, id) in enumerate(p_ids) if haskey(s_row_of, id)]
+            s_rows = [s_row_of[p_ids[r]] for r in p_rows]
+
+            function manual_psr_pol(fidx_vec, syn_ep, syn_es, amp_p, sgn_p)
+                n_t = length(fidx_vec)
+                p_obs_by_f = Dict(1 => p_obs1, 2 => p_obs2)
+                s_obs_by_f = Dict(1 => s_obs1, 2 => s_obs2)
+                psr = Matrix{Float64}(undef, length(p_rows), n_t)
+                pol = Matrix{Float64}(undef, size(p_obs1, 1), n_t)
+                for t in 1:n_t
+                    fi = Int(fidx_vec[t])
+                    po = p_obs_by_f[fi]
+                    so = s_obs_by_f[fi]
+                    for (i, pr) in enumerate(p_rows)
+                        sr = s_rows[i]
+                        obs_prms = sqrt(sum(abs2, view(po, pr, :)) / size(po, 2))
+                        obs_srms = sqrt(sum(abs2, view(so, sr, :)) / size(so, 2))
+                        syn_prms = sqrt(syn_ep[pr, t] / size(po, 2))
+                        syn_srms = sqrt(syn_es[sr, t] / size(so, 2))
+                        psr[i, t] = abs2(log(obs_srms / obs_prms) - log(syn_srms / syn_prms))
+                    end
+                    obs_signed = [
+                        Misfit.ampScale(view(po, r, :)) * Misfit.signScale(view(po, r, :)) for
+                        r in axes(po, 1)
+                    ]
+                    syn_signed = Float64.(amp_p[:, t]) .* Float64.(sgn_p[:, t])
+                    obs_norm = sqrt(sum(abs2, obs_signed))
+                    syn_norm = sqrt(sum(abs2, syn_signed))
+                    pol[:, t] = abs.(obs_signed ./ obs_norm .- syn_signed ./ syn_norm)
+                end
+                return psr, pol
+            end
+
+            for (label, fidx_vec) in [
+                ("all band 2", fill(Int32(2), N_trials)),
+                ("mixed bands 1 and 2", Int32[isodd(t) ? 1 : 2 for t in 1:N_trials]),
+            ]
+                st_mb = joinpath(status_dir, "status_mb_" * replace(label, " " => "_") * ".h5")
+                cp(status0, st_mb; force = true)
+                _replace_h5_dataset!(st_mb, "/trials/freq_idx", fidx_vec)
+                @test run_stage_script(joinpath("scripts", "assess.jl"), [db_mb, st_mb]).ok
+                h5open(st_mb, "r") do f
+                    syn_ep = permutedims(read(f["/intermediates/XcorrP/syn_energy"]))
+                    syn_es = permutedims(read(f["/intermediates/XcorrS/syn_energy"]))
+                    amp_p = permutedims(read(f["/intermediates/XcorrP/amp_scale"]))
+                    sgn_p = permutedims(read(f["/intermediates/XcorrP/sign_scale"]))
+                    exp_psr, exp_pol = manual_psr_pol(fidx_vec, syn_ep, syn_es, amp_p, sgn_p)
+                    @test read(f["/misfits/Psr"]) ≈ exp_psr atol = 1e-12
+                    @test read(f["/misfits/PolarityP"]) ≈ exp_pol atol = 1e-12
+                end
+            end
+        end
+
+        @testset "non-finite nodal resilience" begin
+            base_total = h5open(f -> read(f["/aggregate/total"]), status0, "r")
+            base_psr = h5open(f -> read(f["/misfits/Psr"]), status0, "r")
+            base_pol = h5open(f -> read(f["/misfits/PolarityP"]), status0, "r")
+            psr_ids = h5open(f -> String.(read(f["/misfit_index/Psr/channel_id"])), status0, "r")
+            p_ids = h5open(f -> String.(read(f["/XcorrP/channel_id"])), db, "r")
+            p_row_for_psr1 = only(findall(==(psr_ids[1]), p_ids))
+
+            st_nf = joinpath(status_dir, "status_nonfinite.h5")
+            cp(status0, st_nf; force = true)
+
+            ep = h5open(f -> read(f["/intermediates/XcorrP/syn_energy"]), st_nf, "r")
+            ep_mod = copy(ep)
+            ep_mod[1, p_row_for_psr1] = 0.0  # trial 1, Psr row 1 -> Psr = Inf
+            _replace_h5_dataset!(st_nf, "/intermediates/XcorrP/syn_energy", ep_mod)
+
+            ap = h5open(f -> read(f["/intermediates/XcorrP/amp_scale"]), st_nf, "r")
+            ap_mod = copy(ap)
+            ap_mod[2, :] .= 0.0  # trial 2, all P entries -> PolarityP = NaN (0/0)
+            _replace_h5_dataset!(st_nf, "/intermediates/XcorrP/amp_scale", ap_mod)
+
+            r_nf = run_stage_script(joinpath("scripts", "assess.jl"), [db, st_nf])
+            @test r_nf.ok
+            h5open(st_nf, "r") do f
+                @test isinf(read(f["/misfits/Psr"])[1, 1])
+                @test all(isnan, read(f["/misfits/PolarityP"])[:, 2])
+                tot = read(f["/aggregate/total"])
+                @test all(isfinite, tot)
+                @test tot[1] ≈ base_total[1] - base_psr[1, 1] atol = 1e-12
+                @test tot[2] ≈ base_total[2] - sum(base_pol[:, 2]) atol = 1e-12
+                @test tot[3:end] ≈ base_total[3:end] atol = 1e-12
+            end
+
+            # All non-finite values in an objective must still fail assess.
+            st_all_nf = joinpath(status_dir, "status_all_nonfinite.h5")
+            cp(status0, st_all_nf; force = true)
+            _replace_h5_dataset!(st_all_nf, "/intermediates/XcorrP/syn_energy", zeros(size(ep)))
+            r_all_nf = run_stage_script(joinpath("scripts", "assess.jl"), [db, st_all_nf])
+            @test !r_all_nf.ok
         end
     end
 end

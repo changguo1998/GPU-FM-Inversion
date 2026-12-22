@@ -17,8 +17,7 @@ Used by: `scripts/assess.jl`.
 | `src/Aggregate.jl` | Package entry and exports |
 | `src/extractors.jl` | `EXTRACTORS` registry — keyed by `(operator, output)`, maps intermediates → Level 1 misfit matrices |
 | `src/composers.jl` | `COMPOSERS` registry — keyed by aggregate operator, aggregates base misfits → Level 2 misfit matrices |
-| `src/objective_primitives.jl` | Legacy PSR and normalized-polarity matrix evaluators；DSL 目标改由 `Misfit.evaluate_pipeline` 通用求值 |
-| `src/hierarchical_sum.jl` | Channel → station → trial summation, with station-native objective support |
+| `src/hierarchical_sum.jl` | Channel → station → trial summation, with station-native objective support and all-non-finite `Inf` guard |
 | `src/StdDev.jl` | StdDev operator — `RELATIVE_OFFSET`/`MEAN` outputs, per-station std/mean across base misfits |
 
 ## Extractors (`EXTRACTORS[(operator, output)]`)
@@ -26,9 +25,7 @@ Used by: `scripts/assess.jl`.
 | Key | Transform |
 |-------------------------------|--------------------------------------------------|
 | `(:Xcorr, :cc_max)` | `1 .- cc_max` (normalized CC misfit) |
-| `(:Xcorr, :best_lag)` | `best_lag * dt` (absolute time shift in seconds) |
-| PSR evaluator | squared natural-log RMS S/P residual |
-| normalized polarity evaluator | L1 difference of L2-normalized signed amplitudes |
+| `(:Xcorr, :best_lag)` | `best_lag * dt` (absolute time shift in seconds; scalar or per-entry `Vector`) |
 
 ## Composers (`COMPOSERS[operator]`)
 
@@ -42,9 +39,12 @@ RelShift is registered in sample configs as `Aggregate.StdDev` with
 ## Hierarchical sum
 
 `hierarchical_sum` applies no averaging, normalization, or weights. It sums
-phase-indexed values per physical channel, adds channel-indexed values, sums channels
-by station, adds native station-indexed values, then sums stations into one value per
-trial. Signed Lag modules pass through `absolute_modules` for aggregation only.
+phase-indexed values per physical channel (with channel row indices precomputed
+before the trial loop), adds channel-indexed values, sums channels by station, adds
+native station-indexed values, then sums stations into one value per trial. Signed
+Lag modules pass through `absolute_modules` for aggregation only. Non-finite
+individual entries are skipped, while a trial with no finite contributions across
+all objectives gets `total[trial] = Inf`.
 
 ## Coding conventions
 

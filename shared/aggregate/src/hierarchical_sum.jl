@@ -34,6 +34,7 @@ function hierarchical_sum(
     channel_phase = zeros(Float64, length(ordered_channels), n_trials)
     channel_direct = zeros(Float64, length(ordered_channels), n_trials)
     station_direct = zeros(Float64, n_stations, n_trials)
+    trial_has_finite = falses(n_trials)
 
     for (name, matrix) in objective_values
         size(matrix, 2) == n_trials || throw(DimensionMismatch("$name trial count differs"))
@@ -43,12 +44,14 @@ function hierarchical_sum(
             level in (:phase, :channel) ||
                 throw(ArgumentError("$name channel-indexed level must be :phase or :channel"))
             ids = channel_ids[name]
+            target_rows = Int[channel_row[id] for id in ids]
             target = level == :phase ? channel_phase : channel_direct
             for trial in axes(matrix, 2), row in axes(matrix, 1)
                 value = matrix[row, trial]
                 isfinite(value) || continue
+                trial_has_finite[trial] = true
                 contribution = make_absolute ? abs(value) : value
-                target[channel_row[ids[row]], trial] += contribution
+                target[target_rows[row], trial] += contribution
             end
         else
             level == :station ||
@@ -58,6 +61,7 @@ function hierarchical_sum(
             for trial in axes(matrix, 2), station in axes(matrix, 1)
                 value = matrix[station, trial]
                 isfinite(value) || continue
+                trial_has_finite[trial] = true
                 contribution = make_absolute ? abs(value) : value
                 station_direct[station, trial] += contribution
             end
@@ -71,6 +75,9 @@ function hierarchical_sum(
     end
     station_total = station_channel .+ station_direct
     total = vec(sum(station_total; dims = 1))
+    for trial in 1:n_trials
+        trial_has_finite[trial] || (total[trial] = Inf)
+    end
     return (
         channel_id = ordered_channels,
         channel_station_idx = Int32[channel_station[id] for id in ordered_channels],
