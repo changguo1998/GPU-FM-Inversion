@@ -19,6 +19,7 @@ export freq_bands, depths, locations, mt_grid, resolve_mt_grid, durations
 export MAGNITUDE_METHODS, gf_moment, resolve_gf_moment, magnitude_method, resolve_magnitude_method
 export use_misfit!, phase_fields, polarity_fields
 export operator_module, output_field, bases_of, is_composed, channel_of, primitive_requirements
+export intermediate_key_map
 export @objective, compile_objectives!, objective, objective!, objectives
 export load_event, load_stations, load_phase_picks, load_waveform, load_gf
 
@@ -41,6 +42,7 @@ const _OBJECTIVES = Dict{Symbol, Misfit.AbstractExpr}()
 const _OBJECTIVE_ORDER = Symbol[]
 const _COMPILED_OBJECTIVES = Set{Symbol}()
 const _XCORR_BASES = Dict{Tuple, Symbol}()
+const _XCORR_CC_BASES = Dict{Tuple, Symbol}()
 const _XCORR_MAXLAG = Dict{Symbol, Float64}()
 
 """Register a named target-function expression."""
@@ -121,20 +123,35 @@ _is_xcorr_root(expr) =
 
 function _validate_band(name, waveform)
     bands = freq_bands()
-    length(bands) == 1 || throw(
-        ArgumentError("objective $name: the first DSL version requires exactly one frequency band"),
-    )
-    Tuple(Float64.(bands[1])) == waveform.band || throw(
-        ArgumentError(
-            "objective $name: waveform band $(waveform.band) is not Config.freq_bands()[1]",
-        ),
-    )
-    return nothing
+    isempty(bands) && throw(ArgumentError("Config.freq_bands() must not be empty"))
+    parsed_bands = NTuple{2, Float64}[]
+    for b in bands
+        lo = Float64(b[1])
+        hi = Float64(b[2])
+        (isfinite(lo) && isfinite(hi) && 0.0 <= lo < hi) ||
+            throw(ArgumentError("invalid frequency band $b in Config.freq_bands()"))
+        push!(parsed_bands, (lo, hi))
+    end
+    allowed = Set(parsed_bands)
+    freq_vals = sort!(unique(Float64[v for (lo, hi) in parsed_bands for v in (lo, hi)]))
+    wf_bands = Misfit.waveform_bands(waveform)
+    b_low = Int32[]
+    b_high = Int32[]
+    for (lo, hi) in wf_bands
+        (lo, hi) in allowed || throw(
+            ArgumentError(
+                "objective $name: waveform band ($lo, $hi) is not listed in Config.freq_bands() ($parsed_bands)",
+            ),
+        )
+        push!(b_low, Int32(findfirst(==(lo), freq_vals)))
+        push!(b_high, Int32(findfirst(==(hi), freq_vals)))
+    end
+    return b_low, b_high
 end
 
 function _compile_xcorr!(name::Symbol, expr::Misfit.AbstractExpr)
     waveform, maxlag, output = _xcorr_spec(name, expr)
-    _validate_band(name, waveform)
+    b_low, b_high = _validate_band(name, waveform)
     haskey(_OPERATOR_MODULE, name) &&
         error("objective $name conflicts with an existing misfit registration")
 
@@ -151,9 +168,11 @@ function _compile_xcorr!(name::Symbol, expr::Misfit.AbstractExpr)
     Core.eval(instance, :(trim() = $window))
     Core.eval(instance, :(max_lag_periods() = $maxlag))
     Core.eval(instance, :(filter_order() = $filter_order))
-    Core.eval(instance, :(band_low() = Int32[1]))
-    Core.eval(instance, :(band_high() = Int32[2]))
-    get!(_XCORR_BASES, _waveform_signature(waveform), name)
+    Core.eval(instance, :(band_low() = $b_low))
+    Core.eval(instance, :(band_high() = $b_high))
+    sig = _waveform_signature(waveform)
+    get!(_XCORR_BASES, sig, name)
+    get!(_XCORR_CC_BASES, (sig, maxlag), name)
     _XCORR_MAXLAG[name] = maxlag
     return nothing
 end
@@ -162,6 +181,23 @@ function _base_for(name, waveform)
     base = get(_XCORR_BASES, _waveform_signature(waveform), nothing)
     base === nothing &&
         throw(ArgumentError("objective $name: register a matching XCorr waveform objective first"))
+    return base
+end
+
+function _cc_base_for(name, waveform, maxlag::Float64)
+    sig = _waveform_signature(waveform)
+    base = get(_XCORR_CC_BASES, (sig, maxlag), nothing)
+    if base === nothing
+        wf_base = get(_XCORR_BASES, sig, nothing)
+        if wf_base !== nothing
+            throw(
+                ArgumentError(
+                    "objective $name: CC maxlag ($maxlag) must match a registered XCorr objective (e.g. $wf_base)",
+                ),
+            )
+        end
+        throw(ArgumentError("objective $name: register a matching XCorr waveform objective first"))
+    end
     return base
 end
 
@@ -197,9 +233,8 @@ function _validate_pipeline_expression!(name, expr, bases, primitives)
             throw(ArgumentError("objective $name: observed and synthetic CC settings must match"))
         keys(expr.kwargs) == (:maxlag,) ||
             throw(ArgumentError("objective $name: CC requires only the `maxlag` keyword"))
-        base = _pipeline_waveform_base!(name, observed_node, bases)
-        Float64(expr.kwargs.maxlag) == _XCORR_MAXLAG[base] ||
-            throw(ArgumentError("objective $name: CC maxlag must match base objective $base"))
+        base = _cc_base_for(name, observed_node, Float64(expr.kwargs.maxlag))
+        base in bases || push!(bases, base)
     elseif op isa Union{Misfit.AmpScaleOp, Misfit.SignScaleOp}
         length(expr.args) == 1 ||
             throw(ArgumentError("objective $name: waveform scale requires one argument"))
@@ -342,6 +377,57 @@ if none was declared.
 """
 function phase_type(name::Symbol)::Union{String, Nothing}
     return get(_PHASE_TYPE, name, nothing)
+end
+
+"""
+    intermediate_key_map(modules = misfit_modules()) -> Dict{String, String}
+
+Assign canonical `/intermediates/{key}` group names to Level 1 modules.
+When an `(operator, phase, channel)` tuple has only one distinct computation
+signature, keep the legacy key `{operator}{phase}[_{channel}]`. When multiple
+distinct configurations share the same `(operator, phase, channel)`, each
+unique signature uses the first registered module name with that signature.
+"""
+function intermediate_key_map(modules = misfit_modules())::Dict{String, String}
+    group_sigs = Dict{Tuple{String, String, String}, Vector{Tuple}}()
+    sig_first_name = Dict{Tuple, String}()
+    mod_sig = Dict{String, Tuple}()
+    mod_group = Dict{String, Tuple{String, String, String}}()
+    for m_name in modules
+        sym = Symbol(m_name)
+        haskey(_OPERATOR_MODULE, sym) || continue
+        is_composed(sym) && continue
+        op = string(nameof(operator_module(sym)))
+        phase = something(phase_type(sym), "")
+        ch = something(channel_of(sym), "")
+        inst = _instance_module(sym)
+        bl = isdefined(inst, :band_low) ? Tuple(Int32.(inst.band_low())) : ()
+        bh = isdefined(inst, :band_high) ? Tuple(Int32.(inst.band_high())) : ()
+        tr = isdefined(inst, :trim) ? Tuple(Float64.(inst.trim())) : ()
+        fo = isdefined(inst, :filter_order) ? Int(inst.filter_order()) : 0
+        ml = isdefined(inst, :max_lag_periods) ? Float64(inst.max_lag_periods()) : 0.0
+        gid = (op, phase, ch)
+        sig = (op, phase, ch, bl, bh, tr, fo, ml)
+        sigs = get!(group_sigs, gid, Tuple[])
+        if !(sig in sigs)
+            push!(sigs, sig)
+            sig_first_name[sig] = m_name
+        end
+        mod_group[m_name] = gid
+        mod_sig[m_name] = sig
+    end
+
+    out = Dict{String, String}()
+    for (m_name, gid) in mod_group
+        op, phase, ch = gid
+        sig = mod_sig[m_name]
+        out[m_name] = if length(group_sigs[gid]) == 1
+            isempty(ch) ? string(op, phase) : string(op, phase, "_", ch)
+        else
+            sig_first_name[sig]
+        end
+    end
+    return out
 end
 
 # ===== Phase-field mapping (defined by the user config.jl) =====

@@ -22,13 +22,20 @@ struct CallNode{O <: AbstractOp, A <: Tuple, K <: NamedTuple} <: AbstractExpr
     kwargs::K
 end
 
+const WaveformBand = Union{NTuple{2, Float64}, Tuple{Vararg{NTuple{2, Float64}}}}
+
 struct WaveformNode <: AbstractExpr
     role::Symbol
     phase::Symbol
-    band::NTuple{2, Float64}
+    band::WaveformBand
     window::NTuple{2, Float64}
     channel::Union{Nothing, String}
     filter_order::Int
+end
+
+"""Return candidate `(low, high)` frequency bands for a `WaveformNode` as a vector."""
+function waveform_bands(node::WaveformNode)::Vector{NTuple{2, Float64}}
+    return node.band isa NTuple{2, Float64} ? [node.band] : collect(node.band)
 end
 
 """Create a named input node for a target-function expression."""
@@ -56,12 +63,34 @@ function synthetic(
     return _waveform(:synthetic, Name, band, window, channel, filter_order)
 end
 
+function _parse_band_pair(pair)::NTuple{2, Float64}
+    (pair isa Tuple || pair isa AbstractVector) && length(pair) == 2 ||
+        throw(ArgumentError("band must contain low and high frequencies"))
+    (pair[1] isa Real && pair[2] isa Real) ||
+        throw(ArgumentError("band frequencies must be real numbers"))
+    lo = Float64(pair[1])
+    hi = Float64(pair[2])
+    (isfinite(lo) && isfinite(hi) && 0.0 <= lo < hi) ||
+        throw(ArgumentError("invalid frequency band"))
+    return (lo, hi)
+end
+
+function _parse_waveform_band(band)::WaveformBand
+    if (band isa Tuple || band isa AbstractVector) && length(band) == 2 && band[1] isa Real
+        return _parse_band_pair(band)
+    end
+    (band isa Tuple || band isa AbstractVector) && !isempty(band) ||
+        throw(ArgumentError("band must be a (low, high) pair or non-empty list of pairs"))
+    pairs = NTuple{2, Float64}[_parse_band_pair(p) for p in band]
+    length(unique(pairs)) == length(pairs) ||
+        throw(ArgumentError("waveform band list must not contain duplicate bands"))
+    return length(pairs) == 1 ? pairs[1] : Tuple(pairs)
+end
+
 function _waveform(role, phase, band, window, channel, filter_order)
-    length(band) == 2 || throw(ArgumentError("band must contain low and high frequencies"))
+    band_value = _parse_waveform_band(band)
     length(window) == 2 || throw(ArgumentError("window must contain start and end periods"))
-    band_value = (Float64(band[1]), Float64(band[2]))
     window_value = (Float64(window[1]), Float64(window[2]))
-    0.0 <= band_value[1] < band_value[2] || throw(ArgumentError("invalid frequency band"))
     window_value[1] < window_value[2] || throw(ArgumentError("invalid waveform window"))
     filter_order > 0 || throw(ArgumentError("filter_order must be positive"))
     return WaveformNode(role, phase, band_value, window_value, channel, Int(filter_order))
@@ -159,11 +188,32 @@ _op_from_val(::Val{name}) where {name} = throw(ArgumentError("unknown expression
 
 _encode_expression(expr::InputNode) =
     Dict{String, Any}("kind" => "input", "name" => string(expr.name))
+function _encode_band(band::WaveformBand)
+    if band isa NTuple{2, Float64}
+        return [band[1], band[2]]
+    end
+    mat = Matrix{Float64}(undef, length(band), 2)
+    for (i, (lo, hi)) in enumerate(band)
+        mat[i, 1] = lo
+        mat[i, 2] = hi
+    end
+    return mat
+end
+
+function _decode_band(raw)::WaveformBand
+    if raw isa AbstractMatrix
+        size(raw, 2) == 2 && size(raw, 1) >= 1 ||
+            throw(ArgumentError("encoded multi-band matrix must have shape (K, 2)"))
+        return _parse_waveform_band([(raw[i, 1], raw[i, 2]) for i in axes(raw, 1)])
+    end
+    return _parse_waveform_band(raw)
+end
+
 _encode_expression(expr::WaveformNode) = Dict{String, Any}(
     "kind" => "waveform",
     "role" => string(expr.role),
     "phase" => string(expr.phase),
-    "band" => collect(expr.band),
+    "band" => _encode_band(expr.band),
     "window" => collect(expr.window),
     "channel" => something(expr.channel, ""),
     "filter_order" => Int32(expr.filter_order),
@@ -190,7 +240,7 @@ function _decode_expression(data::AbstractDict)
         return WaveformNode(
             Symbol(data["role"]),
             Symbol(data["phase"]),
-            Tuple(Float64.(data["band"])),
+            _decode_band(data["band"]),
             Tuple(Float64.(data["window"])),
             isempty(channel) ? nothing : channel,
             Int(data["filter_order"]),

@@ -190,3 +190,69 @@ end
     )
     @test Config.channel_of(:T2_XcorrSH) == "H"
 end
+
+@testset "multi-band objective compilation and intermediate keys" begin
+    Config.freq_bands() = [(0.1, 0.5), (0.5, 2.0)]
+    # freq_vals = [0.1, 0.5, 2.0] -> (0.1, 0.5) => (1, 2), (0.5, 2.0) => (2, 3)
+
+    p_lo_o = Misfit.observed(Misfit.P; band = (0.1, 0.5), window = (-0.5, 2.5), filter_order = 4)
+    p_lo_s = Misfit.synthetic(Misfit.P; band = (0.1, 0.5), window = (-0.5, 2.5), filter_order = 4)
+    p_hi_o = Misfit.observed(Misfit.P; band = (0.5, 2.0), window = (-1.5, 6.0), filter_order = 4)
+    p_hi_s = Misfit.synthetic(Misfit.P; band = (0.5, 2.0), window = (-1.5, 6.0), filter_order = 4)
+    s_lo_o = Misfit.observed(Misfit.S; band = (0.1, 0.5), window = (-0.5, 2.5), filter_order = 4)
+    s_lo_s = Misfit.synthetic(Misfit.S; band = (0.1, 0.5), window = (-0.5, 2.5), filter_order = 4)
+    p_cand_o = Misfit.observed(
+        Misfit.P;
+        band = [(0.1, 0.5), (0.5, 2.0)],
+        window = (-1.0, 3.0),
+        filter_order = 4,
+    )
+    p_cand_s = Misfit.synthetic(
+        Misfit.P;
+        band = [(0.1, 0.5), (0.5, 2.0)],
+        window = (-1.0, 3.0),
+        filter_order = 4,
+    )
+
+    Config.@objective MB_XcorrP_lo = 1 - Misfit.maxCC(p_lo_o, p_lo_s; maxlag = 1.5)
+    Config.@objective MB_LagP_lo = Misfit.lagCC(p_lo_o, p_lo_s; maxlag = 1.5)
+    Config.@objective MB_XcorrP_hi = 1 - Misfit.maxCC(p_hi_o, p_hi_s; maxlag = 3.0)
+    Config.@objective MB_XcorrS_lo = 1 - Misfit.maxCC(s_lo_o, s_lo_s; maxlag = 1.5)
+    Config.@objective MB_XcorrP_cand = 1 - Misfit.maxCC(p_cand_o, p_cand_s; maxlag = 2.0)
+    Config.@objective MB_Psr_cross = abs2(
+        log(Misfit.rms(s_lo_o) / Misfit.rms(p_hi_o)) - log(Misfit.rms(s_lo_s) / Misfit.rms(p_hi_s)),
+    )
+    Config.compile_objectives!()
+
+    @test Config.MB_XcorrP_lo.band_low() == Int32[1]
+    @test Config.MB_XcorrP_lo.band_high() == Int32[2]
+    @test Config.MB_XcorrP_hi.band_low() == Int32[2]
+    @test Config.MB_XcorrP_hi.band_high() == Int32[3]
+    @test Config.MB_XcorrS_lo.band_low() == Int32[1]
+    @test Config.MB_XcorrS_lo.band_high() == Int32[2]
+    @test Config.MB_XcorrP_cand.band_low() == Int32[1, 2]
+    @test Config.MB_XcorrP_cand.band_high() == Int32[2, 3]
+    @test Set(Config.bases_of(:MB_Psr_cross)) == Set([:MB_XcorrP_hi, :MB_XcorrS_lo])
+
+    # Single signature on S keeps legacy key "XcorrS"; multiple signatures on P get distinct keys.
+    kmap = Config.intermediate_key_map([
+        "MB_XcorrP_lo",
+        "MB_LagP_lo",
+        "MB_XcorrP_hi",
+        "MB_XcorrS_lo",
+        "MB_XcorrP_cand",
+    ])
+    @test kmap["MB_XcorrS_lo"] == "XcorrS"
+    @test kmap["MB_XcorrP_lo"] == "MB_XcorrP_lo"
+    @test kmap["MB_LagP_lo"] == "MB_XcorrP_lo"
+    @test kmap["MB_XcorrP_hi"] == "MB_XcorrP_hi"
+    @test kmap["MB_XcorrP_cand"] == "MB_XcorrP_cand"
+
+    # Unlisted band is rejected.
+    p_bad_o = Misfit.observed(Misfit.P; band = (1.0, 4.0), window = (-2.0, 8.0))
+    p_bad_s = Misfit.synthetic(Misfit.P; band = (1.0, 4.0), window = (-2.0, 8.0))
+    @test_throws ArgumentError Config._compile_objective!(
+        :MB_BadBand,
+        1 - Misfit.maxCC(p_bad_o, p_bad_s; maxlag = 2.0),
+    )
+end

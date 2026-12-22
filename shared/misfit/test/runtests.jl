@@ -183,6 +183,33 @@ end
         window = (-2, 8),
         filter_order = 0,
     )
+
+    # Single-element band list normalizes to NTuple{2, Float64}.
+    single_list = Misfit.observed(Misfit.P; band = [(0.5, 2.0)], window = (-2, 8))
+    @test single_list.band == (0.5, 2.0)
+    @test Misfit.waveform_bands(single_list) == [(0.5, 2.0)]
+
+    # Multi-band candidate list round-trips through encode/decode as a (K, 2) matrix.
+    multi = Misfit.observed(Misfit.P; band = [(0.1, 0.5), (0.5, 2.0)], window = (-1, 3))
+    @test Misfit.waveform_bands(multi) == [(0.1, 0.5), (0.5, 2.0)]
+    enc = Misfit.encode_expression(multi)
+    @test enc["band"] isa Matrix{Float64}
+    @test size(enc["band"]) == (2, 2)
+    dec = Misfit.decode_expression(enc)
+    @test dec == multi
+    @test Misfit.waveform_bands(dec) == [(0.1, 0.5), (0.5, 2.0)]
+
+    @test_throws ArgumentError Misfit.observed(Misfit.P; band = Tuple[], window = (-2, 8))
+    @test_throws ArgumentError Misfit.observed(
+        Misfit.P;
+        band = [(0.5, 2.0), (0.5, 2.0)],
+        window = (-2, 8),
+    )
+    @test_throws ArgumentError Misfit.observed(
+        Misfit.P;
+        band = [(0.1, 0.5), (2.0, 0.5)],
+        window = (-2, 8),
+    )
 end
 
 @testset "Xcorr outputs" begin

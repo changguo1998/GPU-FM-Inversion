@@ -30,10 +30,11 @@ Active objectives: Xcorr P/S, signed Lag P/S, PSR and normalized polarity. PSR a
 
 六个算子对数值输入立即计算；对 `input(:name)` 或波形数据源节点返回
 `CallNode`。`observed(P/S; band, window, channel, filter_order)` 和 `synthetic(...)`
-创建波形数据源。表达式支持 `+`、`-`、`*`、`/`、`^`、`abs2`、`abs`、`log`、`log10` 和
+创建波形数据源（`band` 支持单频带 `(lo, hi)` 或候选频带列表 `[(lo1, hi1), ...]`，
+单元素列表归一化为 `NTuple{2, Float64}`；可用 `waveform_bands(node)` 读取）。表达式支持 `+`、`-`、`*`、`/`、`^`、`abs2`、`abs`、`log`、`log10` 和
 `sign`。`evaluate(expr, inputs)` 使用输入名到数值的字典执行表达式。
 `encode_expression` / `decode_expression` 在表达式节点与递归字典之间转换，供
-HDF5 `/config/objectives` 持久化。
+HDF5 `/config/objectives` 持久化（单频带存 `[2]` 向量，多频带存 `[K × 2]` 矩阵）。
 
 编译器将根 `maxCC`/`lagCC` 目标注册为 XCorr 基础计算，其余合法表达式编译为通用 `Expression`。数值版 `maxCC`/`lagCC` 的 lag 单位为采样点；波形 DSL 的 `maxlag` 单位为主频周期数，管道内 `lagCC` 求值为秒。
 

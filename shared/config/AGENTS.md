@@ -40,6 +40,7 @@ Used by: `input.jl` (via `include(config_jl)` which defines the functions).
 | `is_composed(name)` | `true` if Level 2 (composed) |
 | `channel_of(name)` | Return channel filter or `nothing` |
 | `phase_type(name)` | Return the declared phase type, or `nothing` |
+| `intermediate_key_map(modules)` | Assign canonical `/intermediates/{key}` group names to Level 1 modules (legacy key when unique per `(op, phase, ch)`, first module name when disambiguated) |
 
 ### 目标函数表达式
 
