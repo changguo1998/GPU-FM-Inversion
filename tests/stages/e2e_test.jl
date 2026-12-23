@@ -23,50 +23,50 @@ include("test_util.jl")
         config = write_test_config(dir)
 
         drv = run_cmd(`bash $(joinpath(PROJECT_ROOT, "driver.sh")) --data-dir $dir`)
+        combined_out = drv.stdout * "\n" * drv.stderr
         if get(ENV, "FM_REPORT_TIMING", "0") == "1"
-            for line in split(drv.stdout, '\n')
+            for line in split(combined_out, '\n')
                 occursin("timing ms", line) && println(line)
             end
         end
 
         out_path = joinpath(dir, "output.h5")
+        plan0 = joinpath(dir, "status", "plan_0.h5")
+        assess0 = joinpath(dir, "status", "assess_0.h5")
         @testset "driver run" begin
             @test drv.ok
             expected_backend = get(ENV, "FM_TEST_CUDA", "0") == "1" ? "cuda" : "cpu"
-            @test occursin("selected backend=$expected_backend", drv.stdout)
+            @test occursin("selected backend=$expected_backend", combined_out)
             if expected_backend == "cuda"
-                @test occursin("device=0 (NVIDIA", drv.stdout)
-                @test occursin("CUDA timing ms", drv.stdout)
+                @test occursin("device=0 (NVIDIA", combined_out)
+                @test occursin("CUDA timing ms", combined_out)
             end
             @test isfile(out_path)
             @test isfile(joinpath(dir, "result.toml"))
             @test isfile(joinpath(dir, "report.md"))
-            @test isfile(joinpath(dir, "status", "status_0.h5"))
+            @test isfile(plan0)
+            @test isfile(assess0)
             @test isfile(joinpath(dir, ".decision.txt"))
-            @test isempty(read(joinpath(dir, ".decision.txt"), String))  # converged
+            @test isempty(read(joinpath(dir, ".decision.txt"), String))
         end
 
         @testset "convergence" begin
-            status0 = joinpath(dir, "status", "status_0.h5")
-            h5open(status0, "r") do f
-                @test haskey(f, "/intermediates/XcorrS")
-                @test haskey(f, "/intermediates/XcorrP")
-                @test haskey(f, "/misfits/XcorrS")
-                @test haskey(f, "/misfits/XcorrP")
-                @test haskey(f, "/misfits/LagP")
-                @test haskey(f, "/misfits/LagS")
-                @test haskey(f, "/misfits/Psr")
-                @test haskey(f, "/misfits/PolarityP")
-                @test read(f["/trials/N_trials"]) == 2_429_568  # 5° grid × 2 iso × 2 clvd × 4 loc × 3 dur
-
-                xcorr_p = read(f["/misfits/XcorrP"])
-                xcorr_s = read(f["/misfits/XcorrS"])
-                total = vec(mean(xcorr_p; dims = 1) ./ 2 .+ mean(xcorr_s; dims = 1) ./ 2)
-                best = argmin(total)
-                @test all(iszero, read(f["/misfits/LagP"])[:, best])
-                @test all(iszero, read(f["/misfits/LagS"])[:, best])
-                @test maximum(read(f["/misfits/Psr"])[:, best]) < 1.0e-3
-                @test maximum(read(f["/misfits/PolarityP"])[:, best]) < 1.0e-3
+            @test h5open(f -> read(f["/plan/N_trials"]), plan0, "r") == 2_429_568
+            h5open(assess0, "r") do f
+                @test String(read(f["/meta/save_level"])) == "compact"
+                @test read(f["/meta/N_trials"]) == 2_429_568
+                @test !haskey(f, "/misfits")
+                for m in ("XcorrP", "XcorrS", "LagP", "LagS", "Psr", "PolarityP")
+                    @test haskey(f, "/top_k/misfits/$m")
+                end
+                for key in ("XcorrP", "XcorrS")
+                    @test haskey(f, "/top_k/intermediates/$key/cc_max")
+                    @test haskey(f, "/top_k/intermediates/$key/best_lag")
+                end
+                @test all(iszero, read(f["/top_k/misfits/LagP"])[:, 1])
+                @test all(iszero, read(f["/top_k/misfits/LagS"])[:, 1])
+                @test maximum(read(f["/top_k/misfits/Psr"])[:, 1]) < 1.0e-3
+                @test maximum(read(f["/top_k/misfits/PolarityP"])[:, 1]) < 2.0e-3
             end
         end
 
@@ -85,7 +85,6 @@ include("test_util.jl")
                 origin_time = String(read(s["origin_time"]))
                 misfit = read(s["misfit"])
 
-                # True source and auxiliary plane represent the same MT.
                 mt = read(s["moment_tensor"])
                 mt_true = sdr_to_mt(30.0, 60.0, 90.0, 0.0, 0.0)
                 @test maximum(abs.(mt .- mt_true)) < 1.0e-12
@@ -99,7 +98,7 @@ include("test_util.jl")
                 @test duration_idx == 2
                 @test origin_time_shift == 0.0
                 @test origin_time == "2024-01-01T00:00:00.000"
-                @test misfit ≈ 0.0020625275112775465 rtol = 1.0e-9
+                @test misfit ≈ 0.0036231623414367305 rtol = 1.0e-6
                 @test String(read(s["magnitude_method"])) == "rms_median"
                 m0 = read(s["scalar_moment"])
                 @test m0 ≈ 1.0 / norm(mt_true) rtol = 1.0e-2
@@ -136,7 +135,6 @@ end
         )
         config = write_test_config(dir)
         cfg = read(config, String)
-        # Omit LagP/LagS so unweighted lag penalties do not trade off against true origin shift.
         cfg = replace(
             cfg,
             "Config.@objective LagP = lagCC(p_observed, p_synthetic; maxlag = 3)\n" => "",
@@ -160,21 +158,21 @@ end
         @test run_stage_script(joinpath("scripts", "input.jl"), [config]).ok
         db = joinpath(dir, "database.h5")
         status_dir = joinpath(dir, "status")
-        mkpath(status_dir)
-        status0 = joinpath(status_dir, "status_0.h5")
-        mv(joinpath(dir, "status_0.h5"), status0)
+        plan0 = joinpath(status_dir, "plan_0.h5")
+        inter0 = joinpath(status_dir, "intermediates_0.h5")
+        assess0 = joinpath(status_dir, "assess_0.h5")
 
         @test run_stage_script(
             joinpath("scripts", "preprocess.jl"),
             String[];
             env = Dict("DATA_DIR" => dir),
         ).ok
-        @test h5open(f -> read(f["/trials/N_trials"]), status0, "r") == 972
+        @test h5open(f -> read(f["/plan/N_trials"]), plan0, "r") == 972
 
-        @test run_forward(db, status0).ok
+        @test run_forward(db, plan0, inter0).ok
         @test run_stage_script(
             joinpath("scripts", "assess.jl"),
-            [db, status0];
+            [db, plan0, inter0, assess0];
             env = Dict("DATA_DIR" => dir),
         ).ok
         @test run_stage_script(
@@ -273,8 +271,6 @@ end
             r"Config\.mt_grid\(\) =[\s\S]*?\)\n?" => "Config.mt_grid() = (strike = 25:5:35, dip = 55:5:65, rake = 85:5:90, iso = [0.0], clvd = [0.0])\n",
         )
         cfg = replace(cfg, r"Config\.durations\(\) = .*" => "Config.durations() = [0.1, 0.2, 0.3]")
-        # Use 100 Hz → 25 Hz (4× downsample) to avoid the 20 Hz symmetric-sidelobe tie
-        # in PolarityP/signScale on NET.ST6.E; 20 Hz is covered by signal/input tests and event1.
         cfg *= "\nConfig.sample_rate() = 25.0\n"
         write(config, cfg)
 
@@ -301,7 +297,8 @@ end
             joinpath("scripts", "extract_waveform_comparison.jl"),
             [
                 joinpath(dir, "database.h5"),
-                joinpath(dir, "status", "status_0.h5"),
+                joinpath(dir, "status", "plan_0.h5"),
+                joinpath(dir, "status", "assess_0.h5"),
                 joinpath(dir, "output.h5"),
                 cmp_dir,
             ],

@@ -1,11 +1,11 @@
 # assess_test.jl — Stage 4 (assess) tests.
 #
-# Chains input → forward on a small trial set, then runs assess.jl and checks:
-#   - `/misfits/XcorrP|S` == 1 − cc_max (extract correct)
-#   - misfit matrix shape [N_entries × N_trials]
-#   - channel indices and station-level matrices are written independently
-#   - empty `.decision.txt` = converged when DATA_DIR set
-#   - `/strategy` and `/trials` untouched
+# Chains input → forward on virtual /plan, then runs assess.jl and checks:
+#   - compact (default) vs full persistence modes and exact parity
+#   - /top_k/* slices (including /top_k/intermediates/{key}/{cc_max,best_lag})
+#   - /misfits/XcorrP|S == 1 − Float64(cc_max)
+#   - empty .decision.txt = converged when DATA_DIR / RUN_DIR set
+#   - non-finite resilience, multi-chunk/multi-threaded parity, multi-band & --modules
 #
 # Usage:
 #   julia --project=. tests/stages/assess_test.jl
@@ -40,11 +40,12 @@ end
 
         db = joinpath(dir, "database.h5")
         status_dir = joinpath(dir, "status")
-        mkpath(status_dir)
-        status0 = joinpath(status_dir, "status_0.h5")
-        mv(joinpath(dir, "status_0.h5"), status0)
+        plan0 = joinpath(status_dir, "plan_0.h5")
+        inter0 = joinpath(status_dir, "intermediates_0.h5")
+        assess_compact = joinpath(status_dir, "assess_0.h5")
+        assess_full = joinpath(status_dir, "assess_full.h5")
 
-        # Small trial set (144 trials) covering locations and all three STF durations.
+        # Small virtual trial set (144 trials) covering locations and all three STF durations.
         strat = IO.Strategy(
             Int32[1, 2, 3],
             Int32[1, 2],
@@ -56,101 +57,147 @@ end
             Int32[1, 2, 3],
             Int32(0),
         )
-        trials = Search.generate_trials(strat)
-        IO.write_trials(status0, trials)
-        N_trials = length(trials.strike_idx)
+        plan = Search.plan_from_strategy(strat)
+        IO.write_plan(plan0, plan)
+        N_trials = Int(Search.plan_n_trials(plan))
+        @test N_trials == 144
 
-        fwd = run_forward(db, status0)
+        fwd = run_forward(db, plan0, inter0)
         @test fwd.ok
 
-        # ── Assess with DATA_DIR set (exercises the decision-file path) ──
-        a = run_stage_script(
+        # ── Compact mode (default) with DATA_DIR set ──
+        a_cmp = run_stage_script(
             joinpath("scripts", "assess.jl"),
-            [db, status0];
+            [db, plan0, inter0, assess_compact];
             env = Dict("DATA_DIR" => dir),
         )
-        @testset "run" begin
-            @test a.ok
+        @testset "compact run" begin
+            @test a_cmp.ok
             @test isfile(joinpath(dir, "assess.log"))
             @test isfile(joinpath(dir, ".decision.txt"))
-            @test isempty(read(joinpath(dir, ".decision.txt"), String))  # converged
+            @test isempty(read(joinpath(dir, ".decision.txt"), String))
+            h5open(assess_compact, "r") do f
+                @test String(read(f["/meta/save_level"])) == "compact"
+                @test read(f["/meta/N_trials"]) == N_trials
+                @test read(f["/meta/top_k"]) == 100
+                @test !haskey(f, "/misfits")
+                @test !haskey(f, "/aggregate/station")
+                @test haskey(f, "/aggregate/total")
+                @test haskey(f, "/top_k/trial_idx")
+                @test haskey(f, "/top_k/intermediates/XcorrP/cc_max")
+                @test eltype(read(f["/top_k/intermediates/XcorrP/cc_max"])) == Float32
+                @test eltype(read(f["/top_k/intermediates/XcorrP/best_lag"])) == Int32
+                tk_ids = read(f["/top_k/trial_idx"])
+                tot = read(f["/aggregate/total"])
+                @test length(tk_ids) == 100
+                @test tk_ids[1] == argmin(tot)
+                @test read(f["/top_k/total"])[1] == tot[tk_ids[1]]
+            end
         end
 
-        @testset "misfits written" begin
-            h5open(status0, "r") do f
-                @test haskey(f, "/misfits")
-                for name in ("XcorrP", "XcorrS")
-                    @test haskey(f["/misfits"], name)
-                    m = read(f["/misfits/$name"])
-                    n_ent = size(m, 1)  # entries; channel_id may be absent when 0 entries
-                    @test size(m) == (n_ent, N_trials)
-                    @test all(0.0 .<= m .<= 2.0)
+        # ── Full mode & parity against compact ──
+        a_full = run_stage_script(
+            joinpath("scripts", "assess.jl"),
+            ["--save-level", "full", db, plan0, inter0, assess_full];
+            env = Dict("DATA_DIR" => dir),
+        )
+        @test a_full.ok
 
-                    # extract: misfit = 1 − cc_max
-                    cc = read(f["/intermediates/$name/cc_max"])  # (N_trials, N_entries)
-                    expect = 1.0 .- permutedims(cc)
-                    @test m ≈ expect atol = 1e-12
-                end
-                for name in ("LagP", "LagS")
-                    @test haskey(f["/misfits"], name)
-                    m = read(f["/misfits/$name"])
-                    @test size(m, 2) == N_trials
-                    @test all(isfinite, m)
-                end
-                for name in ("Psr", "PolarityP")
-                    @test haskey(f["/misfits"], name)
-                    m = read(f["/misfits/$name"])
-                    @test size(m, 2) == N_trials
-                    @test all(m .>= 0.0)
-                end
-                combined = read(f["/misfits/CombinedP"])
-                cc = permutedims(read(f["/intermediates/XcorrP/cc_max"]))
-                lag = permutedims(read(f["/intermediates/XcorrP/best_lag"])) .* 0.01
-                @test combined ≈ abs.(1.0 .- cc) .+ 0.01 .* abs.(lag) atol = 1e-12
-                @test haskey(f, "/intermediates/XcorrP/syn_energy")
-                @test haskey(f, "/intermediates/XcorrS/syn_energy")
-                @test haskey(f, "/intermediates/XcorrP/amp_scale")
-                @test haskey(f, "/intermediates/XcorrP/sign_scale")
-                @test haskey(f, "/intermediates/XcorrS/amp_scale")
-                @test haskey(f, "/intermediates/XcorrS/sign_scale")
-                @test haskey(f, "/aggregate/total")
-                aggregate = read(f["/aggregate/total"])
-                @test size(aggregate) == (N_trials,)
-                @test all(aggregate .>= 0.0)
-                aggregate_channels = String.(read(f["/aggregate/channel/channel_id"]))
-                aggregate_station_idx = read(f["/aggregate/channel/station_idx"])
-                channel_phase_sum = read(f["/aggregate/channel/phase_sum"])
-                channel_direct_sum = read(f["/aggregate/channel/direct_sum"])
-                channel_total = read(f["/aggregate/channel/total"])
-                expected_phase = zeros(size(channel_total))
-                expected_direct = zeros(size(channel_total))
-                for name in ("XcorrP", "XcorrS", "LagP", "LagS", "Psr", "PolarityP", "CombinedP")
-                    @test haskey(f, "/misfit_index/$name/channel_id")
-                    ids = String.(read(f["/misfit_index/$name/channel_id"]))
-                    values = read(f["/misfits/$name"])
-                    @test length(ids) == size(values, 1)
-                    name in ("LagP", "LagS") && (values = abs.(values))
-                    target_matrix =
-                        name in ("XcorrP", "XcorrS", "LagP", "LagS") ? expected_phase :
-                        expected_direct
-                    for (row, channel_id) in enumerate(ids)
-                        target = only(findall(==(channel_id), aggregate_channels))
-                        target_matrix[target, :] .+= values[row, :]
+        @testset "misfits written & compact/full parity" begin
+            h5open(assess_full, "r") do f
+                h5open(inter0, "r") do fi
+                    @test String(read(f["/meta/save_level"])) == "full"
+                    @test haskey(f, "/misfits")
+                    for name in ("XcorrP", "XcorrS")
+                        @test haskey(f["/misfits"], name)
+                        m = read(f["/misfits/$name"])
+                        n_ent = size(m, 1)
+                        @test size(m) == (n_ent, N_trials)
+                        @test all(0.0 .<= m .<= 2.0)
+                        cc = Float64.(read(fi["/intermediates/$name/cc_max"]))
+                        @test m ≈ 1.0 .- permutedims(cc) atol = 1e-12
+                    end
+                    for name in ("LagP", "LagS")
+                        @test haskey(f["/misfits"], name)
+                        m = read(f["/misfits/$name"])
+                        @test size(m, 2) == N_trials
+                        @test all(isfinite, m)
+                    end
+                    for name in ("Psr", "PolarityP")
+                        @test haskey(f["/misfits"], name)
+                        m = read(f["/misfits/$name"])
+                        @test size(m, 2) == N_trials
+                        @test all(m .>= 0.0)
+                    end
+                    combined = read(f["/misfits/CombinedP"])
+                    cc = Float64.(permutedims(read(fi["/intermediates/XcorrP/cc_max"])))
+                    lag = Float64.(permutedims(read(fi["/intermediates/XcorrP/best_lag"]))) .* 0.01
+                    @test combined ≈ abs.(1.0 .- cc) .+ 0.01 .* abs.(lag) atol = 1e-12
+                    @test haskey(fi, "/intermediates/XcorrP/syn_energy")
+                    @test haskey(fi, "/intermediates/XcorrS/syn_energy")
+                    @test haskey(fi, "/intermediates/XcorrP/amp_scale")
+                    @test haskey(fi, "/intermediates/XcorrP/sign_scale")
+                    @test haskey(fi, "/intermediates/XcorrS/amp_scale")
+                    @test haskey(fi, "/intermediates/XcorrS/sign_scale")
+
+                    aggregate = read(f["/aggregate/total"])
+                    @test size(aggregate) == (N_trials,)
+                    @test all(aggregate .>= 0.0)
+                    aggregate_channels = String.(read(f["/aggregate/channel/channel_id"]))
+                    aggregate_station_idx = read(f["/aggregate/channel/station_idx"])
+                    channel_phase_sum = read(f["/aggregate/channel/phase_sum"])
+                    channel_direct_sum = read(f["/aggregate/channel/direct_sum"])
+                    channel_total = read(f["/aggregate/channel/total"])
+                    expected_phase = zeros(size(channel_total))
+                    expected_direct = zeros(size(channel_total))
+                    for name in
+                        ("XcorrP", "XcorrS", "LagP", "LagS", "Psr", "PolarityP", "CombinedP")
+                        @test haskey(f, "/misfit_index/$name/channel_id")
+                        ids = String.(read(f["/misfit_index/$name/channel_id"]))
+                        values = read(f["/misfits/$name"])
+                        @test length(ids) == size(values, 1)
+                        name in ("LagP", "LagS") && (values = abs.(values))
+                        target_matrix =
+                            name in ("XcorrP", "XcorrS", "LagP", "LagS") ? expected_phase :
+                            expected_direct
+                        for (row, channel_id) in enumerate(ids)
+                            target = only(findall(==(channel_id), aggregate_channels))
+                            target_matrix[target, :] .+= values[row, :]
+                        end
+                    end
+                    @test channel_phase_sum ≈ expected_phase
+                    @test channel_direct_sum ≈ expected_direct
+                    @test channel_total ≈ expected_phase .+ expected_direct
+
+                    station_channel = read(f["/aggregate/station/channel_sum"])
+                    expected_station = zeros(size(station_channel))
+                    for row in axes(channel_total, 1)
+                        expected_station[aggregate_station_idx[row], :] .+= channel_total[row, :]
+                    end
+                    @test station_channel ≈ expected_station
+                    @test all(iszero, read(f["/aggregate/station/direct_sum"]))
+                    @test read(f["/aggregate/station/total"]) ≈ expected_station
+                    @test aggregate ≈ vec(sum(expected_station; dims = 1))
+
+                    # Verify compact & full match bit-for-bit on shared summaries.
+                    h5open(assess_compact, "r") do fc
+                        @test read(fc["/aggregate/total"]) == aggregate
+                        @test read(fc["/top_k/trial_idx"]) == read(f["/top_k/trial_idx"])
+                        @test read(fc["/top_k/total"]) == read(f["/top_k/total"])
+                        @test read(fc["/top_k/station_total"]) == read(f["/top_k/station_total"])
+                        for name in
+                            ("XcorrP", "XcorrS", "LagP", "LagS", "Psr", "PolarityP", "CombinedP")
+                            @test read(fc["/top_k/misfits/$name"]) ==
+                                  read(f["/top_k/misfits/$name"])
+                        end
+                        for key in ("XcorrP", "XcorrS")
+                            @test read(fc["/top_k/intermediates/$key/cc_max"]) ==
+                                  read(f["/top_k/intermediates/$key/cc_max"])
+                            @test read(fc["/top_k/intermediates/$key/best_lag"]) ==
+                                  read(f["/top_k/intermediates/$key/best_lag"])
+                        end
                     end
                 end
-                @test channel_phase_sum ≈ expected_phase
-                @test channel_direct_sum ≈ expected_direct
-                @test channel_total ≈ expected_phase .+ expected_direct
-
-                station_channel = read(f["/aggregate/station/channel_sum"])
-                expected_station = zeros(size(station_channel))
-                for row in axes(channel_total, 1)
-                    expected_station[aggregate_station_idx[row], :] .+= channel_total[row, :]
-                end
-                @test station_channel ≈ expected_station
-                @test all(iszero, read(f["/aggregate/station/direct_sum"]))
-                @test read(f["/aggregate/station/total"]) ≈ expected_station
-                @test aggregate ≈ vec(sum(expected_station; dims = 1))
             end
             h5open(db, "r") do f
                 @test string.(read(f["/config/misfit_modules"])) ==
@@ -158,17 +205,11 @@ end
             end
         end
 
-        @testset "strategy & trials untouched" begin
-            h5open(status0, "r") do f
-                @test read(f["/strategy/iteration"]) == 0
-                @test length(read(f["/strategy/strike_indices"])) == 72  # input's full grid, untouched by assess
-                @test length(read(f["/trials/strike_idx"])) == N_trials
-            end
-        end
-
         @testset "square-matrix intermediate transpose" begin
             n_p = h5open(f -> length(read(f["/XcorrP/channel_id"])), db, "r")
-            sq_status = joinpath(status_dir, "status_square.h5")
+            sq_plan = joinpath(status_dir, "plan_square.h5")
+            sq_inter = joinpath(status_dir, "inter_square.h5")
+            sq_assess = joinpath(status_dir, "assess_square.h5")
             sq_strat = IO.Strategy(
                 Int32.(1:n_p),
                 Int32[1],
@@ -180,37 +221,45 @@ end
                 Int32[1],
                 Int32(0),
             )
-            h5open(_ -> nothing, sq_status, "w")
-            IO.write_strategy(sq_status, sq_strat)
-            IO.write_trials(sq_status, Search.generate_trials(sq_strat))
-            @test run_forward(db, sq_status).ok
-            sq_a = run_stage_script(joinpath("scripts", "assess.jl"), [db, sq_status])
+            IO.write_plan(sq_plan, Search.plan_from_strategy(sq_strat))
+            @test run_forward(db, sq_plan, sq_inter).ok
+            sq_a = run_stage_script(
+                joinpath("scripts", "assess.jl"),
+                ["--save-level", "full", db, sq_plan, sq_inter, sq_assess],
+            )
             @test sq_a.ok
-            h5open(sq_status, "r") do f
-                cc = read(f["/intermediates/XcorrP/cc_max"])
-                @test size(cc) == (n_p, n_p)
-                @test cc != permutedims(cc)
-                @test read(f["/misfits/XcorrP"]) ≈ 1.0 .- permutedims(cc) atol = 1e-12
+            h5open(sq_inter, "r") do fi
+                h5open(sq_assess, "r") do fa
+                    cc = read(fi["/intermediates/XcorrP/cc_max"])
+                    @test size(cc) == (n_p, n_p)
+                    @test cc != permutedims(cc)
+                    @test read(fa["/misfits/XcorrP"]) ≈ 1.0 .- Float64.(permutedims(cc)) atol =
+                        1e-12
+                end
             end
         end
 
         @testset "per-station heterogeneous dt" begin
             db_dt = joinpath(dir, "database_dt.h5")
-            st_dt = joinpath(status_dir, "status_dt.h5")
+            inter_dt = joinpath(status_dir, "inter_dt.h5")
+            assess_dt = joinpath(status_dir, "assess_dt.h5")
             cp(db, db_dt; force = true)
-            cp(status0, st_dt; force = true)
+            cp(inter0, inter_dt; force = true)
             old_dt = h5open(f -> read(f["/station/dt"]), db_dt, "r")
             new_dt = Float64[0.01 + 0.01 * (i - 1) for i in eachindex(old_dt)]
             _replace_h5_dataset!(db_dt, "/station/dt", new_dt)
 
-            lag_p = h5open(f -> read(f["/intermediates/XcorrP/best_lag"]), st_dt, "r")
+            lag_p = h5open(f -> read(f["/intermediates/XcorrP/best_lag"]), inter_dt, "r")
             lag_p_mod = copy(lag_p)
-            lag_p_mod[:, end] .= Int32(3)
-            _replace_h5_dataset!(st_dt, "/intermediates/XcorrP/best_lag", lag_p_mod)
+            lag_p_mod[:, end] .= eltype(lag_p)(3)
+            _replace_h5_dataset!(inter_dt, "/intermediates/XcorrP/best_lag", lag_p_mod)
             p_sidx = h5open(f -> Int.(read(f["/XcorrP/station_idx"])), db_dt, "r")
 
-            @test run_stage_script(joinpath("scripts", "assess.jl"), [db_dt, st_dt]).ok
-            h5open(st_dt, "r") do f
+            @test run_stage_script(
+                joinpath("scripts", "assess.jl"),
+                ["--save-level", "full", db_dt, plan0, inter_dt, assess_dt],
+            ).ok
+            h5open(assess_dt, "r") do f
                 got_lag = read(f["/misfits/LagP"])
                 expected = permutedims(Float64.(lag_p_mod)) .* new_dt[p_sidx]
                 @test got_lag ≈ expected atol = 1e-12
@@ -252,26 +301,6 @@ end
             @test run_stage_script(joinpath("scripts", "input.jl"), [mb_config]).ok
             db_mb = joinpath(mb_dir, "database.h5")
             mb_status_dir = joinpath(mb_dir, "status")
-            mkpath(mb_status_dir)
-            st_mb_base = joinpath(mb_status_dir, "status_0.h5")
-            mv(joinpath(mb_dir, "status_0.h5"), st_mb_base)
-
-            mb_strat = IO.Strategy(
-                Int32[1, 2],
-                Int32[1, 2],
-                Int32[1],
-                Int32[1],
-                Int32[1],
-                Int32[2],
-                Int32[1, 2],
-                Int32[1],
-                Int32(0),
-            )
-            mb_trials = Search.generate_trials(mb_strat)
-            IO.write_trials(st_mb_base, mb_trials)
-            N_mb = length(mb_trials.strike_idx)
-            @test N_mb == 8
-            @test run_forward(db_mb, st_mb_base).ok
 
             p_obs1 = h5open(f -> read(f["/XcorrP/obs/1/obs"]), db_mb, "r")
             s_obs1 = h5open(f -> read(f["/XcorrS/obs/1/obs"]), db_mb, "r")
@@ -279,8 +308,6 @@ end
             # Band 2 has distinct amplitude scaling and shorter sample window.
             p_obs2 = p_obs1[:, 1:(end - 20)] .* 2.5
             s_obs2 = s_obs1[:, 1:(end - 10)] .* 0.5
-            _replace_h5_dataset!(db_mb, "/XcorrP/obs/2/obs", p_obs2)
-            _replace_h5_dataset!(db_mb, "/XcorrS/obs/2/obs", s_obs2)
 
             p_ids = h5open(f -> String.(read(f["/XcorrP/channel_id"])), db_mb, "r")
             s_ids = h5open(f -> String.(read(f["/XcorrS/channel_id"])), db_mb, "r")
@@ -288,14 +315,14 @@ end
             p_rows = [r for (r, id) in enumerate(p_ids) if haskey(s_row_of, id)]
             s_rows = [s_row_of[p_ids[r]] for r in p_rows]
 
-            function manual_psr_pol(fidx_vec, syn_ep, syn_es, amp_p, sgn_p)
-                n_t = length(fidx_vec)
+            function manual_psr_pol(plan_obj, syn_ep, syn_es, amp_p, sgn_p)
+                n_t = Int(Search.plan_n_trials(plan_obj))
                 p_obs_by_f = Dict(1 => p_obs1, 2 => p_obs2)
                 s_obs_by_f = Dict(1 => s_obs1, 2 => s_obs2)
                 psr = Matrix{Float64}(undef, length(p_rows), n_t)
                 pol = Matrix{Float64}(undef, size(p_obs1, 1), n_t)
                 for t in 1:n_t
-                    fi = Int(fidx_vec[t])
+                    fi = Int(Search.decode_freq_idx(plan_obj, t))
                     po = p_obs_by_f[fi]
                     so = s_obs_by_f[fi]
                     for (i, pr) in enumerate(p_rows)
@@ -334,54 +361,90 @@ end
                 return pol
             end
 
-            for (label, fidx_vec) in [
-                ("all band 2", fill(Int32(2), N_mb)),
-                ("mixed bands 1 and 2", Int32[isodd(t) ? 1 : 2 for t in 1:N_mb]),
-            ]
-                st_mb = joinpath(mb_status_dir, "status_mb_" * replace(label, " " => "_") * ".h5")
-                cp(st_mb_base, st_mb; force = true)
-                _replace_h5_dataset!(st_mb, "/trials/freq_idx", fidx_vec)
-                @test run_stage_script(joinpath("scripts", "assess.jl"), [db_mb, st_mb]).ok
-                h5open(st_mb, "r") do f
-                    syn_ep = permutedims(read(f["/intermediates/XcorrP/syn_energy"]))
-                    syn_es = permutedims(read(f["/intermediates/XcorrS/syn_energy"]))
-                    amp_p = permutedims(read(f["/intermediates/XcorrP/amp_scale"]))
-                    sgn_p = permutedims(read(f["/intermediates/XcorrP/sign_scale"]))
-                    amp_pf = permutedims(read(f["/intermediates/XcorrP_fixed/amp_scale"]))
-                    sgn_pf = permutedims(read(f["/intermediates/XcorrP_fixed/sign_scale"]))
-                    exp_psr, exp_pol = manual_psr_pol(fidx_vec, syn_ep, syn_es, amp_p, sgn_p)
-                    exp_pol_fixed = manual_fixed_pol(amp_pf, sgn_pf)
-                    @test read(f["/misfits/Psr"]) ≈ exp_psr atol = 1e-12
-                    @test read(f["/misfits/PolarityP"]) ≈ exp_pol atol = 1e-12
-                    @test read(f["/misfits/PolarityP_fixed"]) ≈ exp_pol_fixed atol = 1e-12
+            # Run forward against the valid DB first, then replace obs/2/obs to exercise assess.
+            cases = [("all band 2", Int32[2]), ("cartesian bands 1 and 2", Int32[1, 2])]
+            prepared = []
+            for (label, f_axes) in cases
+                mb_plan = Search.plan_from_strategy(
+                    IO.Strategy(
+                        Int32[1, 2],
+                        Int32[1, 2],
+                        Int32[1],
+                        Int32[1],
+                        Int32[1],
+                        Int32[2],
+                        f_axes,
+                        Int32[1],
+                        Int32(0),
+                    ),
+                )
+                tag = replace(label, " " => "_")
+                p_path = joinpath(mb_status_dir, "plan_$tag.h5")
+                i_path = joinpath(mb_status_dir, "inter_$tag.h5")
+                a_path = joinpath(mb_status_dir, "assess_$tag.h5")
+                IO.write_plan(p_path, mb_plan)
+                @test run_forward(db_mb, p_path, i_path).ok
+                push!(prepared, (mb_plan, p_path, i_path, a_path))
+            end
+
+            _replace_h5_dataset!(db_mb, "/XcorrP/obs/2/obs", p_obs2)
+            _replace_h5_dataset!(db_mb, "/XcorrS/obs/2/obs", s_obs2)
+
+            for (mb_plan, p_path, i_path, a_path) in prepared
+                # Chunk size 3 forces chunks to straddle the band-1/band-2 boundary (n_mt=4).
+                r_mb = run_stage_script(
+                    joinpath("scripts", "assess.jl"),
+                    ["--save-level", "full", db_mb, p_path, i_path, a_path];
+                    env = Dict("FM_ASSESS_CHUNK_TRIALS" => "3"),
+                )
+                @test r_mb.ok
+                h5open(i_path, "r") do fi
+                    h5open(a_path, "r") do fa
+                        syn_ep = permutedims(read(fi["/intermediates/XcorrP/syn_energy"]))
+                        syn_es = permutedims(read(fi["/intermediates/XcorrS/syn_energy"]))
+                        amp_p = permutedims(read(fi["/intermediates/XcorrP/amp_scale"]))
+                        sgn_p = permutedims(read(fi["/intermediates/XcorrP/sign_scale"]))
+                        amp_pf = permutedims(read(fi["/intermediates/XcorrP_fixed/amp_scale"]))
+                        sgn_pf = permutedims(read(fi["/intermediates/XcorrP_fixed/sign_scale"]))
+                        exp_psr, exp_pol = manual_psr_pol(mb_plan, syn_ep, syn_es, amp_p, sgn_p)
+                        exp_pol_fixed = manual_fixed_pol(amp_pf, sgn_pf)
+                        @test read(fa["/misfits/Psr"]) ≈ exp_psr atol = 1e-12
+                        @test read(fa["/misfits/PolarityP"]) ≈ exp_pol atol = 1e-12
+                        @test read(fa["/misfits/PolarityP_fixed"]) ≈ exp_pol_fixed atol = 1e-12
+                    end
                 end
             end
         end
 
         @testset "non-finite nodal resilience" begin
-            base_total = h5open(f -> read(f["/aggregate/total"]), status0, "r")
-            base_psr = h5open(f -> read(f["/misfits/Psr"]), status0, "r")
-            base_pol = h5open(f -> read(f["/misfits/PolarityP"]), status0, "r")
-            psr_ids = h5open(f -> String.(read(f["/misfit_index/Psr/channel_id"])), status0, "r")
+            base_total = h5open(f -> read(f["/aggregate/total"]), assess_full, "r")
+            base_psr = h5open(f -> read(f["/misfits/Psr"]), assess_full, "r")
+            base_pol = h5open(f -> read(f["/misfits/PolarityP"]), assess_full, "r")
+            psr_ids =
+                h5open(f -> String.(read(f["/misfit_index/Psr/channel_id"])), assess_full, "r")
             p_ids = h5open(f -> String.(read(f["/XcorrP/channel_id"])), db, "r")
             p_row_for_psr1 = only(findall(==(psr_ids[1]), p_ids))
 
-            st_nf = joinpath(status_dir, "status_nonfinite.h5")
-            cp(status0, st_nf; force = true)
+            inter_nf = joinpath(status_dir, "inter_nonfinite.h5")
+            assess_nf = joinpath(status_dir, "assess_nonfinite.h5")
+            cp(inter0, inter_nf; force = true)
 
-            ep = h5open(f -> read(f["/intermediates/XcorrP/syn_energy"]), st_nf, "r")
+            ep = h5open(f -> read(f["/intermediates/XcorrP/syn_energy"]), inter_nf, "r")
             ep_mod = copy(ep)
             ep_mod[1, p_row_for_psr1] = 0.0  # trial 1, Psr row 1 -> Psr = Inf
-            _replace_h5_dataset!(st_nf, "/intermediates/XcorrP/syn_energy", ep_mod)
+            _replace_h5_dataset!(inter_nf, "/intermediates/XcorrP/syn_energy", ep_mod)
 
-            ap = h5open(f -> read(f["/intermediates/XcorrP/amp_scale"]), st_nf, "r")
+            ap = h5open(f -> read(f["/intermediates/XcorrP/amp_scale"]), inter_nf, "r")
             ap_mod = copy(ap)
             ap_mod[2, :] .= 0.0  # trial 2, all P entries -> PolarityP = NaN (0/0)
-            _replace_h5_dataset!(st_nf, "/intermediates/XcorrP/amp_scale", ap_mod)
+            _replace_h5_dataset!(inter_nf, "/intermediates/XcorrP/amp_scale", ap_mod)
 
-            r_nf = run_stage_script(joinpath("scripts", "assess.jl"), [db, st_nf])
+            r_nf = run_stage_script(
+                joinpath("scripts", "assess.jl"),
+                ["--save-level", "full", db, plan0, inter_nf, assess_nf],
+            )
             @test r_nf.ok
-            h5open(st_nf, "r") do f
+            h5open(assess_nf, "r") do f
                 @test isinf(read(f["/misfits/Psr"])[1, 1])
                 @test all(isnan, read(f["/misfits/PolarityP"])[:, 2])
                 tot = read(f["/aggregate/total"])
@@ -392,24 +455,27 @@ end
             end
 
             # All non-finite values in an objective must still fail assess.
-            st_all_nf = joinpath(status_dir, "status_all_nonfinite.h5")
-            cp(status0, st_all_nf; force = true)
-            _replace_h5_dataset!(st_all_nf, "/intermediates/XcorrP/syn_energy", zeros(size(ep)))
-            r_all_nf = run_stage_script(joinpath("scripts", "assess.jl"), [db, st_all_nf])
+            inter_all_nf = joinpath(status_dir, "inter_all_nonfinite.h5")
+            assess_all_nf = joinpath(status_dir, "assess_all_nonfinite.h5")
+            cp(inter0, inter_all_nf; force = true)
+            _replace_h5_dataset!(inter_all_nf, "/intermediates/XcorrP/syn_energy", zeros(size(ep)))
+            r_all_nf = run_stage_script(
+                joinpath("scripts", "assess.jl"),
+                [db, plan0, inter_all_nf, assess_all_nf],
+            )
             @test !r_all_nf.ok
         end
 
         @testset "multi-chunk and multi-threaded equivalence" begin
-            st_mt = joinpath(status_dir, "status_mt.h5")
-            cp(status0, st_mt; force = true)
+            assess_mt = joinpath(status_dir, "assess_mt.h5")
             mt_cmd = addenv(
-                `$(Base.julia_cmd()) --threads=2 --project=$PROJECT_ROOT $(joinpath(PROJECT_ROOT, "scripts", "assess.jl")) $db $st_mt`,
+                `$(Base.julia_cmd()) --threads=2 --project=$PROJECT_ROOT $(joinpath(PROJECT_ROOT, "scripts", "assess.jl")) --save-level full $db $plan0 $inter0 $assess_mt`,
                 "FM_ASSESS_CHUNK_TRIALS" => "17",
             )
             r_mt = run_cmd(mt_cmd)
             @test r_mt.ok
-            h5open(status0, "r") do f_ref
-                h5open(st_mt, "r") do f_mt
+            h5open(assess_full, "r") do f_ref
+                h5open(assess_mt, "r") do f_mt
                     for name in
                         ("XcorrP", "XcorrS", "LagP", "LagS", "Psr", "PolarityP", "CombinedP")
                         @test read(f_mt["/misfits/$name"]) ≈ read(f_ref["/misfits/$name"]) atol =
@@ -421,6 +487,7 @@ end
                           read(f_ref["/aggregate/station/total"]) atol = 1e-12
                     @test read(f_mt["/aggregate/total"]) ≈ read(f_ref["/aggregate/total"]) atol =
                         1e-12
+                    @test read(f_mt["/top_k/trial_idx"]) == read(f_ref["/top_k/trial_idx"])
                 end
             end
         end
@@ -464,9 +531,9 @@ end
         @test run_stage_script(joinpath("scripts", "input.jl"), [config]).ok
         db = joinpath(dir, "database.h5")
         status_dir = joinpath(dir, "status")
-        mkpath(status_dir)
-        status0 = joinpath(status_dir, "status_0.h5")
-        mv(joinpath(dir, "status_0.h5"), status0)
+        plan0 = joinpath(status_dir, "plan_0.h5")
+        inter0 = joinpath(status_dir, "intermediates_0.h5")
+        assess0 = joinpath(status_dir, "assess_0.h5")
 
         strat = IO.Strategy(
             Int32[1, 2],
@@ -479,14 +546,16 @@ end
             Int32[1],
             Int32(0),
         )
-        IO.write_trials(status0, Search.generate_trials(strat))
-        @test run_forward(db, status0).ok
+        IO.write_plan(plan0, Search.plan_from_strategy(strat))
+        @test run_forward(db, plan0, inter0).ok
 
-        # Full assess across all 5 objectives.
-        r_full = run_stage_script(joinpath("scripts", "assess.jl"), [db, status0])
+        # Full module set in compact mode.
+        r_full = run_stage_script(joinpath("scripts", "assess.jl"), [db, plan0, inter0, assess0])
         @test r_full.ok
-        h5open(status0, "r") do f
-            @test Set(String.(keys(f["/misfits"]))) ==
+        h5open(assess0, "r") do f
+            @test Set(String.(read(f["/meta/modules"]))) ==
+                  Set(["XcorrP_lo", "XcorrP_hi", "XcorrS_lo", "XcorrS_hi", "Psr_Cross"])
+            @test Set(String.(keys(f["/top_k/misfits"]))) ==
                   Set(["XcorrP_lo", "XcorrP_hi", "XcorrS_lo", "XcorrS_hi", "Psr_Cross"])
             @test isfinite(minimum(read(f["/aggregate/total"])))
         end
@@ -503,13 +572,23 @@ end
             @test any(id -> occursin(".S@XcorrS_lo", id), pids)
         end
 
-        # Selective re-assess leaves zero stale misfits and computes cross-band Psr_Cross accurately.
+        # Selective re-assess into fresh immutable assess_0.h5.
+        rm(assess0)
         r_sel = run_stage_script(
             joinpath("scripts", "assess.jl"),
-            ["--modules", "XcorrP_hi,XcorrS_lo,Psr_Cross", db, status0],
+            [
+                "--modules",
+                "XcorrP_hi,XcorrS_lo,Psr_Cross",
+                "--save-level",
+                "full",
+                db,
+                plan0,
+                inter0,
+                assess0,
+            ],
         )
         @test r_sel.ok
-        h5open(status0, "r") do f
+        h5open(assess0, "r") do f
             @test Set(String.(keys(f["/misfits"]))) == Set(["XcorrP_hi", "XcorrS_lo", "Psr_Cross"])
             tot = read(f["/aggregate/total"])
             exp_tot =

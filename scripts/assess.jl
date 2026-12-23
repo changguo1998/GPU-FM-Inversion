@@ -1,198 +1,46 @@
 #!/usr/bin/env julia
 #
-# assess.jl - Extract/combine intermediates and write misfits.
+# assess.jl - Streaming chunked misfit evaluation, hierarchical aggregation,
+# and Top-K tiered persistence.
 #
-# Usage: julia scripts/assess.jl <database.h5> <status_N.h5>
+# Usage:
+#   julia scripts/assess.jl [--modules M1,M2,...] [--save-level compact|full]
+#                           [--top-k K] <database.h5> <plan_N.h5>
+#                           <intermediates_N.h5> <assess_N.h5>
 #
-# Level 1 (base): EXTRACTORS[(operator, output)] transforms raw intermediates
-#                 into misfit matrices.
+# Level 1 (base): EXTRACTORS[(operator, output)] or compiled DSL expressions
+#                 transform chunked intermediates into misfit matrices.
 # Level 2 (composed): COMPOSERS[operator] aggregates base misfit matrices
-#                      (topologically ordered by bases).
+#                     (topologically ordered by bases) within each chunk.
 
 using HDF5
 using StageLog
 
-using IO, Config, Aggregate, Misfit
+using IO, Config, Aggregate, Misfit, Search
 
 const _TILE_TRIALS = 64
+
+function parse_positive_int(raw::AbstractString, label::String)::Int
+    val = try
+        parse(Int, strip(raw))
+    catch
+        error("$label must be a positive integer, got '$raw'")
+    end
+    val > 0 || error("$label must be a positive integer, got '$raw'")
+    return val
+end
 
 function parse_chunk_trials()::Int
     raw = strip(get(ENV, "FM_ASSESS_CHUNK_TRIALS", ""))
     isempty(raw) && return 16_384
-    chunk = try
-        parse(Int, raw)
-    catch
-        error("FM_ASSESS_CHUNK_TRIALS must be a positive integer, got '$raw'")
-    end
-    chunk > 0 || error("FM_ASSESS_CHUNK_TRIALS must be a positive integer, got '$raw'")
-    return chunk
+    return parse_positive_int(raw, "FM_ASSESS_CHUNK_TRIALS")
 end
 
-function gather_chunk(
-    raw::AbstractMatrix,
-    rows::Vector{Int},
-    t_range::UnitRange{Int},
-)::Matrix{Float64}
-    n_rows = length(rows)
-    n_cols = length(t_range)
-    t0 = first(t_range) - 1
-    dst = Matrix{Float64}(undef, n_rows, n_cols)
-    @inbounds for j0 in 1:_TILE_TRIALS:n_cols
-        j1 = min(j0 + _TILE_TRIALS - 1, n_cols)
-        for i in 1:n_rows
-            r = rows[i]
-            for j in j0:j1
-                dst[i, j] = Float64(raw[t0 + j, r])
-            end
-        end
-    end
-    return dst
-end
-
-function gather_chunk_scaled(
-    raw::AbstractMatrix,
-    rows::Vector{Int},
-    t_range::UnitRange{Int},
-    scales::Vector{Float64},
-)::Matrix{Float64}
-    n_rows = length(rows)
-    n_cols = length(t_range)
-    t0 = first(t_range) - 1
-    dst = Matrix{Float64}(undef, n_rows, n_cols)
-    @inbounds for j0 in 1:_TILE_TRIALS:n_cols
-        j1 = min(j0 + _TILE_TRIALS - 1, n_cols)
-        for i in 1:n_rows
-            r = rows[i]
-            s = scales[i]
-            for j in j0:j1
-                dst[i, j] = Float64(raw[t0 + j, r]) * s
-            end
-        end
-    end
-    return dst
-end
-
-function gather_chunk_rms(
-    raw::AbstractMatrix,
-    rows::Vector{Int},
-    t_range::UnitRange{Int},
-    n_samples::Float64,
-)::Matrix{Float64}
-    n_rows = length(rows)
-    n_cols = length(t_range)
-    t0 = first(t_range) - 1
-    dst = Matrix{Float64}(undef, n_rows, n_cols)
-    @inbounds for j0 in 1:_TILE_TRIALS:n_cols
-        j1 = min(j0 + _TILE_TRIALS - 1, n_cols)
-        for i in 1:n_rows
-            r = rows[i]
-            for j in j0:j1
-                dst[i, j] = sqrt(Float64(raw[t0 + j, r]) / n_samples)
-            end
-        end
-    end
-    return dst
-end
-
-function gather_chunk_rms_multiband(
-    raw::AbstractMatrix,
-    rows::Vector{Int},
-    t_range::UnitRange{Int},
-    freq_idx::Vector{Int32},
-    n_samples_by_f::Vector{Float64},
-)::Matrix{Float64}
-    n_rows = length(rows)
-    n_cols = length(t_range)
-    t0 = first(t_range) - 1
-    dst = Matrix{Float64}(undef, n_rows, n_cols)
-    @inbounds for j0 in 1:_TILE_TRIALS:n_cols
-        j1 = min(j0 + _TILE_TRIALS - 1, n_cols)
-        for i in 1:n_rows
-            r = rows[i]
-            for j in j0:j1
-                t = t0 + j
-                dst[i, j] = sqrt(Float64(raw[t, r]) / n_samples_by_f[Int(freq_idx[t])])
-            end
-        end
-    end
-    return dst
-end
-
-function transpose_raw_matrix(raw::AbstractMatrix)
-    n_trials, n_entries = size(raw)
-    dst = Matrix{eltype(raw)}(undef, n_entries, n_trials)
-    n_tiles = cld(n_trials, _TILE_TRIALS)
-    Base.Threads.@threads :static for tile in 1:n_tiles
-        j0 = (tile - 1) * _TILE_TRIALS + 1
-        j1 = min(j0 + _TILE_TRIALS - 1, n_trials)
-        @inbounds for i in 1:n_entries
-            for j in j0:j1
-                dst[i, j] = raw[j, i]
-            end
-        end
-    end
-    return dst
-end
-
-function chunk_output_rows(value, chunk_len::Int, name::String)::Int
-    if value isa Number
-        return 1
-    elseif value isa AbstractVector && length(value) == chunk_len
-        return 1
-    elseif value isa AbstractMatrix && (size(value, 2) == chunk_len || size(value, 2) == 1)
-        return size(value, 1)
-    end
-    error("assess: objective $name produced invalid shape $(size(value))")
-end
-
-function write_chunk_result!(
-    result::Matrix{Float64},
-    t_range::UnitRange{Int},
-    value,
-    name::String,
-)::Int
-    chunk_len = length(t_range)
-    t0 = first(t_range) - 1
-    n_rows = size(result, 1)
-    nonfinite = 0
-    if value isa Number
-        v = Float64(value)
-        n_rows == 1 || error("assess: objective $name chunk shape mismatch")
-        if !isfinite(v)
-            nonfinite = chunk_len
-        end
-        @inbounds for j in 1:chunk_len
-            result[1, t0 + j] = v
-        end
-    elseif value isa AbstractVector && length(value) == chunk_len
-        n_rows == 1 || error("assess: objective $name chunk shape mismatch")
-        @inbounds for j in 1:chunk_len
-            v = Float64(value[j])
-            nonfinite += !isfinite(v)
-            result[1, t0 + j] = v
-        end
-    elseif value isa AbstractMatrix && size(value, 2) == chunk_len
-        size(value, 1) == n_rows || error("assess: objective $name chunk shape mismatch")
-        @inbounds for j in 1:chunk_len, i in 1:n_rows
-            v = Float64(value[i, j])
-            nonfinite += !isfinite(v)
-            result[i, t0 + j] = v
-        end
-    elseif value isa AbstractMatrix && size(value, 2) == 1
-        size(value, 1) == n_rows || error("assess: objective $name chunk shape mismatch")
-        @inbounds for i in 1:n_rows
-            v = Float64(value[i, 1])
-            if !isfinite(v)
-                nonfinite += chunk_len
-            end
-            for j in 1:chunk_len
-                result[i, t0 + j] = v
-            end
-        end
-    else
-        error("assess: objective $name produced invalid shape $(size(value))")
-    end
-    return nonfinite
+function parse_save_level(raw::AbstractString)::String
+    lvl = lowercase(strip(raw))
+    lvl in ("compact", "full") ||
+        error("assess: save level must be 'compact' or 'full', got '$raw'")
+    return lvl
 end
 
 function intermediate_key(mcfg)::String
@@ -206,6 +54,8 @@ end
 
 function parse_assess_args(args::Vector{String})
     cli_modules = nothing
+    cli_save_level = nothing
+    cli_top_k = nothing
     positional = String[]
     i = 1
     while i <= length(args)
@@ -214,6 +64,14 @@ function parse_assess_args(args::Vector{String})
             i < length(args) || error("assess: missing value for --modules")
             cli_modules = args[i + 1]
             i += 2
+        elseif flag == "--save-level"
+            i < length(args) || error("assess: missing value for --save-level")
+            cli_save_level = args[i + 1]
+            i += 2
+        elseif flag == "--top-k"
+            i < length(args) || error("assess: missing value for --top-k")
+            cli_top_k = args[i + 1]
+            i += 2
         elseif startswith(flag, "--")
             error("assess: unknown option '$flag'")
         else
@@ -221,9 +79,18 @@ function parse_assess_args(args::Vector{String})
             i += 1
         end
     end
-    length(positional) == 2 ||
-        error("Usage: julia scripts/assess.jl [--modules M1,M2,...] <database.h5> <status_N.h5>")
-    return (modules = cli_modules, db_path = positional[1], status_path = positional[2])
+    length(positional) == 4 || error(
+        "Usage: julia scripts/assess.jl [--modules M1,M2,...] [--save-level compact|full] [--top-k K] <database.h5> <plan_N.h5> <intermediates_N.h5> <assess_N.h5>",
+    )
+    return (
+        modules = cli_modules,
+        save_level = cli_save_level,
+        top_k = cli_top_k,
+        db_path = positional[1],
+        plan_path = positional[2],
+        inter_path = positional[3],
+        assess_path = positional[4],
+    )
 end
 
 function parse_module_list(raw::AbstractString, available::Vector{String})::Vector{String}
@@ -253,18 +120,430 @@ function primitive_intermediate_field(op)::String
     error("assess: unsupported primitive $(typeof(op))")
 end
 
+function gather_sub!(
+    dst::Matrix{Float64},
+    raw::AbstractMatrix,
+    rows::Vector{Int},
+    local_range::UnitRange{Int},
+)::Matrix{Float64}
+    n_rows = length(rows)
+    n_cols = length(local_range)
+    t0 = first(local_range) - 1
+    @inbounds for j0 in 1:_TILE_TRIALS:n_cols
+        j1 = min(j0 + _TILE_TRIALS - 1, n_cols)
+        for i in 1:n_rows
+            r = rows[i]
+            for j in j0:j1
+                dst[i, j] = Float64(raw[t0 + j, r])
+            end
+        end
+    end
+    return dst
+end
+
+function gather_sub(raw::AbstractMatrix, rows::Vector{Int}, local_range::UnitRange{Int})
+    dst = Matrix{Float64}(undef, length(rows), length(local_range))
+    return gather_sub!(dst, raw, rows, local_range)
+end
+
+function gather_sub_scaled(
+    raw::AbstractMatrix,
+    rows::Vector{Int},
+    local_range::UnitRange{Int},
+    scales::Vector{Float64},
+)::Matrix{Float64}
+    n_rows = length(rows)
+    n_cols = length(local_range)
+    t0 = first(local_range) - 1
+    dst = Matrix{Float64}(undef, n_rows, n_cols)
+    @inbounds for j0 in 1:_TILE_TRIALS:n_cols
+        j1 = min(j0 + _TILE_TRIALS - 1, n_cols)
+        for i in 1:n_rows
+            r = rows[i]
+            s = scales[i]
+            for j in j0:j1
+                dst[i, j] = Float64(raw[t0 + j, r]) * s
+            end
+        end
+    end
+    return dst
+end
+
+function gather_sub_rms(
+    raw::AbstractMatrix,
+    rows::Vector{Int},
+    local_range::UnitRange{Int},
+    n_samples::Float64,
+)::Matrix{Float64}
+    n_rows = length(rows)
+    n_cols = length(local_range)
+    t0 = first(local_range) - 1
+    dst = Matrix{Float64}(undef, n_rows, n_cols)
+    @inbounds for j0 in 1:_TILE_TRIALS:n_cols
+        j1 = min(j0 + _TILE_TRIALS - 1, n_cols)
+        for i in 1:n_rows
+            r = rows[i]
+            for j in j0:j1
+                dst[i, j] = sqrt(Float64(raw[t0 + j, r]) / n_samples)
+            end
+        end
+    end
+    return dst
+end
+
+function gather_sub_rms_multiband(
+    raw::AbstractMatrix,
+    rows::Vector{Int},
+    local_range::UnitRange{Int},
+    chunk_freq_idx::Vector{Int32},
+    n_samples_by_f::Vector{Float64},
+)::Matrix{Float64}
+    n_rows = length(rows)
+    n_cols = length(local_range)
+    t0 = first(local_range) - 1
+    dst = Matrix{Float64}(undef, n_rows, n_cols)
+    @inbounds for j0 in 1:_TILE_TRIALS:n_cols
+        j1 = min(j0 + _TILE_TRIALS - 1, n_cols)
+        for i in 1:n_rows
+            r = rows[i]
+            for j in j0:j1
+                lt = t0 + j
+                dst[i, j] = sqrt(Float64(raw[lt, r]) / n_samples_by_f[Int(chunk_freq_idx[lt])])
+            end
+        end
+    end
+    return dst
+end
+
+function transpose_raw_matrix(raw::AbstractMatrix)
+    n_trials, n_entries = size(raw)
+    dst = Matrix{eltype(raw)}(undef, n_entries, n_trials)
+    n_tiles = cld(n_trials, _TILE_TRIALS)
+    Base.Threads.@threads :static for tile in 1:n_tiles
+        j0 = (tile - 1) * _TILE_TRIALS + 1
+        j1 = min(j0 + _TILE_TRIALS - 1, n_trials)
+        @inbounds for i in 1:n_entries
+            for j in j0:j1
+                dst[i, j] = raw[j, i]
+            end
+        end
+    end
+    return dst
+end
+
+function chunk_output_rows(value, sub_len::Int, name::String)::Int
+    if value isa Number
+        return 1
+    elseif value isa AbstractVector && length(value) == sub_len
+        return 1
+    elseif value isa AbstractMatrix && (size(value, 2) == sub_len || size(value, 2) == 1)
+        return size(value, 1)
+    end
+    error("assess: objective $name produced invalid shape $(size(value))")
+end
+
+function write_sub_result!(
+    result::Matrix{Float64},
+    local_range::UnitRange{Int},
+    value,
+    name::String,
+)::Int
+    sub_len = length(local_range)
+    t0 = first(local_range) - 1
+    n_rows = size(result, 1)
+    nonfinite = 0
+    if value isa Number
+        v = Float64(value)
+        n_rows == 1 || error("assess: objective $name chunk shape mismatch")
+        if !isfinite(v)
+            nonfinite = sub_len
+        end
+        @inbounds for j in 1:sub_len
+            result[1, t0 + j] = v
+        end
+    elseif value isa AbstractVector && length(value) == sub_len
+        n_rows == 1 || error("assess: objective $name chunk shape mismatch")
+        @inbounds for j in 1:sub_len
+            v = Float64(value[j])
+            nonfinite += !isfinite(v)
+            result[1, t0 + j] = v
+        end
+    elseif value isa AbstractMatrix && size(value, 2) == sub_len
+        size(value, 1) == n_rows || error("assess: objective $name chunk shape mismatch")
+        @inbounds for j in 1:sub_len, i in 1:n_rows
+            v = Float64(value[i, j])
+            nonfinite += !isfinite(v)
+            result[i, t0 + j] = v
+        end
+    elseif value isa AbstractMatrix && size(value, 2) == 1
+        size(value, 1) == n_rows || error("assess: objective $name chunk shape mismatch")
+        @inbounds for i in 1:n_rows
+            v = Float64(value[i, 1])
+            if !isfinite(v)
+                nonfinite += sub_len
+            end
+            for j in 1:sub_len
+                result[i, t0 + j] = v
+            end
+        end
+    else
+        error("assess: objective $name produced invalid shape $(size(value))")
+    end
+    return nonfinite
+end
+
+# Strict total order matching argmin while breaking ties deterministically by trial_idx.
+@inline function _is_better(va::Float64, ia::Int64, vb::Float64, ib::Int64)::Bool
+    na = isnan(va)
+    nb = isnan(vb)
+    na != nb && return !na
+    va != vb && return va < vb
+    return ia < ib
+end
+
+mutable struct TopKTracker
+    capacity::Int
+    count::Int
+    worst_pos::Int
+    worst_val::Float64
+    worst_idx::Int64
+    trial_idx::Vector{Int64}
+    total::Vector{Float64}
+    station_total::Matrix{Float64}
+    misfits::Dict{String, Matrix{Float64}}
+    intermediates::Dict{String, Tuple{Matrix{Float32}, Matrix{Int32}}}
+end
+
+function TopKTracker(
+    capacity::Int,
+    n_stations::Int,
+    eval_names::Vector{String},
+    misfit_rows::Dict{String, Int},
+    active_xcorr_keys::Vector{String},
+    group_n_phases::Dict{String, Int},
+)
+    misfits = Dict{String, Matrix{Float64}}(
+        m => Matrix{Float64}(undef, misfit_rows[m], capacity) for m in eval_names
+    )
+    intermediates = Dict{String, Tuple{Matrix{Float32}, Matrix{Int32}}}(
+        k => (
+            Matrix{Float32}(undef, group_n_phases[k], capacity),
+            Matrix{Int32}(undef, group_n_phases[k], capacity),
+        ) for k in active_xcorr_keys
+    )
+    return TopKTracker(
+        capacity,
+        0,
+        1,
+        NaN,
+        typemax(Int64),
+        Vector{Int64}(undef, capacity),
+        Vector{Float64}(undef, capacity),
+        Matrix{Float64}(undef, n_stations, capacity),
+        misfits,
+        intermediates,
+    )
+end
+
+function _refresh_worst!(tk::TopKTracker)
+    wp = 1
+    wv = tk.total[1]
+    wi = tk.trial_idx[1]
+    @inbounds for p in 2:(tk.count)
+        vp = tk.total[p]
+        ip = tk.trial_idx[p]
+        if _is_better(wv, wi, vp, ip)
+            wp = p
+            wv = vp
+            wi = ip
+        end
+    end
+    tk.worst_pos = wp
+    tk.worst_val = wv
+    tk.worst_idx = wi
+    return nothing
+end
+
+function _store_slot!(
+    tk::TopKTracker,
+    pos::Int,
+    global_idx::Int64,
+    val::Float64,
+    local_j::Int,
+    station_total::Matrix{Float64},
+    chunk_misfits::Dict{String, Matrix{Float64}},
+    chunk_raw::Dict{Tuple{String, String}, AbstractMatrix},
+)
+    tk.trial_idx[pos] = global_idx
+    tk.total[pos] = val
+    @inbounds for s in axes(station_total, 1)
+        tk.station_total[s, pos] = station_total[s, local_j]
+    end
+    for (m, dst) in tk.misfits
+        src = chunk_misfits[m]
+        @inbounds for r in axes(dst, 1)
+            dst[r, pos] = src[r, local_j]
+        end
+    end
+    for (key, (cc_dst, lag_dst)) in tk.intermediates
+        cc_src = chunk_raw[(key, "cc_max")]
+        lag_src = chunk_raw[(key, "best_lag")]
+        @inbounds for p in axes(cc_dst, 1)
+            cc_dst[p, pos] = Float32(cc_src[local_j, p])
+            lag_dst[p, pos] = Int32(lag_src[local_j, p])
+        end
+    end
+    return nothing
+end
+
+function update_topk!(
+    tk::TopKTracker,
+    global_t0::Int,
+    chunk_len::Int,
+    hbuf::Aggregate.HierarchicalBuffers,
+    chunk_misfits::Dict{String, Matrix{Float64}},
+    chunk_raw::Dict{Tuple{String, String}, AbstractMatrix},
+)
+    k_cap = tk.capacity
+    k_cap == 0 && return nothing
+    totals = hbuf.total
+    st_tot = hbuf.station_total
+    @inbounds for j in 1:chunk_len
+        v = totals[j]
+        tid = Int64(global_t0 + j - 1)
+        if tk.count < k_cap
+            tk.count += 1
+            pos = tk.count
+            _store_slot!(tk, pos, tid, v, j, st_tot, chunk_misfits, chunk_raw)
+            if pos == 1 || _is_better(tk.worst_val, tk.worst_idx, v, tid)
+                tk.worst_pos = pos
+                tk.worst_val = v
+                tk.worst_idx = tid
+            end
+        elseif _is_better(v, tid, tk.worst_val, tk.worst_idx)
+            pos = tk.worst_pos
+            _store_slot!(tk, pos, tid, v, j, st_tot, chunk_misfits, chunk_raw)
+            _refresh_worst!(tk)
+        end
+    end
+    return nothing
+end
+
+function finalize_topk!(tk::TopKTracker)
+    n = tk.count
+    perm = collect(1:n)
+    sort!(
+        perm;
+        lt = (a, b) -> _is_better(tk.total[a], tk.trial_idx[a], tk.total[b], tk.trial_idx[b]),
+    )
+    tk.trial_idx = tk.trial_idx[perm]
+    tk.total = tk.total[perm]
+    tk.station_total = tk.station_total[:, perm]
+    for m in keys(tk.misfits)
+        tk.misfits[m] = tk.misfits[m][:, perm]
+    end
+    for key in keys(tk.intermediates)
+        cc_dst, lag_dst = tk.intermediates[key]
+        tk.intermediates[key] = (cc_dst[:, perm], lag_dst[:, perm])
+    end
+    return tk
+end
+
+struct Level1Spec
+    name::String
+    key::String
+    op::Symbol
+    out::Symbol
+    fields::Vector{String}
+    dt_vec::Vector{Float64}
+end
+
+mutable struct DslSpec
+    name::String
+    expr::Any
+    bases::Vector{String}
+    base_keys::Dict{String, String}
+    base_rows::Dict{String, Vector{Int}}
+    base_band_counts::Dict{String, Int}
+    target_ids::Vector{String}
+    station_idx::Vector{Int32}
+    call_base::Dict{UInt, String}
+    dt_cache::Dict{String, Vector{Float64}}
+    obs_prim_cache::Dict{Tuple{String, DataType}, Dict{Int, Vector{Float64}}}
+    n_samples_cache::Dict{String, Vector{Float64}}
+    nonfinite_count::Int
+    total_count::Int
+end
+
+struct Level2Spec
+    name::String
+    op::Symbol
+    out::Symbol
+    bases::Vector{String}
+end
+
+function collect_base_xcorr_keys(
+    cfg,
+    start_names::AbstractVector{String},
+    valid_keys::Set{String},
+)::Vector{String}
+    visited = Set{String}()
+    found = Set{String}()
+    stack = copy(String.(start_names))
+    while !isempty(stack)
+        m_name = pop!(stack)
+        m_name in visited && continue
+        push!(visited, m_name)
+        mcfg = get(cfg, m_name, nothing)
+        mcfg isa AbstractDict || continue
+        if Int8(get(mcfg, "is_composed", 0)) == 0
+            if String(get(mcfg, "operator", "")) == "Xcorr" && haskey(mcfg, "phase")
+                key = intermediate_key(mcfg)
+                key in valid_keys && push!(found, key)
+            end
+        else
+            for b in String.(get(mcfg, "bases", String[]))
+                push!(stack, b)
+            end
+        end
+    end
+    return sort!(collect(found))
+end
+
+# ── Main Top-Level Execution ──
 t_start = time_ns()
 cli = parse_assess_args(ARGS)
 db_path = cli.db_path
-status_path = cli.status_path
+plan_path = cli.plan_path
+inter_path = cli.inter_path
+assess_path = cli.assess_path
 
-if haskey(ENV, "DATA_DIR")
-    StageLog.setup_logger!("assess", joinpath(ENV["DATA_DIR"], "assess.log"))
+run_dir = strip(get(ENV, "RUN_DIR", ""))
+isempty(run_dir) && (run_dir = strip(get(ENV, "DATA_DIR", "")))
+if !isempty(run_dir)
+    mkpath(run_dir)
+    StageLog.setup_logger!("assess", joinpath(run_dir, "assess.log"))
 end
 
 chunk_trials = parse_chunk_trials()
+env_save_level = strip(get(ENV, "FM_ASSESS_SAVE_LEVEL", ""))
+save_level = if cli.save_level !== nothing
+    parse_save_level(cli.save_level)
+elseif !isempty(env_save_level)
+    parse_save_level(env_save_level)
+else
+    "compact"
+end
+env_top_k = strip(get(ENV, "FM_ASSESS_TOP_K", ""))
+top_k_req = if cli.top_k !== nothing
+    parse_positive_int(cli.top_k, "--top-k")
+elseif !isempty(env_top_k)
+    parse_positive_int(env_top_k, "FM_ASSESS_TOP_K")
+else
+    100
+end
 
-# === 1. Read /config metadata ===
+# === 1. Read /config, /station, and virtual /plan ===
 cfg = IO.read_config(db_path)
 all_modules = String.(cfg["misfit_modules"])
 env_modules = strip(get(ENV, "FM_ASSESS_MODULES", ""))
@@ -276,101 +555,94 @@ else
     all_modules
 end
 
-# === 2. Read alignment context ===
 stations = IO.read_stations(db_path)
 N_stations = length(stations)
-trials = IO.read_trials(status_path)
-trial_freq_idx = Int32.(trials.freq_idx)
-N_trials = length(trials.strike_idx)
-N_trials > 0 || error("assess: status has no trials")
-unique_freqs = sort!(unique(Int.(trial_freq_idx)))
-all(>=(1), unique_freqs) || error("assess: trial freq_idx must be >= 1")
+plan = IO.read_plan(plan_path)
+N_trials = Int(Search.plan_n_trials(plan))
+iteration = plan.iteration
+N_trials > 0 || error("assess: plan has no trials")
+unique_freqs = sort!(unique(Int.(plan.freq_indices)))
+all(>=(1), unique_freqs) || error("assess: plan freq_indices must be >= 1")
 max_freq_idx = maximum(unique_freqs)
-chunk_ranges = [t:min(t + chunk_trials - 1, N_trials) for t in 1:chunk_trials:N_trials]
-
-module_station_idx = Dict{String, Vector{Int32}}()
-intermediate_store = Dict{Tuple{String, String}, AbstractMatrix}()
-obs_store = Dict{Tuple{String, Int}, Matrix{Float64}}()
-misfits = Dict{String, Matrix{Float64}}()
-misfit_channel_id = Dict{String, Vector{String}}()
-misfit_station_idx = Dict{String, Vector{Int32}}()
-level2 = String[]
+single_band = length(unique_freqs) == 1
+single_fidx = single_band ? only(unique_freqs) : 0
 dsl_names = haskey(cfg, "objectives") ? Set(String.(keys(cfg["objectives"]))) : Set{String}()
 
-function read_intermediate_field(
-    h5::HDF5.File,
-    key::String,
-    field::String,
-    expected_entries = nothing,
-)::AbstractMatrix
-    cached = get(intermediate_store, (key, field), nothing)
-    if cached === nothing
-        path = "/intermediates/$key/$field"
-        haskey(h5, path) || error("assess: missing intermediate dataset $path")
-        a = read(h5[path])
-        a isa AbstractMatrix || error("assess: $path is not a 2D matrix")
-        size(a, 1) == N_trials ||
-            error("assess: $path row count $(size(a, 1)) != N_trials ($N_trials)")
-        cached = a
-        intermediate_store[(key, field)] = cached
-    end
-    if expected_entries !== nothing
-        size(cached, 2) == expected_entries || error(
-            "assess: /intermediates/$key/$field entry count $(size(cached, 2)) != expected ($expected_entries)",
-        )
-    end
-    return cached
-end
+# === 2. Pre-pass: load deduplicated DB metadata, obs primitives, and validate intermediates ===
+group_channel_id = Dict{String, Vector{String}}()
+group_station_idx = Dict{String, Vector{Int32}}()
+group_n_phases = Dict{String, Int}()
+obs_store = Dict{Tuple{String, Int}, Matrix{Float64}}()
+required_fields = Set{Tuple{String, String}}()
+level1_specs = Level1Spec[]
+dsl_specs = DslSpec[]
+level2_pending = String[]
+misfit_channel_id = Dict{String, Vector{String}}()
+misfit_station_idx = Dict{String, Vector{Int32}}()
+misfit_levels = Dict{String, Symbol}()
 
-function read_obs(h5::HDF5.File, base::String, fidx::Int, expected_entries::Int)::Matrix{Float64}
-    mat = get!(obs_store, (base, fidx)) do
-        Float64.(read(h5["/$base/obs/$fidx/obs"]))
-    end
-    size(mat, 1) == expected_entries || error(
-        "assess: /$base/obs/$fidx/obs entry count $(size(mat, 1)) != expected ($expected_entries)",
-    )
-    return mat
-end
-
-function entry_dt_vector(base::String, rows::AbstractVector{<:Integer})::Vector{Float64}
-    haskey(module_station_idx, base) || error("assess: missing station_idx for module $base")
-    sidxs = module_station_idx[base]
+function entry_dt_vector(key::String, rows::AbstractVector{<:Integer})::Vector{Float64}
+    haskey(group_station_idx, key) || error("assess: missing station_idx for group $key")
+    sidxs = group_station_idx[key]
     dts = Vector{Float64}(undef, length(rows))
     for (i, r) in enumerate(rows)
         sidx = Int(sidxs[r])
         1 <= sidx <= N_stations ||
-            error("assess: module $base row $r station_idx $sidx out of range 1:$N_stations")
+            error("assess: group $key row $r station_idx $sidx out of range 1:$N_stations")
         dts[i] = stations[sidx].dt
     end
     return dts
 end
 
-function evaluate_dsl_objective(
+function read_obs_group(
+    h5::HDF5.File,
+    key::String,
+    fidx::Int,
+    expected_entries::Int,
+)::Matrix{Float64}
+    mat = get!(obs_store, (key, fidx)) do
+        path = "/$key/obs/$fidx/obs"
+        haskey(h5, path) || error("assess: missing observation dataset $path")
+        Float64.(read(h5[path]))
+    end
+    size(mat, 1) == expected_entries || error(
+        "assess: /$key/obs/$fidx/obs entry count $(size(mat, 1)) != expected ($expected_entries)",
+    )
+    return mat
+end
+
+function build_dsl_spec(
     name::String,
     db_h5::HDF5.File,
-    status_r::HDF5.File,
+    inter_h5::HDF5.File,
     paraspace_freq::Vector{Float64},
-)
+)::DslSpec
     mcfg = cfg[name]
     expr = Misfit.decode_expression(cfg["objectives"][name])
     bases = Int8(mcfg["is_composed"]) == 1 ? String.(mcfg["bases"]) : [name]
     isempty(bases) && error("assess: objective $name has no waveform bases")
 
-    base_ids = Dict(base => String.(read(db_h5["/$base/channel_id"])) for base in bases)
-    target_ids = copy(base_ids[first(bases)])
+    base_keys = Dict{String, String}(base => intermediate_key(cfg[base]) for base in bases)
+    for (base, key) in base_keys
+        haskey(group_channel_id, key) ||
+            error("assess: objective $name missing deduplicated DB group /$key")
+    end
+
+    first_key = base_keys[first(bases)]
+    target_ids = copy(group_channel_id[first_key])
     for base in Iterators.drop(bases, 1)
-        available = Set(base_ids[base])
+        available = Set(group_channel_id[base_keys[base]])
         filter!(id -> id in available, target_ids)
     end
     isempty(target_ids) && error("assess: objective $name bases have no common channel_id")
-    base_rows = Dict(
-        base => begin
-            row_of = Dict(id => row for (row, id) in enumerate(base_ids[base]))
-            [row_of[id] for id in target_ids]
-        end for base in bases
-    )
-    base_keys = Dict(base => intermediate_key(cfg[base]) for base in bases)
+
+    base_rows = Dict(base => begin
+        ids = group_channel_id[base_keys[base]]
+        row_of = Dict(id => row for (row, id) in enumerate(ids))
+        [row_of[id] for id in target_ids]
+    end for base in bases)
     base_band_counts = Dict(base => length(cfg[base]["band_low"]) for base in bases)
+
     function local_band_idx(base::String, fidx::Int)::Int
         n = base_band_counts[base]
         n == 1 && return 1
@@ -386,7 +658,7 @@ function evaluate_dsl_objective(
         ]
     end
 
-    function waveform_base(node, call_op = nothing, call_kwargs = nothing)::String
+    function resolve_waveform_base(node, call_op = nothing, call_kwargs = nothing)::String
         target_channel = something(node.channel, "")
         target_bands = Misfit.waveform_bands(node)
         target_trim = [Float64(node.window[1]), Float64(node.window[2])]
@@ -408,10 +680,8 @@ function evaluate_dsl_objective(
             !isempty(cc_matches) && (candidates = cc_matches)
         end
         if length(candidates) > 1
-            # Multiple bases may share identical waveform config (e.g. XcorrP + LagP);
-            # pick the first matching base since they share the same intermediate group.
-            first_key = base_keys[first(candidates)]
-            all(b -> base_keys[b] == first_key, candidates) && return first(candidates)
+            fk = base_keys[first(candidates)]
+            all(b -> base_keys[b] == fk, candidates) && return first(candidates)
         end
         length(candidates) == 1 || error(
             "assess: objective $name cannot uniquely resolve $(node.phase) waveform base (matched $candidates)",
@@ -419,31 +689,33 @@ function evaluate_dsl_objective(
         return only(candidates)
     end
 
-    raw_cache = Dict{Tuple{String, String}, AbstractMatrix}()
+    call_base = Dict{UInt, String}()
     dt_cache = Dict{String, Vector{Float64}}()
     obs_prim_cache = Dict{Tuple{String, DataType}, Dict{Int, Vector{Float64}}}()
     n_samples_cache = Dict{String, Vector{Float64}}()
 
-    # Main-thread pre-pass: load only required HDF5 datasets and precompute observed primitives.
-    function preload_primitives!(node)
+    function preload!(node)
         node isa Misfit.CallNode || return nothing
         op = node.op
         if op isa Union{Misfit.MaxCCOp, Misfit.LagCCOp}
             wf = node.args[1]
-            base = waveform_base(wf, op, node.kwargs)
+            base = resolve_waveform_base(wf, op, node.kwargs)
+            key = base_keys[base]
             field = primitive_intermediate_field(op)
-            raw_cache[(base, field)] =
-                read_intermediate_field(status_r, base_keys[base], field, length(base_ids[base]))
+            push!(required_fields, (key, field))
+            call_base[objectid(node)] = base
             if op isa Misfit.LagCCOp && !haskey(dt_cache, base)
-                dt_cache[base] = entry_dt_vector(base, base_rows[base])
+                dt_cache[base] = entry_dt_vector(key, base_rows[base])
             end
             return nothing
         elseif op isa Union{Misfit.AmpScaleOp, Misfit.SignScaleOp} || (
             op isa Union{Misfit.EnergyOp, Misfit.RMSOp} && only(node.args) isa Misfit.WaveformNode
         )
             wf = only(node.args)
-            base = waveform_base(wf, op, node.kwargs)
+            base = resolve_waveform_base(wf, op, node.kwargs)
+            key = base_keys[base]
             rows = base_rows[base]
+            call_base[objectid(node)] = base
             if wf.role == :observed
                 cache_key = (base, typeof(op))
                 if !haskey(obs_prim_cache, cache_key)
@@ -451,7 +723,7 @@ function evaluate_dsl_objective(
                     for fidx in unique_freqs
                         lf = local_band_idx(base, fidx)
                         haskey(per_freq, lf) && continue
-                        obs = view(read_obs(db_h5, base, lf, length(base_ids[base])), rows, :)
+                        obs = view(read_obs_group(db_h5, key, lf, group_n_phases[key]), rows, :)
                         if op isa Misfit.EnergyOp
                             per_freq[lf] = Float64.(vec(sum(abs2, obs; dims = 2)))
                         elseif op isa Misfit.RMSOp
@@ -471,18 +743,13 @@ function evaluate_dsl_objective(
                 end
             else
                 field = primitive_intermediate_field(op)
-                raw_cache[(base, field)] = read_intermediate_field(
-                    status_r,
-                    base_keys[base],
-                    field,
-                    length(base_ids[base]),
-                )
+                push!(required_fields, (key, field))
                 if op isa Misfit.RMSOp && !haskey(n_samples_cache, base)
                     ns = Vector{Float64}(undef, max_freq_idx)
                     for fidx in unique_freqs
                         lf = local_band_idx(base, fidx)
                         ns[fidx] =
-                            Float64(size(read_obs(db_h5, base, lf, length(base_ids[base])), 2))
+                            Float64(size(read_obs_group(db_h5, key, lf, group_n_phases[key]), 2))
                     end
                     n_samples_cache[base] = ns
                 end
@@ -490,265 +757,523 @@ function evaluate_dsl_objective(
             return nothing
         end
         for arg in node.args
-            preload_primitives!(arg)
+            preload!(arg)
         end
         return nothing
     end
 
-    preload_primitives!(expr)
-    single_band = length(unique_freqs) == 1
-    single_fidx = single_band ? only(unique_freqs) : 0
-
-    function resolve_chunk(call, t_range::UnitRange{Int})
-        op = call.op
-        node = op isa Union{Misfit.MaxCCOp, Misfit.LagCCOp} ? call.args[1] : only(call.args)
-        base = waveform_base(node, op, call.kwargs)
-        rows = base_rows[base]
-        if op isa Misfit.MaxCCOp
-            return gather_chunk(raw_cache[(base, "cc_max")], rows, t_range)
-        elseif op isa Misfit.LagCCOp
-            return gather_chunk_scaled(raw_cache[(base, "best_lag")], rows, t_range, dt_cache[base])
-        end
-        base_is_single = base_band_counts[base] == 1 || single_band
-        if node.role == :observed
-            per_freq = obs_prim_cache[(base, typeof(op))]
-            if base_is_single
-                lf = base_band_counts[base] == 1 ? 1 : single_fidx
-                return reshape(per_freq[lf], :, 1)
-            end
-            n_rows = length(rows)
-            n_cols = length(t_range)
-            t0 = first(t_range) - 1
-            out = Matrix{Float64}(undef, n_rows, n_cols)
-            @inbounds for j in 1:n_cols
-                col = per_freq[local_band_idx(base, Int(trial_freq_idx[t0 + j]))]
-                for i in 1:n_rows
-                    out[i, j] = col[i]
-                end
-            end
-            return out
-        else
-            if op isa Misfit.EnergyOp
-                return gather_chunk(raw_cache[(base, "syn_energy")], rows, t_range)
-            elseif op isa Misfit.RMSOp
-                ns = n_samples_cache[base]
-                if base_is_single
-                    f_ref = base_band_counts[base] == 1 ? first(unique_freqs) : single_fidx
-                    return gather_chunk_rms(
-                        raw_cache[(base, "syn_energy")],
-                        rows,
-                        t_range,
-                        ns[f_ref],
-                    )
-                end
-                return gather_chunk_rms_multiband(
-                    raw_cache[(base, "syn_energy")],
-                    rows,
-                    t_range,
-                    trial_freq_idx,
-                    ns,
-                )
-            elseif op isa Misfit.AmpScaleOp
-                return gather_chunk(raw_cache[(base, "amp_scale")], rows, t_range)
-            elseif op isa Misfit.SignScaleOp
-                return gather_chunk(raw_cache[(base, "sign_scale")], rows, t_range)
-            end
-        end
-        error("assess: objective $name has unsupported primitive $(typeof(op))")
-    end
-
-    # Evaluate chunk 1 on main thread to size output, then parallelize remaining chunks.
-    r1 = chunk_ranges[1]
-    v1 = Misfit.evaluate_pipeline(expr, call -> resolve_chunk(call, r1))
-    n_out_rows = chunk_output_rows(v1, length(r1), name)
-    result = Matrix{Float64}(undef, n_out_rows, N_trials)
-    chunk_nonfinite = zeros(Int, length(chunk_ranges))
-    chunk_nonfinite[1] = write_chunk_result!(result, r1, v1, name)
-    if length(chunk_ranges) > 1
-        Base.Threads.@threads :static for ci in 2:length(chunk_ranges)
-            rc = chunk_ranges[ci]
-            vc = Misfit.evaluate_pipeline(expr, call -> resolve_chunk(call, rc))
-            chunk_nonfinite[ci] = write_chunk_result!(result, rc, vc, name)
-        end
-    end
-
-    n_nonfinite = sum(chunk_nonfinite)
-    if n_nonfinite > 0
-        n_nonfinite == length(result) &&
-            error("assess: objective $name produced only non-finite values")
-        @warn "assess: objective $name produced $n_nonfinite non-finite values (skipped in hierarchical sum)"
-    end
-    station_idx = Int32.(module_station_idx[first(bases)][base_rows[first(bases)]])
-    return (values = result, channel_id = target_ids, station_idx = station_idx)
+    preload!(expr)
+    st_idx = Int32.(group_station_idx[first_key][base_rows[first(bases)]])
+    return DslSpec(
+        name,
+        expr,
+        bases,
+        base_keys,
+        base_rows,
+        base_band_counts,
+        target_ids,
+        st_idx,
+        call_base,
+        dt_cache,
+        obs_prim_cache,
+        n_samples_cache,
+        0,
+        0,
+    )
 end
 
-t_eval_start = time_ns()
+function resolve_dsl_call(
+    spec::DslSpec,
+    call,
+    local_range::UnitRange{Int},
+    chunk_raw::Dict{Tuple{String, String}, AbstractMatrix},
+    chunk_freq_idx::Vector{Int32},
+)
+    op = call.op
+    node = op isa Union{Misfit.MaxCCOp, Misfit.LagCCOp} ? call.args[1] : only(call.args)
+    base = spec.call_base[objectid(call)]
+    key = spec.base_keys[base]
+    rows = spec.base_rows[base]
+    if op isa Misfit.MaxCCOp
+        return gather_sub(chunk_raw[(key, "cc_max")], rows, local_range)
+    elseif op isa Misfit.LagCCOp
+        return gather_sub_scaled(
+            chunk_raw[(key, "best_lag")],
+            rows,
+            local_range,
+            spec.dt_cache[base],
+        )
+    end
+    n_bands = spec.base_band_counts[base]
+    base_is_single = n_bands == 1 || single_band
+    if node.role == :observed
+        per_freq = spec.obs_prim_cache[(base, typeof(op))]
+        if base_is_single
+            lf = n_bands == 1 ? 1 : single_fidx
+            return reshape(per_freq[lf], :, 1)
+        end
+        n_rows = length(rows)
+        n_cols = length(local_range)
+        t0 = first(local_range) - 1
+        out = Matrix{Float64}(undef, n_rows, n_cols)
+        @inbounds for j in 1:n_cols
+            fi = Int(chunk_freq_idx[t0 + j])
+            lf = n_bands == 1 ? 1 : fi
+            col = per_freq[lf]
+            for i in 1:n_rows
+                out[i, j] = col[i]
+            end
+        end
+        return out
+    else
+        if op isa Misfit.EnergyOp
+            return gather_sub(chunk_raw[(key, "syn_energy")], rows, local_range)
+        elseif op isa Misfit.RMSOp
+            ns = spec.n_samples_cache[base]
+            if base_is_single
+                f_ref = n_bands == 1 ? first(unique_freqs) : single_fidx
+                return gather_sub_rms(chunk_raw[(key, "syn_energy")], rows, local_range, ns[f_ref])
+            end
+            return gather_sub_rms_multiband(
+                chunk_raw[(key, "syn_energy")],
+                rows,
+                local_range,
+                chunk_freq_idx,
+                ns,
+            )
+        elseif op isa Misfit.AmpScaleOp
+            return gather_sub(chunk_raw[(key, "amp_scale")], rows, local_range)
+        elseif op isa Misfit.SignScaleOp
+            return gather_sub(chunk_raw[(key, "sign_scale")], rows, local_range)
+        end
+    end
+    error("assess: objective $(spec.name) has unsupported primitive $(typeof(op))")
+end
+
+const _t_eval_ms = Ref(0.0)
+const _t_agg_ms = Ref(0.0)
+const _t_write_ms = Ref(0.0)
+const _out_h5 = Ref{Union{Nothing, HDF5.File}}(nothing)
+const _local_tmp_path = Ref("")
+const _summary_eval_names = Ref(String[])
+const _summary_rows = Ref(Dict{String, Int}())
+const _summary_topk = Ref(0)
+const _summary_chunk = Ref(0)
+
 db_h5 = h5open(db_path, "r")
-status_r = h5open(status_path, "r")
+inter_h5 = h5open(inter_path, "r")
 try
-    paraspace_freq = Float64.(read(db_h5["/paraspace/frequency"]))
-    for m_name in all_modules
-        grp = "/" * m_name * "/station_idx"
-        haskey(db_h5, grp) && (module_station_idx[m_name] = Int32.(read(db_h5[grp])))
+    eval_names = String[]
+    active_xcorr_keys = String[]
+    level2_order = Level2Spec[]
+    total = Vector{Float64}(undef, N_trials)
+    full_misfit_dsets = Dict{String, HDF5.Dataset}()
+    full_ch_dsets = Dict{String, HDF5.Dataset}()
+    full_st_dsets = Dict{String, HDF5.Dataset}()
+    topk_ref = Ref{Union{Nothing, TopKTracker}}(nothing)
+    chunk_rows_ref = Ref(Dict{String, Int}())
+
+    if haskey(inter_h5, "/meta/N_trials")
+        inter_n = Int64(read(inter_h5["/meta/N_trials"]))
+        inter_n == Int64(N_trials) ||
+            error("assess: intermediates /meta/N_trials ($inter_n) != plan N_trials ($N_trials)")
     end
 
-    # === 3. Level 1: extract (non-DSL) ===
+    paraspace_freq = Float64.(read(db_h5["/paraspace/frequency"]))
+    for m_name in all_modules
+        mcfg = cfg[m_name]
+        Int8(get(mcfg, "is_composed", 0)) == 0 || continue
+        haskey(mcfg, "phase") || continue
+        key = intermediate_key(mcfg)
+        haskey(group_channel_id, key) && continue
+        ch_path = "/$key/channel_id"
+        si_path = "/$key/station_idx"
+        if haskey(db_h5, ch_path) && haskey(db_h5, si_path)
+            ids = String.(read(db_h5[ch_path]))
+            sidxs = Int32.(read(db_h5[si_path]))
+            length(ids) == length(sidxs) ||
+                error("assess: /$key channel_id and station_idx lengths differ")
+            group_channel_id[key] = ids
+            group_station_idx[key] = sidxs
+            group_n_phases[key] = length(ids)
+        end
+    end
+
+    valid_inter_keys = Set{String}()
+    for key in keys(group_channel_id)
+        haskey(inter_h5, "/intermediates/$key") && push!(valid_inter_keys, key)
+    end
+    active_xcorr_keys = collect_base_xcorr_keys(cfg, modules, valid_inter_keys)
+    for key in active_xcorr_keys
+        push!(required_fields, (key, "cc_max"))
+        push!(required_fields, (key, "best_lag"))
+    end
+
+    # Prepare Level 1 non-DSL specs and queue Level 2 composed modules.
     for m_name in modules
         m_name in dsl_names && continue
         mcfg = cfg[m_name]
-        is_composed = Int8(mcfg["is_composed"]) == 1
-        if is_composed
-            push!(level2, m_name)
+        if Int8(mcfg["is_composed"]) == 1
+            push!(level2_pending, m_name)
             continue
         end
         op = Symbol(mcfg["operator"])
         out = Symbol(mcfg["output"])
         key = intermediate_key(mcfg)
         grp = "/intermediates/$key"
-        haskey(status_r, grp) || continue
-        expected_entries =
-            haskey(module_station_idx, m_name) ? length(module_station_idx[m_name]) : nothing
-        inter = Dict{String, Any}()
-        for field in keys(status_r[grp])
-            obj = status_r["$grp/$field"]
-            if obj isa HDF5.Dataset && ndims(obj) == 2
-                raw = read_intermediate_field(status_r, key, field, expected_entries)
-                inter[field] = transpose_raw_matrix(raw)
-            else
-                inter[field] = read(obj)
-            end
-        end
-        isempty(inter) && continue
-        ctx = if op == :Xcorr && out == :best_lag
-            (dt = entry_dt_vector(m_name, eachindex(module_station_idx[m_name])),)
+        haskey(inter_h5, grp) || continue
+        fields = if op == :Xcorr && out == :cc_max
+            ["cc_max"]
+        elseif op == :Xcorr && out == :best_lag
+            ["best_lag"]
         else
-            (;)
+            String[
+                String(fn) for fn in keys(inter_h5[grp]) if
+                inter_h5["$grp/$fn"] isa HDF5.Dataset && ndims(inter_h5["$grp/$fn"]) == 2
+            ]
         end
-        misfits[m_name] = EXTRACTORS[(op, out)](inter, ctx)
-        if haskey(module_station_idx, m_name)
-            misfit_channel_id[m_name] = String.(read(db_h5["/$m_name/channel_id"]))
-            misfit_station_idx[m_name] = module_station_idx[m_name]
+        isempty(fields) && continue
+        for fn in fields
+            push!(required_fields, (key, fn))
         end
+        dt_vec = if op == :Xcorr && out == :best_lag
+            entry_dt_vector(key, 1:group_n_phases[key])
+        else
+            Float64[]
+        end
+        push!(level1_specs, Level1Spec(m_name, key, op, out, fields, dt_vec))
+        if haskey(group_channel_id, key)
+            misfit_channel_id[m_name] = group_channel_id[key]
+            misfit_station_idx[m_name] = group_station_idx[key]
+            misfit_levels[m_name] = :phase
+        else
+            misfit_levels[m_name] = :station
+        end
+        push!(eval_names, m_name)
     end
 
-    # === 4. DSL objectives: evaluate stored expression trees from primitive intermediates ===
+    # Prepare DSL specs (reading obs only once on main thread).
     for m_name in modules
         m_name in dsl_names || continue
-        evaluated = evaluate_dsl_objective(m_name, db_h5, status_r, paraspace_freq)
-        misfits[m_name] = evaluated.values
-        misfit_channel_id[m_name] = evaluated.channel_id
-        misfit_station_idx[m_name] = evaluated.station_idx
+        spec = build_dsl_spec(m_name, db_h5, inter_h5, paraspace_freq)
+        push!(dsl_specs, spec)
+        misfit_channel_id[m_name] = spec.target_ids
+        misfit_station_idx[m_name] = spec.station_idx
+        misfit_levels[m_name] = Int8(cfg[m_name]["is_composed"]) == 1 ? :channel : :phase
+        push!(eval_names, m_name)
     end
-finally
-    close(status_r)
-    close(db_h5)
-end
-eval_ms = (time_ns() - t_eval_start) / 1.0e6
 
-# Release raw intermediates and obs before Level 2 / aggregation allocations.
-empty!(intermediate_store)
-empty!(obs_store)
+    # Topologically order Level 2 non-DSL composers.
+    ready = Set(eval_names)
+    remaining = copy(level2_pending)
+    while !isempty(remaining)
+        progressed = false
+        for m_name in collect(remaining)
+            mcfg = cfg[m_name]
+            bs = String.(mcfg["bases"])
+            if all(b in ready for b in bs)
+                op = Symbol(mcfg["operator"])
+                out = Symbol(mcfg["output"])
+                haskey(COMPOSERS, op) ||
+                    error("assess: unsupported composer operator $op for $m_name")
+                push!(level2_order, Level2Spec(m_name, op, out, bs))
+                push!(ready, m_name)
+                push!(eval_names, m_name)
+                misfit_levels[m_name] = :station
+                filter!(!=(m_name), remaining)
+                progressed = true
+            end
+        end
+        progressed || error("assess: circular or unresolved bases in $remaining")
+    end
 
-t_agg_start = time_ns()
-# === 5. Level 2: compose (topological: bases must be computed first) ===
-remaining = copy(level2)
-while !isempty(remaining)
-    progressed = false
-    for m_name in collect(remaining)
+    empty!(obs_store)
+    sort!(eval_names)
+
+    # Validate required intermediate datasets and cache handles.
+    inter_dsets = Dict{Tuple{String, String}, HDF5.Dataset}()
+    for (key, field) in required_fields
+        path = "/intermediates/$key/$field"
+        haskey(inter_h5, path) || error("assess: missing intermediate dataset $path")
+        dset = inter_h5[path]
+        ndims(dset) == 2 || error("assess: $path is not a 2D matrix")
+        size(dset, 1) == N_trials ||
+            error("assess: $path row count $(size(dset, 1)) != N_trials ($N_trials)")
+        if haskey(group_n_phases, key)
+            size(dset, 2) == group_n_phases[key] || error(
+                "assess: $path entry count $(size(dset, 2)) != expected ($(group_n_phases[key]))",
+            )
+        end
+        inter_dsets[(key, field)] = dset
+    end
+
+    absolute_modules = Set{String}()
+    for m_name in eval_names
         mcfg = cfg[m_name]
-        bs = String.(mcfg["bases"])
-        if all(b in keys(misfits) for b in bs)
-            op = Symbol(mcfg["operator"])
-            out = Symbol(mcfg["output"])
-            haskey(COMPOSERS, op) || error("assess: unsupported composer operator $op for $m_name")
-            base_misfits = [misfits[b] for b in bs]
-            base_station_idx =
-                [get(misfit_station_idx, b, get(module_station_idx, b, Int32[])) for b in bs]
-            ctx = (N_stations = N_stations,)
-            res = COMPOSERS[op](base_misfits, base_station_idx, ctx)
-            misfits[m_name] = res[out]
-            filter!(!=(m_name), remaining)
-            progressed = true
+        if Int8(mcfg["is_composed"]) == 0 &&
+           get(mcfg, "operator", "") == "Xcorr" &&
+           get(mcfg, "output", "") == "best_lag"
+            push!(absolute_modules, m_name)
         end
     end
-    progressed || error("assess: circular or unresolved bases in $remaining")
+
+    hplan = Aggregate.build_hierarchical_plan(
+        eval_names,
+        misfit_channel_id,
+        misfit_station_idx,
+        misfit_levels,
+        N_stations;
+        absolute_modules = absolute_modules,
+    )
+    max_chunk = min(chunk_trials, N_trials)
+    hbuf = Aggregate.HierarchicalBuffers(hplan, max_chunk)
+    chunk_freq_idx = Vector{Int32}(undef, max_chunk)
+    actual_k = min(top_k_req, N_trials)
+    initialized_outputs = Ref(false)
+
+    function init_outputs!(chunk_misfits::Dict{String, Matrix{Float64}})
+        misfit_rows = Dict{String, Int}(m => size(chunk_misfits[m], 1) for m in eval_names)
+        chunk_rows_ref[] = misfit_rows
+        topk_ref[] = TopKTracker(
+            actual_k,
+            N_stations,
+            eval_names,
+            misfit_rows,
+            active_xcorr_keys,
+            group_n_phases,
+        )
+        if save_level == "full"
+            abs_out = abspath(assess_path)
+            mkpath(dirname(abs_out))
+            _local_tmp_path[] = abs_out * ".tmp." * string(getpid())
+            f_out = h5open(_local_tmp_path[], "w")
+            _out_h5[] = f_out
+            m_grp = create_group(f_out, "misfits")
+            for m in eval_names
+                full_misfit_dsets[m] =
+                    create_dataset(m_grp, m, datatype(Float64), dataspace(misfit_rows[m], N_trials))
+            end
+            agg_grp = create_group(f_out, "aggregate")
+            ch_grp = create_group(agg_grp, "channel")
+            for name in ("phase_sum", "direct_sum", "total")
+                full_ch_dsets[name] = create_dataset(
+                    ch_grp,
+                    name,
+                    datatype(Float64),
+                    dataspace(hplan.n_channels, N_trials),
+                )
+            end
+            st_grp = create_group(agg_grp, "station")
+            for name in ("channel_sum", "direct_sum", "total")
+                full_st_dsets[name] =
+                    create_dataset(st_grp, name, datatype(Float64), dataspace(N_stations, N_trials))
+            end
+        end
+        initialized_outputs[] = true
+        return nothing
+    end
+
+    function process_chunk!(
+        global_t0::Int,
+        chunk_len::Int,
+        chunk_raw::Dict{Tuple{String, String}, AbstractMatrix},
+    )
+        t_c0 = time_ns()
+        @inbounds for j in 1:chunk_len
+            chunk_freq_idx[j] = Search.decode_freq_idx(plan, global_t0 + j - 1)
+        end
+
+        chunk_misfits = Dict{String, Matrix{Float64}}()
+        # Level 1 non-DSL
+        for spec in level1_specs
+            inter = Dict{String, Any}()
+            for fn in spec.fields
+                inter[fn] = transpose_raw_matrix(chunk_raw[(spec.key, fn)])
+            end
+            ctx = (spec.op == :Xcorr && spec.out == :best_lag) ? (dt = spec.dt_vec,) : (;)
+            res = EXTRACTORS[(spec.op, spec.out)](inter, ctx)
+            chunk_misfits[spec.name] = res isa Matrix{Float64} ? res : Matrix{Float64}(res)
+        end
+
+        # DSL objectives (parallelized across sub-ranges within the chunk)
+        n_sub = min(Threads.nthreads(), max(1, cld(chunk_len, _TILE_TRIALS)))
+        sub_size = cld(chunk_len, n_sub)
+        sub_ranges = [s0:min(s0 + sub_size - 1, chunk_len) for s0 in 1:sub_size:chunk_len]
+        for spec in dsl_specs
+            r1 = sub_ranges[1]
+            v1 = Misfit.evaluate_pipeline(
+                spec.expr,
+                call -> resolve_dsl_call(spec, call, r1, chunk_raw, chunk_freq_idx),
+            )
+            n_out_rows = chunk_output_rows(v1, length(r1), spec.name)
+            dst = Matrix{Float64}(undef, n_out_rows, chunk_len)
+            sub_nf = zeros(Int, length(sub_ranges))
+            sub_nf[1] = write_sub_result!(dst, r1, v1, spec.name)
+            if length(sub_ranges) > 1
+                Base.Threads.@threads :static for si in 2:length(sub_ranges)
+                    sr = sub_ranges[si]
+                    vs = Misfit.evaluate_pipeline(
+                        spec.expr,
+                        call -> resolve_dsl_call(spec, call, sr, chunk_raw, chunk_freq_idx),
+                    )
+                    sub_nf[si] = write_sub_result!(dst, sr, vs, spec.name)
+                end
+            end
+            spec.nonfinite_count += sum(sub_nf)
+            spec.total_count += length(dst)
+            chunk_misfits[spec.name] = dst
+        end
+
+        # Level 2 non-DSL composers
+        for spec in level2_order
+            base_misfits = Matrix{Float64}[chunk_misfits[b] for b in spec.bases]
+            base_sidx = Vector{Int32}[get(misfit_station_idx, b, Int32[]) for b in spec.bases]
+            res = COMPOSERS[spec.op](base_misfits, base_sidx, (N_stations = N_stations,))
+            mat = res[spec.out]
+            chunk_misfits[spec.name] = mat isa Matrix{Float64} ? mat : Matrix{Float64}(mat)
+        end
+        t_c1 = time_ns()
+        _t_eval_ms[] += (t_c1 - t_c0) / 1.0e6
+
+        Aggregate.hierarchical_sum_chunk!(hbuf, hplan, chunk_misfits, chunk_len)
+        global_t1 = global_t0 + chunk_len - 1
+        @inbounds for j in 1:chunk_len
+            total[global_t0 + j - 1] = hbuf.total[j]
+        end
+
+        if !initialized_outputs[]
+            init_outputs!(chunk_misfits)
+        end
+        update_topk!(topk_ref[], global_t0, chunk_len, hbuf, chunk_misfits, chunk_raw)
+        t_c2 = time_ns()
+        _t_agg_ms[] += (t_c2 - t_c1) / 1.0e6
+
+        if save_level == "full"
+            for m in eval_names
+                full_misfit_dsets[m][:, global_t0:global_t1] = chunk_misfits[m]
+            end
+            full_ch_dsets["phase_sum"][:, global_t0:global_t1] =
+                view(hbuf.channel_phase_sum, :, 1:chunk_len)
+            full_ch_dsets["direct_sum"][:, global_t0:global_t1] =
+                view(hbuf.channel_direct_sum, :, 1:chunk_len)
+            full_ch_dsets["total"][:, global_t0:global_t1] =
+                view(hbuf.channel_total, :, 1:chunk_len)
+            full_st_dsets["channel_sum"][:, global_t0:global_t1] =
+                view(hbuf.station_channel_sum, :, 1:chunk_len)
+            full_st_dsets["direct_sum"][:, global_t0:global_t1] =
+                view(hbuf.station_direct_sum, :, 1:chunk_len)
+            full_st_dsets["total"][:, global_t0:global_t1] =
+                view(hbuf.station_total, :, 1:chunk_len)
+            _t_write_ms[] += (time_ns() - t_c2) / 1.0e6
+        end
+        return nothing
+    end
+
+    # === 3. Outer chunked loop (main-thread HDF5 reads) ===
+    chunk_raw = Dict{Tuple{String, String}, AbstractMatrix}()
+    for t0 in 1:max_chunk:N_trials
+        t1 = min(t0 + max_chunk - 1, N_trials)
+        for (kf, dset) in inter_dsets
+            chunk_raw[kf] = dset[t0:t1, :]
+        end
+        process_chunk!(t0, t1 - t0 + 1, chunk_raw)
+    end
+
+    # === 4. Post-loop DSL non-finite checks & Top-K finalize ===
+    for spec in dsl_specs
+        if spec.nonfinite_count > 0
+            spec.nonfinite_count == spec.total_count &&
+                error("assess: objective $(spec.name) produced only non-finite values")
+            @warn "assess: objective $(spec.name) produced $(spec.nonfinite_count) non-finite values (skipped in hierarchical sum)"
+        end
+    end
+    topk = finalize_topk!(topk_ref[])
+
+    # === 5. Atomically write assess_N.h5 ===
+    t_w0 = time_ns()
+    function write_summary_groups!(f::HDF5.File)
+        meta_grp = create_group(f, "meta")
+        write(meta_grp, "iteration", Int32(iteration))
+        write(meta_grp, "N_trials", Int64(N_trials))
+        write(meta_grp, "save_level", save_level)
+        write(meta_grp, "top_k", Int32(topk.count))
+        write(meta_grp, "modules", eval_names)
+
+        idx_grp = create_group(f, "misfit_index")
+        for m_name in sort(collect(keys(misfit_channel_id)))
+            mg = create_group(idx_grp, m_name)
+            write(mg, "channel_id", misfit_channel_id[m_name])
+            write(mg, "station_idx", misfit_station_idx[m_name])
+            write(mg, "level", string(misfit_levels[m_name]))
+        end
+
+        agg_grp = haskey(f, "aggregate") ? f["aggregate"] : create_group(f, "aggregate")
+        ch_grp = haskey(agg_grp, "channel") ? agg_grp["channel"] : create_group(agg_grp, "channel")
+        write(ch_grp, "channel_id", hplan.channel_id)
+        write(ch_grp, "station_idx", hplan.channel_station_idx)
+        write(agg_grp, "total", total)
+
+        tk_grp = create_group(f, "top_k")
+        write(tk_grp, "trial_idx", topk.trial_idx)
+        write(tk_grp, "total", topk.total)
+        write(tk_grp, "station_total", topk.station_total)
+        tk_mis_grp = create_group(tk_grp, "misfits")
+        for m in eval_names
+            write(tk_mis_grp, m, topk.misfits[m])
+        end
+        tk_int_grp = create_group(tk_grp, "intermediates")
+        for key in active_xcorr_keys
+            cc_mat, lag_mat = topk.intermediates[key]
+            kg = create_group(tk_int_grp, key)
+            write(kg, "cc_max", cc_mat)
+            write(kg, "best_lag", lag_mat)
+        end
+        return nothing
+    end
+
+    if save_level == "full"
+        write_summary_groups!(_out_h5[])
+        close(_out_h5[])
+        _out_h5[] = nothing
+        mv(_local_tmp_path[], abspath(assess_path); force = true)
+        _local_tmp_path[] = ""
+    else
+        IO.atomic_h5write(assess_path) do f
+            write_summary_groups!(f)
+        end
+    end
+    _t_write_ms[] += (time_ns() - t_w0) / 1.0e6
+
+    _summary_eval_names[] = eval_names
+    _summary_rows[] = chunk_rows_ref[]
+    _summary_topk[] = topk.count
+    _summary_chunk[] = max_chunk
+catch
+    if _out_h5[] !== nothing
+        close(_out_h5[])
+        _out_h5[] = nothing
+    end
+    if !isempty(_local_tmp_path[]) && isfile(_local_tmp_path[])
+        rm(_local_tmp_path[]; force = true)
+    end
+    rethrow()
+finally
+    close(inter_h5)
+    close(db_h5)
 end
 
-misfit_levels = Dict(
-    m_name =>
-        haskey(misfit_channel_id, m_name) ?
-        (Int8(cfg[m_name]["is_composed"]) == 1 ? :channel : :phase) : :station for
-    m_name in keys(misfits)
-)
-
-# === 6. Hierarchical sum: channel → station → trial ===
-absolute_modules = Set{String}()
-for m_name in keys(misfits)
-    mcfg = cfg[m_name]
-    if Int8(mcfg["is_composed"]) == 0 &&
-       get(mcfg, "operator", "") == "Xcorr" &&
-       get(mcfg, "output", "") == "best_lag"
-        push!(absolute_modules, m_name)
-    end
-end
-hierarchy = Aggregate.hierarchical_sum(
-    misfits,
-    misfit_channel_id,
-    misfit_station_idx,
-    misfit_levels,
-    N_stations;
-    absolute_modules = absolute_modules,
-)
-aggregate_ms = (time_ns() - t_agg_start) / 1.0e6
-
-# === 7. Write misfits, indices, and aggregate hierarchy in one transaction ===
-t_write_start = time_ns()
-h5open(status_path, "r+") do f
-    haskey(f, "misfits") && delete_object(f, "misfits")
-    create_group(f, "misfits")
-    for (m_name, m) in misfits
-        f["misfits"][m_name] = m
-    end
-    haskey(f, "misfit_index") && delete_object(f, "misfit_index")
-    index_group = create_group(f, "misfit_index")
-    for m_name in sort(collect(keys(misfit_channel_id)))
-        module_group = create_group(index_group, m_name)
-        write(module_group, "channel_id", misfit_channel_id[m_name])
-        write(module_group, "station_idx", misfit_station_idx[m_name])
-        write(module_group, "level", string(misfit_levels[m_name]))
-    end
-
-    haskey(f, "aggregate") && delete_object(f, "aggregate")
-    aggregate_group = create_group(f, "aggregate")
-
-    channel_group = create_group(aggregate_group, "channel")
-    write(channel_group, "channel_id", hierarchy.channel_id)
-    write(channel_group, "station_idx", hierarchy.channel_station_idx)
-    write(channel_group, "phase_sum", hierarchy.channel_phase_sum)
-    write(channel_group, "direct_sum", hierarchy.channel_direct_sum)
-    write(channel_group, "total", hierarchy.channel_total)
-
-    station_group = create_group(aggregate_group, "station")
-    write(station_group, "channel_sum", hierarchy.station_channel_sum)
-    write(station_group, "direct_sum", hierarchy.station_direct_sum)
-    write(station_group, "total", hierarchy.station_total)
-
-    write(aggregate_group, "total", hierarchy.total)
-end
-write_ms = (time_ns() - t_write_start) / 1.0e6
 total_ms = (time_ns() - t_start) / 1.0e6
-
-@info "assess: wrote $(length(misfits)) misfit matrices to $status_path"
-for (m_name, m) in sort(collect(misfits), by = first)
-    level = haskey(misfit_channel_id, m_name) ? "channel" : "station"
-    @info "  $m_name : level=$level, shape=$(size(m))"
+@info "assess: wrote $(length(_summary_eval_names[])) modules (save_level=$save_level, top_k=$(_summary_topk[]), chunk=$(_summary_chunk[])) to $assess_path"
+for m_name in _summary_eval_names[]
+    lvl = haskey(misfit_channel_id, m_name) ? "channel" : "station"
+    @info "  $m_name : level=$lvl, rows=$(_summary_rows[][m_name])"
 end
-@info "assess: timing ms: total=$(round(total_ms; digits = 1)) eval=$(round(eval_ms; digits = 1)) aggregate=$(round(aggregate_ms; digits = 1)) write=$(round(write_ms; digits = 1)) threads=$(Threads.nthreads())"
+@info "assess: timing ms: total=$(round(total_ms; digits = 1)) eval=$(round(_t_eval_ms[]; digits = 1)) aggregate=$(round(_t_agg_ms[]; digits = 1)) write=$(round(_t_write_ms[]; digits = 1)) threads=$(Threads.nthreads())"
 
-# Convergence decision: write $DATA_DIR/.decision.txt for driver.sh.
+# Convergence decision: write $RUN_DIR/.decision.txt for driver.sh.
 # An empty file means convergence; multi-iteration refinement is not active yet.
-if haskey(ENV, "DATA_DIR")
-    decision_path = joinpath(ENV["DATA_DIR"], ".decision.txt")
+if !isempty(run_dir)
+    decision_path = joinpath(run_dir, ".decision.txt")
     write(decision_path, "")
     @info "assess: converged — wrote empty decision for driver"
 end

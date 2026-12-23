@@ -2,16 +2,19 @@
 #
 # output.jl - Compile final output.
 #
-# Reads only the best-trial slices from the latest status_N.h5 plus database
-# metadata, resolves physical values via /paraspace, and writes output.h5 and
-# result.toml.
+# Reads only the best-trial slices from the latest assess_N.h5:/top_k plus
+# virtual /plan and database metadata, resolves physical values via /paraspace,
+# applies online Gaussian STF convolution for M0/Mw estimation, and writes
+# output.h5 and result.toml.
 #
 # Current limitations:
 #   - /uncertainty.freq_test_misfit_curve is NaN (not implemented);
 #   - /summary/convergence_reason is fixed to "single iteration".
 #
 # Usage:
-#   DATA_DIR=<dir> julia scripts/output.jl [--magnitude-method <m>] [--gf-moment <N·m>]
+#   DATA_DIR=<dir> [RUN_DIR=<dir>] julia scripts/output.jl
+#       [--plan <plan_N.h5>] [--assess <assess_N.h5>]
+#       [--magnitude-method <m>] [--gf-moment <N·m>]
 
 using Dates
 using HDF5
@@ -20,7 +23,7 @@ using TOML
 
 using StageLog
 
-using IO, MT
+using IO, MT, Search, Signal
 
 safe_std(vals::AbstractVector{<:Real})::Float64 = length(vals) >= 2 ? Float64(std(vals)) : 0.0
 
@@ -65,23 +68,33 @@ function module_target_keys(cfg, module_name::String)::Set{String}
     return Set{String}(intermediate_key(cfg[b]) for b in bases if haskey(cfg[b], "phase"))
 end
 
-function read_intermediate_row(h5::HDF5.File, key::String, field::String, idx::Int)::Vector{Float64}
-    path = "/intermediates/$key/$field"
-    haskey(h5, path) || error("output: missing intermediate dataset $path")
+function read_topk_col(h5::HDF5.File, key::String, field::String, k_pos::Int)::Vector{Float64}
+    path = "/top_k/intermediates/$key/$field"
+    haskey(h5, path) || error("output: missing top-k intermediate dataset $path")
     dset = h5[path]
     ndims(dset) == 2 || error("output: $path is not a 2D matrix")
-    1 <= idx <= size(dset, 1) ||
-        error("output: $path trial index $idx out of range 1:$(size(dset, 1))")
-    return Float64.(vec(dset[idx, :]))
+    1 <= k_pos <= size(dset, 2) ||
+        error("output: $path column index $k_pos out of range 1:$(size(dset, 2))")
+    return Float64.(vec(dset[:, k_pos]))
 end
 
 function parse_output_args(args::Vector{String})
+    cli_plan = nothing
+    cli_assess = nothing
     cli_method = nothing
     cli_gf_moment = nothing
     i = 1
     while i <= length(args)
         flag = args[i]
-        if flag == "--magnitude-method"
+        if flag == "--plan"
+            i < length(args) || error("output: missing value for --plan")
+            cli_plan = args[i + 1]
+            i += 2
+        elseif flag == "--assess"
+            i < length(args) || error("output: missing value for --assess")
+            cli_assess = args[i + 1]
+            i += 2
+        elseif flag == "--magnitude-method"
             i < length(args) || error("output: missing value for --magnitude-method")
             cli_method = args[i + 1]
             i += 2
@@ -95,24 +108,38 @@ function parse_output_args(args::Vector{String})
             error("output: unknown argument '$flag'")
         end
     end
-    return (magnitude_method = cli_method, gf_moment = cli_gf_moment)
+    return (
+        plan = cli_plan,
+        assess = cli_assess,
+        magnitude_method = cli_method,
+        gf_moment = cli_gf_moment,
+    )
 end
 
 cli = parse_output_args(ARGS)
 data_dir = ENV["DATA_DIR"]
-StageLog.setup_logger!("output", joinpath(data_dir, "output.log"))
+run_dir = isempty(strip(get(ENV, "RUN_DIR", ""))) ? data_dir : ENV["RUN_DIR"]
+mkpath(run_dir)
+StageLog.setup_logger!("output", joinpath(run_dir, "output.log"))
 t_start = time_ns()
 
 db_path = joinpath(data_dir, "database.h5")
-status_dir = joinpath(data_dir, "status")
-out_path = joinpath(data_dir, "output.h5")
+status_dir = joinpath(run_dir, "status")
+out_path = joinpath(run_dir, "output.h5")
 
-status_path, iter_n = IO.find_latest_status(status_dir)
+plan_path, plan_iter =
+    cli.plan !== nothing ? (cli.plan, nothing) : IO.find_latest_file(status_dir, "plan_")
+assess_path, assess_iter =
+    cli.assess !== nothing ? (cli.assess, nothing) : IO.find_latest_file(status_dir, "assess_")
 
-@info "output stage started (status $status_path, iteration $iter_n)"
+@info "output stage started (plan=$plan_path, assess=$assess_path)"
 
-# === 1. Read database metadata and best-trial slices (hyperslab, reused handles) ===
-trials = IO.read_trials(status_path)
+# === 1. Read database metadata, virtual /plan, and best-trial slices from /top_k ===
+plan = IO.read_plan(plan_path)
+n_trials = Int(Search.plan_n_trials(plan))
+n_trials > 0 || error("output: plan has no trials")
+iter_n = Int(plan.iteration)
+
 cfg = IO.read_config(db_path)
 
 env_method = strip(get(ENV, "FM_MAGNITUDE_METHOD", ""))
@@ -142,12 +169,12 @@ end
 (isfinite(raw_gf_moment) && raw_gf_moment > 0.0) ||
     error("output: gf_moment must be finite and positive, got $raw_gf_moment")
 gf_moment = Float64(raw_gf_moment)
+
 event = IO.read_event(db_path)
 stations = IO.read_stations(db_path)
 uniq_stations = [s.id for s in stations]
 station_pos = Dict(id => i for (i, id) in enumerate(uniq_stations))
 
-# Physical axis values live only in /paraspace; trials carry indices.
 _ps = IO.read_paraspace(db_path)
 paraspace_strike = Float64.(_ps["strike"])
 paraspace_dip = Float64.(_ps["dip"])
@@ -159,58 +186,72 @@ paraspace_lon = Float64.(_ps["longitude"])
 paraspace_depth = Float64.(_ps["depth"])
 paraspace_duration = Float64.(_ps["duration"])
 
-n_trials = length(trials.strike_idx)
-n_trials > 0 || error("output: status has no trials")
-
 snapshot = h5open(db_path, "r") do db_h5
-    h5open(status_path, "r") do status_h5
-        haskey(status_h5, "/aggregate/total") || error("output: missing /aggregate/total")
-        total = Float64.(read(status_h5["/aggregate/total"]))
+    h5open(assess_path, "r") do assess_h5
+        if haskey(assess_h5, "/meta/iteration")
+            a_iter = Int(read(assess_h5["/meta/iteration"]))
+            a_iter == iter_n ||
+                error("output: assess iteration ($a_iter) != plan iteration ($iter_n)")
+        end
+        haskey(assess_h5, "/aggregate/total") || error("output: missing /aggregate/total")
+        total = Float64.(read(assess_h5["/aggregate/total"]))
         length(total) == n_trials ||
             error("output: /aggregate/total length $(length(total)) != N_trials ($n_trials)")
 
         best_idx = argmin(total)
         isfinite(total[best_idx]) ||
             error("output: all trials have non-finite aggregate misfit")
-        best_loc_idx = Int(trials.location_idx[best_idx])
-        best_freq_idx = Int(trials.freq_idx[best_idx])
-        best_dur_idx = Int(trials.duration_idx[best_idx])
+        best_dec = Search.decode_trial(plan, best_idx)
+        best_loc_idx = Int(best_dec.location_idx)
+        best_freq_idx = Int(best_dec.freq_idx)
+        best_dur_idx = Int(best_dec.duration_idx)
+        best_dur = paraspace_duration[best_dur_idx]
         best_mt = MT.sdr_to_mt(
-            paraspace_strike[trials.strike_idx[best_idx]],
-            paraspace_dip[trials.dip_idx[best_idx]],
-            paraspace_rake[trials.rake_idx[best_idx]],
-            paraspace_iso[trials.iso_idx[best_idx]],
-            paraspace_clvd[trials.clvd_idx[best_idx]],
+            paraspace_strike[best_dec.strike_idx],
+            paraspace_dip[best_dec.dip_idx],
+            paraspace_rake[best_dec.rake_idx],
+            paraspace_iso[best_dec.iso_idx],
+            paraspace_clvd[best_dec.clvd_idx],
         )
 
-        haskey(status_h5, "/misfits") || error("output: missing /misfits")
-        misfits_grp = status_h5["/misfits"]
+        haskey(assess_h5, "/top_k/trial_idx") || error("output: missing /top_k/trial_idx")
+        top_k_ids = Int64.(read(assess_h5["/top_k/trial_idx"]))
+        k_pos = findfirst(==(Int64(best_idx)), top_k_ids)
+        k_pos !== nothing ||
+            error("output: best trial #$best_idx not found in /top_k/trial_idx")
+
+        haskey(assess_h5, "/top_k/misfits") || error("output: missing /top_k/misfits")
+        misfits_grp = assess_h5["/top_k/misfits"]
         misfits_best = Dict{String, Vector{Float64}}()
         misfit_channel_id = Dict{String, Vector{String}}()
         misfit_station_idx = Dict{String, Vector{Int32}}()
         for raw_name in keys(misfits_grp)
             name = String(raw_name)
             dset = misfits_grp[raw_name]
-            ndims(dset) == 2 || error("output: /misfits/$name is not a 2D matrix")
-            size(dset, 2) == n_trials || error(
-                "output: /misfits/$name trial count $(size(dset, 2)) != N_trials ($n_trials)",
+            ndims(dset) == 2 || error("output: /top_k/misfits/$name is not a 2D matrix")
+            1 <= k_pos <= size(dset, 2) || error(
+                "output: /top_k/misfits/$name column count $(size(dset, 2)) < k_pos ($k_pos)",
             )
-            misfits_best[name] = Float64.(vec(dset[:, best_idx]))
+            misfits_best[name] = Float64.(vec(dset[:, k_pos]))
 
             idx_ch_path = "/misfit_index/$name/channel_id"
-            if haskey(status_h5, idx_ch_path)
-                misfit_channel_id[name] = String.(read(status_h5[idx_ch_path]))
-            elseif haskey(db_h5, "/$name/channel_id")
-                misfit_channel_id[name] = String.(read(db_h5["/$name/channel_id"]))
+            if haskey(assess_h5, idx_ch_path)
+                misfit_channel_id[name] = String.(read(assess_h5[idx_ch_path]))
+            elseif haskey(cfg, name) &&
+                   Int8(get(cfg[name], "is_composed", 0)) == 0 &&
+                   haskey(cfg[name], "phase")
+                key = intermediate_key(cfg[name])
+                if haskey(db_h5, "/$key/channel_id")
+                    misfit_channel_id[name] = String.(read(db_h5["/$key/channel_id"]))
+                end
             end
 
             idx_st_path = "/misfit_index/$name/station_idx"
-            if haskey(status_h5, idx_st_path)
-                misfit_station_idx[name] = Int32.(read(status_h5[idx_st_path]))
+            if haskey(assess_h5, idx_st_path)
+                misfit_station_idx[name] = Int32.(read(assess_h5[idx_st_path]))
             end
         end
 
-        # Discover active Xcorr base modules from evaluated misfits (and their composed bases).
         all_cfg_names =
             haskey(cfg, "misfit_modules") ? String.(cfg["misfit_modules"]) :
             sort(collect(keys(misfits_best)))
@@ -227,8 +268,8 @@ snapshot = h5open(db_path, "r") do db_h5
             Int8(get(mcfg, "is_composed", 0)) == 0 || continue
             String(get(mcfg, "operator", "")) == "Xcorr" || continue
             haskey(mcfg, "phase") || continue
-            haskey(db_h5, "/$m_name/channel_id") || continue
             key = intermediate_key(mcfg)
+            haskey(db_h5, "/$key/channel_id") || continue
             key in seen_keys && continue
             push!(seen_keys, key)
             push!(xcorr_bases, (name = m_name, phase = String(mcfg["phase"]), key = key))
@@ -251,10 +292,10 @@ snapshot = h5open(db_path, "r") do db_h5
             },
         }()
         for base in xcorr_bases
-            chs = String.(read(db_h5["/$(base.name)/channel_id"]))
-            sta_idxs = Int.(read(db_h5["/$(base.name)/station_idx"]))
-            cc_row = read_intermediate_row(status_h5, base.key, "cc_max", best_idx)
-            lag_row = read_intermediate_row(status_h5, base.key, "best_lag", best_idx)
+            chs = String.(read(db_h5["/$(base.key)/channel_id"]))
+            sta_idxs = Int.(read(db_h5["/$(base.key)/station_idx"]))
+            cc_row = read_topk_col(assess_h5, base.key, "cc_max", k_pos)
+            lag_row = read_topk_col(assess_h5, base.key, "best_lag", k_pos)
             n_entries = length(chs)
             obs_e = fill(NaN, n_entries)
             syn_e = fill(NaN, n_entries)
@@ -262,17 +303,22 @@ snapshot = h5open(db_path, "r") do db_h5
 
             base_band_count = length(cfg[base.name]["band_low"])
             local_freq_idx = base_band_count == 1 ? 1 : best_freq_idx
-            obs_path = "/$(base.name)/obs/$local_freq_idx/obs"
-            gf_path = "/$(base.name)/gf/$best_loc_idx/$local_freq_idx/$best_dur_idx/gf"
+            stf_pad =
+                haskey(db_h5, "/$(base.key)/stf_pad") ? Int(read(db_h5["/$(base.key)/stf_pad"])) : 0
+            obs_path = "/$(base.key)/obs/$local_freq_idx/obs"
+            gf_path = "/$(base.key)/gf/$best_loc_idx/$local_freq_idx/gf"
             if haskey(db_h5, obs_path) && haskey(db_h5, gf_path)
                 obs_mat = Float64.(read(db_h5[obs_path]))
                 gf_arr = Float64.(read(db_h5[gf_path]))
                 ndims(obs_mat) == 2 && size(obs_mat, 1) == n_entries ||
                     error("output: unexpected shape for $obs_path: $(size(obs_mat))")
                 n_samples = size(obs_mat, 2)
-                ndims(gf_arr) == 3 && size(gf_arr) == (n_entries, 6, n_samples) ||
-                    error("output: unexpected shape for $gf_path: $(size(gf_arr))")
-                syn_trace = Vector{Float64}(undef, n_samples)
+                expected_gf_shape = (n_entries, 6, n_samples + 2 * stf_pad)
+                ndims(gf_arr) == 3 && size(gf_arr) == expected_gf_shape || error(
+                    "output: unexpected shape for $gf_path: $(size(gf_arr)), expected $expected_gf_shape",
+                )
+                n_pad = n_samples + 2 * stf_pad
+                syn_pad = Vector{Float64}(undef, n_pad)
                 for i in 1:n_entries
                     isfinite(lag_row[i]) || continue
                     lag = round(Int, lag_row[i])
@@ -280,13 +326,19 @@ snapshot = h5open(db_path, "r") do db_h5
                     syn_start = lag < 0 ? 1 - lag : 1
                     syn_end = lag > 0 ? n_samples - lag : n_samples
                     syn_start <= syn_end || continue
-                    for t in syn_start:syn_end
+                    for t in 1:n_pad
                         s = 0.0
                         for c in 1:6
                             s += gf_arr[i, c, t] * best_mt[c]
                         end
-                        syn_trace[t] = s
+                        syn_pad[t] = s
                     end
+                    syn_conv = Signal.convolve_gaussian_stf(
+                        syn_pad,
+                        best_dur,
+                        stations[sta_idxs[i]].dt,
+                    )
+                    syn_trace = @view syn_conv[(stf_pad + 1):(stf_pad + n_samples)]
                     oe = 0.0
                     se = 0.0
                     dt_os = 0.0
@@ -314,17 +366,18 @@ snapshot = h5open(db_path, "r") do db_h5
             )
         end
 
-        st_tot_dset = status_h5["/aggregate/station/total"]
+        st_tot_dset = assess_h5["/top_k/station_total"]
         size(st_tot_dset, 1) == length(uniq_stations) ||
             error("output: station aggregate does not match station table")
-        size(st_tot_dset, 2) == n_trials || error(
-            "output: station aggregate trial count $(size(st_tot_dset, 2)) != N_trials ($n_trials)",
+        1 <= k_pos <= size(st_tot_dset, 2) || error(
+            "output: /top_k/station_total column count $(size(st_tot_dset, 2)) < k_pos ($k_pos)",
         )
-        station_misfit_total = Float64.(vec(st_tot_dset[:, best_idx]))
+        station_misfit_total = Float64.(vec(st_tot_dset[:, k_pos]))
 
         return (
             total = total,
             best_idx = best_idx,
+            best_dec = best_dec,
             misfits_best = misfits_best,
             misfit_channel_id = misfit_channel_id,
             misfit_station_idx = misfit_station_idx,
@@ -336,6 +389,7 @@ snapshot = h5open(db_path, "r") do db_h5
 end
 total = snapshot.total
 best_idx = snapshot.best_idx
+best_dec = snapshot.best_dec
 misfits_best = snapshot.misfits_best
 misfit_channel_id = snapshot.misfit_channel_id
 misfit_station_idx = snapshot.misfit_station_idx
@@ -347,18 +401,18 @@ modules = sort(collect(keys(misfits_best)))
 
 # === 2. Best trial summary ===
 best = (
-    strike = paraspace_strike[trials.strike_idx[best_idx]],
-    dip = paraspace_dip[trials.dip_idx[best_idx]],
-    rake = paraspace_rake[trials.rake_idx[best_idx]],
-    iso = paraspace_iso[trials.iso_idx[best_idx]],
-    clvd = paraspace_clvd[trials.clvd_idx[best_idx]],
-    latitude = paraspace_lat[trials.location_idx[best_idx]],
-    longitude = paraspace_lon[trials.location_idx[best_idx]],
-    depth = paraspace_depth[trials.location_idx[best_idx]],
-    location_idx = trials.location_idx[best_idx],
-    freq_idx = trials.freq_idx[best_idx],
-    duration = paraspace_duration[trials.duration_idx[best_idx]],
-    duration_idx = trials.duration_idx[best_idx],
+    strike = paraspace_strike[best_dec.strike_idx],
+    dip = paraspace_dip[best_dec.dip_idx],
+    rake = paraspace_rake[best_dec.rake_idx],
+    iso = paraspace_iso[best_dec.iso_idx],
+    clvd = paraspace_clvd[best_dec.clvd_idx],
+    latitude = paraspace_lat[best_dec.location_idx],
+    longitude = paraspace_lon[best_dec.location_idx],
+    depth = paraspace_depth[best_dec.location_idx],
+    location_idx = best_dec.location_idx,
+    freq_idx = best_dec.freq_idx,
+    duration = paraspace_duration[best_dec.duration_idx],
+    duration_idx = best_dec.duration_idx,
     misfit = total[best_idx],
 )
 @info "best trial #$best_idx: SDR=$(best.strike),$(best.dip),$(best.rake) iso=$(best.iso) clvd=$(best.clvd) loc=($(best.latitude),$(best.longitude),$(best.depth) km) duration=$(best.duration) s misfit=$(best.misfit)"
@@ -386,24 +440,34 @@ solution = Dict{String, Any}(
 thr = best.misfit + 0.05 * abs(best.misfit)
 nb = findall(x -> isfinite(x) && x <= thr, total)
 isempty(nb) && (nb = [best_idx])
+nb_strikes = Vector{Float64}(undef, length(nb))
+nb_dips = Vector{Float64}(undef, length(nb))
+nb_rakes = Vector{Float64}(undef, length(nb))
+nb_isos = Vector{Float64}(undef, length(nb))
+nb_clvds = Vector{Float64}(undef, length(nb))
+nb_lats = Vector{Float64}(undef, length(nb))
+nb_lons = Vector{Float64}(undef, length(nb))
+nb_depths = Vector{Float64}(undef, length(nb))
+for (k, t) in enumerate(nb)
+    d = Search.decode_trial(plan, t)
+    nb_strikes[k] = paraspace_strike[d.strike_idx]
+    nb_dips[k] = paraspace_dip[d.dip_idx]
+    nb_rakes[k] = paraspace_rake[d.rake_idx]
+    nb_isos[k] = paraspace_iso[d.iso_idx]
+    nb_clvds[k] = paraspace_clvd[d.clvd_idx]
+    nb_lats[k] = paraspace_lat[d.location_idx]
+    nb_lons[k] = paraspace_lon[d.location_idx]
+    nb_depths[k] = paraspace_depth[d.location_idx]
+end
 uncertainty = Dict{String, Any}(
-    "strike_std" => circular_strike_std(paraspace_strike[trials.strike_idx[nb]], best.strike),
-    "dip_std" => safe_std(paraspace_dip[trials.dip_idx[nb]]),
-    "rake_std" => safe_std(paraspace_rake[trials.rake_idx[nb]]),
-    "iso_std" => safe_std(paraspace_iso[trials.iso_idx[nb]]),
-    "clvd_std" => safe_std(paraspace_clvd[trials.clvd_idx[nb]]),
-    "latitude_range" => [
-        minimum(paraspace_lat[li] for li in trials.location_idx[nb]),
-        maximum(paraspace_lat[li] for li in trials.location_idx[nb]),
-    ],
-    "longitude_range" => [
-        minimum(paraspace_lon[li] for li in trials.location_idx[nb]),
-        maximum(paraspace_lon[li] for li in trials.location_idx[nb]),
-    ],
-    "depth_range" => [
-        minimum(paraspace_depth[li] for li in trials.location_idx[nb]),
-        maximum(paraspace_depth[li] for li in trials.location_idx[nb]),
-    ],
+    "strike_std" => circular_strike_std(nb_strikes, best.strike),
+    "dip_std" => safe_std(nb_dips),
+    "rake_std" => safe_std(nb_rakes),
+    "iso_std" => safe_std(nb_isos),
+    "clvd_std" => safe_std(nb_clvds),
+    "latitude_range" => [minimum(nb_lats), maximum(nb_lats)],
+    "longitude_range" => [minimum(nb_lons), maximum(nb_lons)],
+    "depth_range" => [minimum(nb_depths), maximum(nb_depths)],
     "freq_test_misfit_curve" => fill(NaN, 1, 1),
 )
 
@@ -440,7 +504,6 @@ for (ri, m) in enumerate(modules)
     vals = misfits_best[m]
     mids = get(misfit_channel_id, m, String[])
     if !isempty(mids) && length(mids) == length(vals)
-        # Channel-indexed objectives may apply to more than one phase/band group (e.g. PSR).
         target_keys = module_target_keys(cfg, m)
         for pkey_target in target_keys
             for (ei, c) in enumerate(mids)
@@ -449,7 +512,6 @@ for (ri, m) in enumerate(modules)
             end
         end
     elseif isempty(mids) && length(vals) == length(uniq_stations)
-        # Native station-level objective aligned with /station/id (for example StdDev).
         for (pi, st) in enumerate(stations_phase)
             si = get(station_pos, st, nothing)
             si !== nothing && (misfit_per_module[ri, pi] = vals[si])
@@ -457,7 +519,6 @@ for (ri, m) in enumerate(modules)
     end
 end
 
-# Cross-correlation, signed time shift, and lag-aligned energies at best_idx.
 cross_corr = fill(NaN, n_phases)
 time_shift = fill(NaN, n_phases)
 obs_energy_phase = fill(NaN, n_phases)
@@ -496,7 +557,6 @@ solution["magnitude"] = mag.magnitude
 solution["magnitude_method"] = mag.method
 uncertainty["magnitude_std"] = mag.magnitude_std
 
-# Derive origin time shift from signed phase lags (positive lag = later arrival = later origin).
 valid_shifts = filter(isfinite, time_shift)
 origin_time_shift = isempty(valid_shifts) ? 0.0 : mean(valid_shifts)
 origin_time_std = length(valid_shifts) >= 2 ? std(valid_shifts) : 0.0
@@ -567,7 +627,7 @@ per_station_summary = Dict{String, Any}(
 # === 7. summary ===
 summary = Dict{String, Any}(
     "total_iterations" => Int32(iter_n + 1),
-    "total_trials" => Int32(n_trials),
+    "total_trials" => Int64(n_trials),
     "convergence_reason" => "single iteration",
 )
 
@@ -603,7 +663,7 @@ text_result = Dict{String, Any}(
         ),
     ),
 )
-text_path = joinpath(data_dir, "result.toml")
+text_path = joinpath(run_dir, "result.toml")
 open(text_path, "w") do io
     TOML.print(io, text_result)
 end

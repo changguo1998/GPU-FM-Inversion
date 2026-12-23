@@ -16,9 +16,11 @@ function resolve_data_dir()::String
     if !isempty(ARGS) && !isempty(strip(ARGS[1]))
         return abspath(ARGS[1])
     end
+    run_dir = strip(get(ENV, "RUN_DIR", ""))
+    !isempty(run_dir) && return abspath(run_dir)
     env_dir = strip(get(ENV, "DATA_DIR", ""))
     !isempty(env_dir) && return abspath(env_dir)
-    error("Usage: DATA_DIR=<dir> julia scripts/report.jl [<dir>]")
+    error("Usage: [RUN_DIR=<dir>] DATA_DIR=<dir> julia scripts/report.jl [<dir>]")
 end
 
 """Return true when a scalar or nested vector contains only missing or non-finite floats."""

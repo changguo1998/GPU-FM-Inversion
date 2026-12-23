@@ -132,6 +132,27 @@ include("test_util.jl")
                     env = Dict("DATA_DIR" => "   "),
                 )
                 @test !bad_run.ok
+
+                # RUN_DIR takes precedence over DATA_DIR; ARGS[1] beats both.
+                mktempdir() do dir_run
+                    open(joinpath(dir_run, "result.toml"), "w") do io
+                        TOML.print(
+                            io,
+                            Dict("format_version" => 1, "solution" => Dict("strike" => 77.0)),
+                        )
+                    end
+                    r_rundir = run_stage_script(
+                        joinpath("scripts", "report.jl"),
+                        String[];
+                        env = Dict("DATA_DIR" => dir_env, "RUN_DIR" => dir_run),
+                    )
+                    @test r_rundir.ok
+                    @test occursin(
+                        "| Strike (deg) | 77 |",
+                        read(joinpath(dir_run, "report.md"), String),
+                    )
+                    @test !isfile(joinpath(dir_env, "report.md"))
+                end
             end
         end
     end

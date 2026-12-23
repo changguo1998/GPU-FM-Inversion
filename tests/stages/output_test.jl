@@ -1,9 +1,8 @@
 # output_test.jl — Stage 5 (output) tests.
 #
-# Chains input → forward → assess on a small trial set, then runs output.jl
-# and checks `output.h5` against assess aggregation: `/solution` best
-# trial == argmin hierarchical sum, `/per_phase` cross_correlation == cc_max at
-# best, `/uncertainty` fields, `/summary` counts.
+# Chains input → forward → assess (compact Top-K) on virtual /plan, then runs
+# output.jl and checks output.h5 against assess aggregation, online STF
+# magnitude estimation, uncertainty decoding, and precedence rules.
 #
 # Usage:
 #   julia --project=. tests/stages/output_test.jl
@@ -27,9 +26,9 @@ include("test_util.jl")
 
         db = joinpath(dir, "database.h5")
         status_dir = joinpath(dir, "status")
-        mkpath(status_dir)
-        status0 = joinpath(status_dir, "status_0.h5")
-        mv(joinpath(dir, "status_0.h5"), status0)
+        plan0 = joinpath(status_dir, "plan_0.h5")
+        inter0 = joinpath(status_dir, "intermediates_0.h5")
+        assess0 = joinpath(status_dir, "assess_0.h5")
 
         # 144-trial set covering iso, clvd, locations, and all three STF durations.
         strat = IO.Strategy(
@@ -43,12 +42,17 @@ include("test_util.jl")
             Int32[1, 2, 3],
             Int32(0),
         )
-        trials = Search.generate_trials(strat)
-        IO.write_trials(status0, trials)
-        N_trials = length(trials.strike_idx)
+        plan = Search.plan_from_strategy(strat)
+        IO.write_plan(plan0, plan)
+        N_trials = Int(Search.plan_n_trials(plan))
+        @test N_trials == 144
 
-        @test run_forward(db, status0).ok
-        @test run_stage_script(joinpath("scripts", "assess.jl"), [db, status0]).ok
+        @test run_forward(db, plan0, inter0).ok
+        # Use top-k >= N_trials so mutation tests can move best_idx to trial 1.
+        @test run_stage_script(
+            joinpath("scripts", "assess.jl"),
+            ["--top-k", "200", db, plan0, inter0, assess0],
+        ).ok
 
         out = run_stage_script(
             joinpath("scripts", "output.jl"),
@@ -78,44 +82,39 @@ include("test_util.jl")
             global _STA_IDX =
                 vcat(Int.(read(f["/XcorrP/station_idx"])), Int.(read(f["/XcorrS/station_idx"])))
         end
-        h5open(status0, "r") do f
-            global _MISFIT_P = read(f["/misfits/XcorrP"])  # [entries × trials]
-            global _MISFIT_S = read(f["/misfits/XcorrS"])
-            global _TS = read(f["/trials/strike_idx"])
-            global _TD = read(f["/trials/dip_idx"])
-            global _TR = read(f["/trials/rake_idx"])
-            global _TISO = read(f["/trials/iso_idx"])
-            global _TCLVD = read(f["/trials/clvd_idx"])
-            global _TLOC = read(f["/trials/location_idx"])
-            global _TDURATION = read(f["/trials/duration_idx"])
-            global _CCMAX_P = read(f["/intermediates/XcorrP/cc_max"])  # [trials × entries]
-            global _CCMAX_S = read(f["/intermediates/XcorrS/cc_max"])
-            global _CCMAX = hcat(_CCMAX_P, _CCMAX_S)
-            global _LAG_P = read(f["/intermediates/XcorrP/best_lag"])
-            global _LAG_S = read(f["/intermediates/XcorrS/best_lag"])
-            global _LAG = hcat(_LAG_P, _LAG_S)
+        h5open(assess0, "r") do f
             global _TOTAL = read(f["/aggregate/total"])
+            global _TK_IDS = Int64.(read(f["/top_k/trial_idx"]))
             global _PSR_CHANNEL = String.(read(f["/misfit_index/Psr/channel_id"]))
-            global _STATION_TOTAL = read(f["/aggregate/station/total"])
+            global _BEST_IDX = argmin(_TOTAL)
+            global _K_POS = only(findall(==(Int64(_BEST_IDX)), _TK_IDS))
+            global _CCMAX_P = Float64.(read(f["/top_k/intermediates/XcorrP/cc_max"])[:, _K_POS])
+            global _CCMAX_S = Float64.(read(f["/top_k/intermediates/XcorrS/cc_max"])[:, _K_POS])
+            global _CCMAX = vcat(_CCMAX_P, _CCMAX_S)
+            global _LAG_P = Float64.(read(f["/top_k/intermediates/XcorrP/best_lag"])[:, _K_POS])
+            global _LAG_S = Float64.(read(f["/top_k/intermediates/XcorrS/best_lag"])[:, _K_POS])
+            global _LAG = vcat(_LAG_P, _LAG_S)
+            global _STATION_TOTAL = read(f["/top_k/station_total"])[:, _K_POS]
         end
-        best_idx = argmin(_TOTAL)
-        expected_shifts = [Float64(_LAG[best_idx, i]) * _DT[_STA_IDX[i]] for i in eachindex(_CH)]
+        best_idx = _BEST_IDX
+        best_dec = Search.decode_trial(plan, best_idx)
+        expected_shifts = [Float64(_LAG[i]) * _DT[_STA_IDX[i]] for i in eachindex(_CH)]
 
         @testset "output.h5 schema" begin
             h5open(joinpath(dir, "output.h5"), "r") do f
                 @testset "/solution" begin
                     s = f["/solution"]
-                    @test haskey(s, "strike") && read(s["strike"]) ≈ _STRIKE[_TS[best_idx]]
-                    @test read(s["dip"]) ≈ _DIP[_TD[best_idx]]
-                    @test read(s["rake"]) ≈ _RAKE[_TR[best_idx]]
-                    @test read(s["iso"]) ≈ _ISO[_TISO[best_idx]]
-                    @test read(s["clvd"]) ≈ _CLVD[_TCLVD[best_idx]]
-                    @test read(s["latitude"]) ≈ _LAT[_TLOC[best_idx]]
-                    @test read(s["longitude"]) ≈ _LON[_TLOC[best_idx]]
-                    @test read(s["depth"]) ≈ _DEPTH[_TLOC[best_idx]]
-                    @test read(s["location_idx"]) == _TLOC[best_idx]
-                    @test read(s["duration"]) ≈ _DURATION[_TDURATION[best_idx]]
-                    @test read(s["duration_idx"]) == _TDURATION[best_idx]
+                    @test read(s["strike"]) ≈ _STRIKE[best_dec.strike_idx]
+                    @test read(s["dip"]) ≈ _DIP[best_dec.dip_idx]
+                    @test read(s["rake"]) ≈ _RAKE[best_dec.rake_idx]
+                    @test read(s["iso"]) ≈ _ISO[best_dec.iso_idx]
+                    @test read(s["clvd"]) ≈ _CLVD[best_dec.clvd_idx]
+                    @test read(s["latitude"]) ≈ _LAT[best_dec.location_idx]
+                    @test read(s["longitude"]) ≈ _LON[best_dec.location_idx]
+                    @test read(s["depth"]) ≈ _DEPTH[best_dec.location_idx]
+                    @test read(s["location_idx"]) == best_dec.location_idx
+                    @test read(s["duration"]) ≈ _DURATION[best_dec.duration_idx]
+                    @test read(s["duration_idx"]) == best_dec.duration_idx
                     @test read(s["misfit"]) ≈ _TOTAL[best_idx] atol = 1e-12
                     @test read(s["origin_time_shift"]) ≈ mean(expected_shifts) atol = 1e-12
                     @test !isempty(String(read(s["origin_time"])))
@@ -141,7 +140,7 @@ include("test_util.jl")
                     @test haskey(u, "depth_range") && length(read(u["depth_range"])) == 2
                     @test haskey(u, "magnitude_std") && isfinite(read(u["magnitude_std"]))
                     @test haskey(u, "origin_time_std") && isfinite(read(u["origin_time_std"]))
-                    @test all(v -> isfinite(v), read(u["strike_std"]))
+                    @test isfinite(read(u["strike_std"]))
                 end
 
                 @testset "/per_phase" begin
@@ -150,11 +149,9 @@ include("test_util.jl")
                     @test pids == _CH
                     cc = read(pp["cross_correlation"])
                     @test length(cc) == length(pids)
-                    # cross_correlation column == cc_max at best trial (per phase)
-                    @test cc ≈ _CCMAX[best_idx, :] atol = 1e-12
+                    @test cc ≈ _CCMAX atol = 1e-12
                     ts = read(pp["time_shift"])
                     @test ts ≈ expected_shifts atol = 1e-12
-                    # Every objective gets a row; channel-aligned bases populate phase columns.
                     mpm = read(pp["misfit_per_module"])
                     @test size(mpm, 1) == 6
                     @test size(mpm, 2) == length(pids)
@@ -173,9 +170,9 @@ include("test_util.jl")
                     for (ri, name) in
                         enumerate(["LagP", "LagS", "PolarityP", "Psr", "XcorrP", "XcorrS"],)
                         expected = zeros(3)
-                        h5open(status0, "r") do status
-                            values = read(status["/misfits/$name"])[:, best_idx]
-                            station_idx = read(status["/misfit_index/$name/station_idx"])
+                        h5open(assess0, "r") do af
+                            values = read(af["/top_k/misfits/$name"])[:, _K_POS]
+                            station_idx = read(af["/misfit_index/$name/station_idx"])
                             name in ("LagP", "LagS") && (values = abs.(values))
                             for (value, si) in zip(values, station_idx)
                                 expected[si] += value
@@ -183,13 +180,14 @@ include("test_util.jl")
                         end
                         @test mpm[ri, :] ≈ expected
                     end
-                    @test read(ps["misfit_total"]) ≈ _STATION_TOTAL[:, best_idx]
+                    @test read(ps["misfit_total"]) ≈ _STATION_TOTAL
                 end
 
                 @testset "/summary" begin
                     s = f["/summary"]
                     @test read(s["total_trials"]) == N_trials
                     @test read(s["total_iterations"]) >= 1
+                    @test read(s["total_trials"]) isa Int64
                 end
             end
         end
@@ -199,11 +197,11 @@ include("test_util.jl")
             @test isfile(txt)
             parsed = TOML.parsefile(txt)
             @test parsed["format_version"] == 1
-            @test parsed["solution"]["duration"] ≈ _DURATION[_TDURATION[best_idx]]
-            @test parsed["solution"]["iso"] ≈ _ISO[_TISO[best_idx]]
-            @test parsed["solution"]["clvd"] ≈ _CLVD[_TCLVD[best_idx]]
-            @test parsed["solution"]["latitude"] ≈ _LAT[_TLOC[best_idx]]
-            @test parsed["solution"]["longitude"] ≈ _LON[_TLOC[best_idx]]
+            @test parsed["solution"]["duration"] ≈ _DURATION[best_dec.duration_idx]
+            @test parsed["solution"]["iso"] ≈ _ISO[best_dec.iso_idx]
+            @test parsed["solution"]["clvd"] ≈ _CLVD[best_dec.clvd_idx]
+            @test parsed["solution"]["latitude"] ≈ _LAT[best_dec.location_idx]
+            @test parsed["solution"]["longitude"] ≈ _LON[best_dec.location_idx]
             @test parsed["solution"]["origin_time_shift"] ≈ mean(expected_shifts) atol = 1e-12
             @test parsed["solution"]["magnitude_method"] == "rms_median"
             @test isfinite(parsed["solution"]["scalar_moment"]) &&
@@ -226,10 +224,12 @@ include("test_util.jl")
             sub_status = joinpath(sub, "status")
             mkpath(sub_status)
             db_sub = joinpath(sub, "database.h5")
-            st_sub = joinpath(sub_status, "status_0.h5")
+            p_sub = joinpath(sub_status, "plan_0.h5")
+            a_sub = joinpath(sub_status, "assess_0.h5")
             cp(db, db_sub; force = true)
-            cp(status0, st_sub; force = true)
-            return sub, db_sub, st_sub
+            cp(plan0, p_sub; force = true)
+            cp(assess0, a_sub; force = true)
+            return sub, db_sub, p_sub, a_sub
         end
 
         function _replace_dset!(path, dset, value)
@@ -240,10 +240,11 @@ include("test_util.jl")
         end
 
         @testset "single-trial neighborhood and negative best misfit" begin
-            sub_a, _, st_a = _clone_data_dir("case_single")
+            sub_a, _, _, a_a = _clone_data_dir("case_single")
+            d1 = Search.decode_trial(plan, 1)
             tot_a = fill(10.0, N_trials)
             tot_a[1] = 0.0
-            _replace_dset!(st_a, "/aggregate/total", tot_a)
+            _replace_dset!(a_a, "/aggregate/total", tot_a)
             r_a = run_stage_script(
                 joinpath("scripts", "output.jl"),
                 String[];
@@ -257,16 +258,17 @@ include("test_util.jl")
                 @test read(u["rake_std"]) == 0.0
                 @test read(u["iso_std"]) == 0.0
                 @test read(u["clvd_std"]) == 0.0
-                @test read(u["latitude_range"]) == [_LAT[_TLOC[1]], _LAT[_TLOC[1]]]
-                @test read(u["longitude_range"]) == [_LON[_TLOC[1]], _LON[_TLOC[1]]]
-                @test read(u["depth_range"]) == [_DEPTH[_TLOC[1]], _DEPTH[_TLOC[1]]]
+                @test read(u["latitude_range"]) == [_LAT[d1.location_idx], _LAT[d1.location_idx]]
+                @test read(u["longitude_range"]) == [_LON[d1.location_idx], _LON[d1.location_idx]]
+                @test read(u["depth_range"]) == [_DEPTH[d1.location_idx], _DEPTH[d1.location_idx]]
             end
 
-            sub_b, _, st_b = _clone_data_dir("case_neg")
+            sub_b, _, _, a_b = _clone_data_dir("case_neg")
+            d2 = Search.decode_trial(plan, 2)
             tot_b = fill(10.0, N_trials)
             tot_b[1] = -2.0
             tot_b[2] = -1.95
-            _replace_dset!(st_b, "/aggregate/total", tot_b)
+            _replace_dset!(a_b, "/aggregate/total", tot_b)
             r_b = run_stage_script(
                 joinpath("scripts", "output.jl"),
                 String[];
@@ -275,22 +277,41 @@ include("test_util.jl")
             @test r_b.ok
             h5open(joinpath(sub_b, "output.h5"), "r") do f
                 @test read(f["/solution/misfit"]) ≈ -2.0 atol = 1e-12
-                @test read(f["/uncertainty/strike_std"]) ≈ std(_STRIKE[_TS[1:2]]) atol = 1e-12
+                @test read(f["/uncertainty/strike_std"]) ≈
+                      std([_STRIKE[d1.strike_idx], _STRIKE[d2.strike_idx]]) atol = 1e-12
             end
         end
 
         @testset "circular strike_std across 0/360 wrap" begin
-            sub_c, _, st_c = _clone_data_dir("case_wrap")
+            sub_c = joinpath(dir, "case_wrap")
+            sub_st = joinpath(sub_c, "status")
+            mkpath(sub_st)
+            cp(db, joinpath(sub_c, "database.h5"); force = true)
             i0 = only(findall(==(0.0), _STRIKE))
             i355 = only(findall(==(355.0), _STRIKE))
             i5 = only(findall(==(5.0), _STRIKE))
             i180 = only(findall(==(180.0), _STRIKE))
-            s_idx_new = copy(_TS)
-            s_idx_new[1:4] .= Int32[i0, i355, i5, i180]
-            _replace_dset!(st_c, "/trials/strike_idx", s_idx_new)
-            tot_c = fill(50.0, N_trials)
-            tot_c[1:3] .= [1.0, 1.01, 1.02]
-            _replace_dset!(st_c, "/aggregate/total", tot_c)
+            wrap_plan = IO.Plan(
+                Int32[i0, i355, i5, i180],
+                Int32[1],
+                Int32[1],
+                Int32[1],
+                Int32[1],
+                Int32[1],
+                Int32[1],
+                Int32[1],
+                Int32(0),
+            )
+            p_c = joinpath(sub_st, "plan_0.h5")
+            i_c = joinpath(sub_st, "intermediates_0.h5")
+            a_c = joinpath(sub_st, "assess_0.h5")
+            IO.write_plan(p_c, wrap_plan)
+            @test run_forward(joinpath(sub_c, "database.h5"), p_c, i_c).ok
+            @test run_stage_script(
+                joinpath("scripts", "assess.jl"),
+                [joinpath(sub_c, "database.h5"), p_c, i_c, a_c],
+            ).ok
+            _replace_dset!(a_c, "/aggregate/total", [1.0, 1.01, 1.02, 50.0])
 
             r_c = run_stage_script(
                 joinpath("scripts", "output.jl"),
@@ -304,7 +325,8 @@ include("test_util.jl")
         end
 
         @testset "custom Xcorr module names and station-level module" begin
-            sub_m, db_m, st_m = _clone_data_dir("case_custom")
+            sub_m, db_m, _, a_m = _clone_data_dir("case_custom")
+            # Keep deduplicated /XcorrP DB group (intermediate_key == "XcorrP") and rename config module.
             h5open(db_m, "r+") do f
                 mods = String.(read(f["/config/misfit_modules"]))
                 mods_new = [m == "XcorrP" ? "WaveformP" : m for m in mods]
@@ -313,7 +335,6 @@ include("test_util.jl")
                 f["/config/misfit_modules"] = mods_new
 
                 HDF5.move_link(f, "/config/XcorrP", f, "/config/WaveformP")
-                HDF5.move_link(f, "/XcorrP", f, "/WaveformP")
                 for m in mods
                     bpath = "/config/$m/bases"
                     haskey(f, bpath) || continue
@@ -331,12 +352,13 @@ include("test_util.jl")
             end
 
             rel_vals = [0.1, 0.2, 0.3]
-            rel_mat = zeros(Float64, 3, N_trials)
-            rel_mat[:, best_idx] .= rel_vals
-            h5open(st_m, "r+") do f
-                HDF5.move_link(f, "/misfits/XcorrP", f, "/misfits/WaveformP")
+            h5open(a_m, "r+") do f
+                HDF5.move_link(f, "/top_k/misfits/XcorrP", f, "/top_k/misfits/WaveformP")
                 HDF5.move_link(f, "/misfit_index/XcorrP", f, "/misfit_index/WaveformP")
-                f["/misfits/RelShift"] = rel_mat
+                k_cnt = length(read(f["/top_k/trial_idx"]))
+                rel_mat = zeros(Float64, 3, k_cnt)
+                rel_mat[:, _K_POS] .= rel_vals
+                f["/top_k/misfits/RelShift"] = rel_mat
             end
 
             r_m = run_stage_script(
@@ -365,8 +387,8 @@ include("test_util.jl")
         end
 
         @testset "all non-finite aggregate misfit fails cleanly" begin
-            sub_nf, _, st_nf = _clone_data_dir("case_all_inf")
-            _replace_dset!(st_nf, "/aggregate/total", fill(Inf, N_trials))
+            sub_nf, _, _, a_nf = _clone_data_dir("case_all_inf")
+            _replace_dset!(a_nf, "/aggregate/total", fill(Inf, N_trials))
             r_nf = run_stage_script(
                 joinpath("scripts", "output.jl"),
                 String[];
@@ -380,9 +402,8 @@ include("test_util.jl")
                 (read(f["/solution/scalar_moment"]), read(f["/solution/magnitude"]))
             end
 
-            # All 4 methods via CLI flag.
             for m in MT.MAGNITUDE_METHODS
-                sub_mm, _, _ = _clone_data_dir("case_mm_$m")
+                sub_mm, _, _, _ = _clone_data_dir("case_mm_$m")
                 r_mm = run_stage_script(
                     joinpath("scripts", "output.jl"),
                     ["--magnitude-method", m];
@@ -396,8 +417,7 @@ include("test_util.jl")
                 end
             end
 
-            # Precedence: CLI > ENV > DB, plus --gf-moment scaling.
-            sub_p, db_p, _ = _clone_data_dir("case_prec")
+            sub_p, db_p, _, _ = _clone_data_dir("case_prec")
             _replace_dset!(db_p, "/config/magnitude_method", "rms_mean")
             _replace_dset!(db_p, "/config/gf_moment", 1.0e10)
 
@@ -436,8 +456,7 @@ include("test_util.jl")
                     1e-12
             end
 
-            # Legacy DB without /config/gf_moment or /config/magnitude_method falls back cleanly.
-            sub_leg, db_leg, _ = _clone_data_dir("case_legacy_mag")
+            sub_leg, db_leg, _, _ = _clone_data_dir("case_legacy_mag")
             h5open(db_leg, "r+") do f
                 delete_object(f, "/config/gf_moment")
                 delete_object(f, "/config/magnitude_method")
@@ -453,7 +472,6 @@ include("test_util.jl")
                 @test read(f["/solution/scalar_moment"]) ≈ base_m0 rtol = 1e-12
             end
 
-            # Invalid method fails cleanly.
             r_bad = run_stage_script(
                 joinpath("scripts", "output.jl"),
                 ["--magnitude-method", "no_such_method"];

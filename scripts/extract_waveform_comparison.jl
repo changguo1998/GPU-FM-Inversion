@@ -4,27 +4,22 @@ using HDF5
 using LinearAlgebra
 using Printf
 using IO
+using Search
 using Signal
 
-length(ARGS) == 4 || error(
-    "usage: extract_waveform_comparison.jl <database.h5> <status.h5> <output.h5> <output-dir>",
+length(ARGS) == 5 || error(
+    "usage: extract_waveform_comparison.jl <database.h5> <plan_N.h5> <assess_N.h5> <output.h5> <output-dir>",
 )
 
-database_path, status_path, result_path, output_dir = ARGS
+database_path, plan_path, assess_path, result_path, output_dir = ARGS
 mkpath(output_dir)
 
-function best_trial_row(
-    status::HDF5.File,
-    path::String,
-    best_index::Int,
-    trial_count::Int,
-    channel_count::Int,
-)
-    haskey(status, path) || error("missing intermediate dataset $path")
-    dset = status[path]
-    ndims(dset) == 2 && size(dset) == (trial_count, channel_count) ||
-        error("unexpected shape for $path: $(size(dset))")
-    return vec(dset[best_index, :])
+function best_topk_col(assess::HDF5.File, path::String, k_pos::Int, channel_count::Int)
+    haskey(assess, path) || error("missing top-k intermediate dataset $path")
+    dset = assess[path]
+    ndims(dset) == 2 && size(dset, 1) == channel_count && 1 <= k_pos <= size(dset, 2) ||
+        error("unexpected shape for $path: $(size(dset)) (expected ($channel_count, >=$k_pos))")
+    return vec(dset[:, k_pos])
 end
 
 function intermediate_key(mcfg)::String
@@ -36,11 +31,17 @@ function intermediate_key(mcfg)::String
     return key
 end
 
-function active_base_names(cfg, status::HDF5.File)::Set{String}
-    haskey(status, "/misfits") || return Set{String}()
+function active_base_names(cfg, assess::HDF5.File)::Set{String}
+    eval_modules = if haskey(assess, "/meta/modules")
+        String.(read(assess["/meta/modules"]))
+    elseif haskey(assess, "/top_k/misfits")
+        String.(keys(assess["/top_k/misfits"]))
+    else
+        return Set{String}()
+    end
     visited = Set{String}()
     bases = Set{String}()
-    stack = String.(keys(status["/misfits"]))
+    stack = copy(eval_modules)
     while !isempty(stack)
         m_name = pop!(stack)
         m_name in visited && continue
@@ -58,10 +59,10 @@ function active_base_names(cfg, status::HDF5.File)::Set{String}
     return bases
 end
 
-function discover_phase_modules(cfg, database::HDF5.File, status::HDF5.File)
+function discover_phase_modules(cfg, database::HDF5.File, assess::HDF5.File)
     all_names =
         haskey(cfg, "misfit_modules") ? String.(cfg["misfit_modules"]) : sort(collect(keys(cfg)))
-    active = active_base_names(cfg, status)
+    active = active_base_names(cfg, assess)
     preferred = [n for n in all_names if n in active]
     candidate_names = isempty(preferred) ? all_names : preferred
     found = Dict{String, NamedTuple{(:name, :phase, :key), Tuple{String, String, String}}}()
@@ -73,10 +74,11 @@ function discover_phase_modules(cfg, database::HDF5.File, status::HDF5.File)
         String(get(mcfg, "operator", "")) == "Xcorr" || continue
         phase = String(get(mcfg, "phase", ""))
         phase in ("P", "S") || continue
-        haskey(database, "/$m_name") || continue
+        key = intermediate_key(mcfg)
+        haskey(database, "/$key") || continue
         is_full = isempty(String(get(mcfg, "channel", "")))
         if !haskey(found, phase) || (is_full && !found_is_full[phase])
-            found[phase] = (name = m_name, phase = phase, key = intermediate_key(mcfg))
+            found[phase] = (name = m_name, phase = phase, key = key)
             found_is_full[phase] = is_full
         end
     end
@@ -124,28 +126,30 @@ function component_name(channel_id)
     return parts[end]
 end
 
-total, location_indices, frequency_indices, duration_indices = h5open(status_path, "r") do file
-    (
-        Float64.(read(file["/aggregate/total"])),
-        Int.(read(file["/trials/location_idx"])),
-        Int.(read(file["/trials/freq_idx"])),
-        Int.(read(file["/trials/duration_idx"])),
-    )
+plan = IO.read_plan(plan_path)
+trial_count = Int(Search.plan_n_trials(plan))
+trial_count > 0 || error("plan has no trials")
+
+total, top_k_ids = h5open(assess_path, "r") do file
+    (Float64.(read(file["/aggregate/total"])), Int64.(read(file["/top_k/trial_idx"])))
 end
-trial_count = length(total)
-trial_count > 0 || error("status has no trials")
+length(total) == trial_count || error("assess /aggregate/total length != plan N_trials")
 best_index = argmin(total)
 isfinite(total[best_index]) || error("all trials have non-finite aggregate misfit")
-location_index = location_indices[best_index]
-frequency_index = frequency_indices[best_index]
-duration_index = duration_indices[best_index]
+k_pos = findfirst(==(Int64(best_index)), top_k_ids)
+k_pos !== nothing || error("best trial #$best_index not found in /top_k/trial_idx")
+
+best_dec = Search.decode_trial(plan, best_index)
+location_index = Int(best_dec.location_idx)
+frequency_index = Int(best_dec.freq_idx)
+duration_index = Int(best_dec.duration_idx)
 
 moment_tensor, result_misfit = h5open(result_path, "r") do file
     (Float64.(read(file["/solution/moment_tensor"])), Float64(read(file["/solution/misfit"])))
 end
 length(moment_tensor) == 6 || error("solution moment tensor must have six components")
 isapprox(total[best_index], result_misfit; atol = 1e-10, rtol = 1e-10) ||
-    error("best status misfit does not match output.h5")
+    error("best assess misfit does not match output.h5")
 
 cfg = IO.read_config(database_path)
 component_order = ["Z", "N", "E"]
@@ -162,8 +166,8 @@ h5open(database_path, "r") do database
     frequencies = Float64.(read(database["/paraspace/frequency"]))
     durations = Float64.(read(database["/paraspace/duration"]))
     duration = durations[duration_index]
-    h5open(status_path, "r") do status
-        phase_modules = discover_phase_modules(cfg, database, status)
+    h5open(assess_path, "r") do assess
+        phase_modules = discover_phase_modules(cfg, database, assess)
         for phase in ("P", "S")
             if !haskey(phase_modules, phase)
                 for station_index in eachindex(station_ids)
@@ -173,13 +177,13 @@ h5open(database_path, "r") do database
             end
             spec = phase_modules[phase]
             module_name = spec.name
-            module_path = "/$module_name"
+            group_path = "/$(spec.key)"
             pick_times = String.(read(database["/station/$(phase)_time"]))
-            channel_ids = String.(read(database["$module_path/channel_id"]))
-            station_indices = Int.(read(database["$module_path/station_idx"]))
+            channel_ids = String.(read(database["$group_path/channel_id"]))
+            station_indices = Int.(read(database["$group_path/station_idx"]))
             channel_count = length(channel_ids)
             length(station_indices) == channel_count ||
-                error("$module_name channel and station indices differ in length")
+                error("$(spec.key) channel and station indices differ in length")
 
             trim = Float64.(read(database["/config/$module_name/trim"]))
             band_low_indices = Int.(read(database["/config/$module_name/band_low"]))
@@ -191,15 +195,14 @@ h5open(database_path, "r") do database
             low_frequency = frequencies[band_low_indices[local_frequency_index]]
             high_frequency = frequencies[band_high_indices[local_frequency_index]]
 
-            saved_observed = Float64.(read(database["$module_path/obs/$local_frequency_index/obs"]))
+            saved_observed = Float64.(read(database["$group_path/obs/$local_frequency_index/obs"]))
             size(saved_observed, 1) == channel_count ||
-                error("unexpected $module_name observation shape: $(size(saved_observed))")
+                error("unexpected $(spec.key) observation shape: $(size(saved_observed))")
 
-            lag_path = "/intermediates/$(spec.key)/best_lag"
-            cc_path = "/intermediates/$(spec.key)/cc_max"
-            lags = Int.(best_trial_row(status, lag_path, best_index, trial_count, channel_count))
-            correlations =
-                Float64.(best_trial_row(status, cc_path, best_index, trial_count, channel_count))
+            lag_path = "/top_k/intermediates/$(spec.key)/best_lag"
+            cc_path = "/top_k/intermediates/$(spec.key)/cc_max"
+            lags = Int.(best_topk_col(assess, lag_path, k_pos, channel_count))
+            correlations = Float64.(best_topk_col(assess, cc_path, k_pos, channel_count))
             sample_count = size(saved_observed, 2)
             ref_dt = isempty(station_indices) ? station_dt[1] : station_dt[station_indices[1]]
 
@@ -222,7 +225,7 @@ h5open(database_path, "r") do database
                 pre_samples = max(1, round(Int, abs(trim[1]) / high_frequency / dt))
                 post_samples = max(1, round(Int, abs(trim[2]) / high_frequency / dt))
                 pre_samples + post_samples + 1 == sample_count || error(
-                    "$module_name window length does not match station $(station_ids[station_index])",
+                    "$(spec.key) window length does not match station $(station_ids[station_index])",
                 )
                 time = ((1:sample_count) .- (pre_samples + 1)) .* dt
                 panel = fill(NaN, sample_count, 7)
@@ -237,7 +240,7 @@ h5open(database_path, "r") do database
                     )
                     isempty(matches) && continue
                     length(matches) == 1 || error(
-                        "$module_name has duplicate $component channels for $(station_ids[station_index])",
+                        "$(spec.key) has duplicate $component channels for $(station_ids[station_index])",
                     )
                     channel = only(matches)
                     channel_id = channel_ids[channel]
@@ -253,9 +256,8 @@ h5open(database_path, "r") do database
                         high_frequency;
                         order = filter_order,
                     )
+                    # Match input.jl + forward online STF order: preprocess first, then STF convolve.
                     for column in axes(greens_full, 2)
-                        greens_full[:, column] =
-                            Signal.convolve_gaussian_stf(greens_full[:, column], duration, dt)
                         greens_full[:, column] = Signal.preprocess_waveform!(
                             greens_full[:, column],
                             dt,
@@ -263,6 +265,8 @@ h5open(database_path, "r") do database
                             high_frequency;
                             order = filter_order,
                         )
+                        greens_full[:, column] =
+                            Signal.convolve_gaussian_stf(greens_full[:, column], duration, dt)
                     end
                     synthetic_full = greens_full * moment_tensor
                     begin_time = IO.parse_time_iso(station_begin_time[station_index])
@@ -281,14 +285,14 @@ h5open(database_path, "r") do database
                         lags[channel],
                     )
                     isapprox(obs, vec(saved_observed[channel, :]); atol = 1e-12, rtol = 1e-12) ||
-                        error("$module_name $channel_id observation preprocessing mismatch")
+                        error("$(spec.key) $channel_id observation preprocessing mismatch")
                     window = (arrival_sample - pre_samples):(arrival_sample + post_samples)
                     inversion_aligned = shift_synthetic(synthetic_full[window], lags[channel])
                     recovered_cc = correlation(obs, inversion_aligned)
-                    # Allow FP32 forward rounding (<=1e-5) while still catching 1-sample shifts.
+                    # Allow FP32 cc_max/forward rounding (<=1e-5) while still catching 1-sample shifts.
                     isapprox(recovered_cc, correlations[channel]; atol = 1e-4, rtol = 1e-4) ||
                         error(
-                            "$module_name $channel_id alignment mismatch: " *
+                            "$(spec.key) $channel_id alignment mismatch: " *
                             "stored=$(correlations[channel]), recovered=$recovered_cc",
                         )
 

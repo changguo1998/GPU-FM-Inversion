@@ -96,3 +96,73 @@ end
     @test rev_result.channel_total == result.channel_total
     @test rev_result.station_total == result.station_total
 end
+
+@testset "Chunked hierarchical sum equivalence" begin
+    n_trials = 10
+    objective_values = Dict(
+        :PhaseA => [Float64(t) * (isodd(t) ? 1.0 : -1.0) for _ in 1:2, t in 1:n_trials],
+        :PhaseB => [0.5 * t for _ in 1:1, t in 1:n_trials],
+        :Channel => [t == 4 ? NaN : 10.0 * t for _ in 1:1, t in 1:n_trials],
+        :Station => [t == 7 ? Inf : 100.0 * t for _ in 1:2, t in 1:n_trials],
+    )
+    objective_values[:PhaseA][1, 5] = NaN
+    objective_values[:PhaseA][2, 5] = Inf
+    objective_values[:PhaseB][1, 5] = NaN
+    objective_values[:Channel][1, 5] = NaN
+    objective_values[:Station][:, 5] .= NaN
+
+    channel_ids =
+        Dict(:PhaseA => ["NET.A.Z", "NET.B.Z"], :PhaseB => ["NET.A.Z"], :Channel => ["NET.A.Z"])
+    station_indices = Dict(:PhaseA => Int32[1, 2], :PhaseB => Int32[1], :Channel => Int32[1])
+    levels = Dict(:PhaseA => :phase, :PhaseB => :phase, :Channel => :channel, :Station => :station)
+    abs_mods = Set([:PhaseA])
+
+    full = Aggregate.hierarchical_sum(
+        objective_values,
+        channel_ids,
+        station_indices,
+        levels,
+        2;
+        absolute_modules = abs_mods,
+    )
+
+    plan = Aggregate.build_hierarchical_plan(
+        keys(objective_values),
+        channel_ids,
+        station_indices,
+        levels,
+        2;
+        absolute_modules = abs_mods,
+    )
+    chunk = 3
+    buf = Aggregate.HierarchicalBuffers(plan, chunk)
+    got_phase = Matrix{Float64}(undef, plan.n_channels, n_trials)
+    got_direct = Matrix{Float64}(undef, plan.n_channels, n_trials)
+    got_ctot = Matrix{Float64}(undef, plan.n_channels, n_trials)
+    got_sch = Matrix{Float64}(undef, plan.n_stations, n_trials)
+    got_sdir = Matrix{Float64}(undef, plan.n_stations, n_trials)
+    got_stot = Matrix{Float64}(undef, plan.n_stations, n_trials)
+    got_total = Vector{Float64}(undef, n_trials)
+
+    for t0 in 1:chunk:n_trials
+        t1 = min(t0 + chunk - 1, n_trials)
+        len = t1 - t0 + 1
+        cvals = Dict(k => v[:, t0:t1] for (k, v) in objective_values)
+        Aggregate.hierarchical_sum_chunk!(buf, plan, cvals, len)
+        got_phase[:, t0:t1] = view(buf.channel_phase_sum, :, 1:len)
+        got_direct[:, t0:t1] = view(buf.channel_direct_sum, :, 1:len)
+        got_ctot[:, t0:t1] = view(buf.channel_total, :, 1:len)
+        got_sch[:, t0:t1] = view(buf.station_channel_sum, :, 1:len)
+        got_sdir[:, t0:t1] = view(buf.station_direct_sum, :, 1:len)
+        got_stot[:, t0:t1] = view(buf.station_total, :, 1:len)
+        got_total[t0:t1] = view(buf.total, 1:len)
+    end
+
+    @test got_phase == full.channel_phase_sum
+    @test got_direct == full.channel_direct_sum
+    @test got_ctot == full.channel_total
+    @test got_sch == full.station_channel_sum
+    @test got_sdir == full.station_direct_sum
+    @test got_stot == full.station_total
+    @test got_total == full.total
+end
