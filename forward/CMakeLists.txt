@@ -34,7 +34,6 @@ set(FORWARD_CORE_SOURCES
     src/hdf5_io.cpp
     src/data_cache.cpp
     src/validation.cpp
-    src/intermediates_transaction.cpp
     src/backends/cuda_batch.cpp
 )
 

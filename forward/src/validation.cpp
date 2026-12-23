@@ -20,53 +20,53 @@ size_t checked_mul(size_t lhs, size_t rhs, const std::string &context) {
 
 namespace {
 
-void validate_index_array(const std::vector<int> &indices, size_t expected_length, size_t axis_size,
-                          const char *name) {
-    if (indices.size() != expected_length) {
-        throw std::runtime_error(std::string("trial index length mismatch for ") + name +
-                                 ": expected " + std::to_string(expected_length) + ", got " +
-                                 std::to_string(indices.size()));
-    }
-    for (size_t trial = 0; trial < indices.size(); ++trial) {
-        const int index = indices[trial];
+uint64_t checked_mul_u64(uint64_t lhs, uint64_t rhs, const std::string &context) {
+    if (lhs != 0 && rhs > std::numeric_limits<uint64_t>::max() / lhs)
+        throw std::runtime_error(context + ": uint64 multiplication overflow");
+    return lhs * rhs;
+}
+
+void validate_axis_vector(const std::vector<int> &indices, size_t axis_size, const char *name) {
+    if (indices.empty())
+        throw std::runtime_error(std::string("plan axis ") + name + " must not be empty");
+    for (size_t pos = 0; pos < indices.size(); ++pos) {
+        const int index = indices[pos];
         if (index < 1 || static_cast<size_t>(index) > axis_size) {
-            throw std::runtime_error(std::string("trial ") + std::to_string(trial) +
-                                     " has invalid " + name + " index " + std::to_string(index));
+            throw std::runtime_error(std::string("plan axis ") + name + " entry " +
+                                     std::to_string(pos) + " has invalid index " +
+                                     std::to_string(index));
         }
     }
 }
 
 } // namespace
 
-void validate_trial_indices(int n_trials, const TrialIndexView &indices,
-                            const ParaspaceSizes &sizes) {
+void validate_plan_axes(int64_t n_trials, const PlanAxesView &axes, const ParaspaceSizes &sizes) {
     if (n_trials <= 0)
         throw std::runtime_error("N_trials must be positive");
 
-    const size_t count = static_cast<size_t>(n_trials);
-    validate_index_array(*indices.strike, count, sizes.strike, "strike");
-    validate_index_array(*indices.dip, count, sizes.dip, "dip");
-    validate_index_array(*indices.rake, count, sizes.rake, "rake");
-    validate_index_array(*indices.iso, count, sizes.iso, "iso");
-    validate_index_array(*indices.clvd, count, sizes.clvd, "clvd");
-    validate_index_array(*indices.location, count, sizes.location, "location");
-    validate_index_array(*indices.frequency, count, sizes.frequency, "frequency");
-    validate_index_array(*indices.duration, count, sizes.duration, "duration");
-}
+    validate_axis_vector(*axes.strike, sizes.strike, "strike");
+    validate_axis_vector(*axes.dip, sizes.dip, "dip");
+    validate_axis_vector(*axes.rake, sizes.rake, "rake");
+    validate_axis_vector(*axes.iso, sizes.iso, "iso");
+    validate_axis_vector(*axes.clvd, sizes.clvd, "clvd");
+    validate_axis_vector(*axes.location, sizes.location, "location");
+    validate_axis_vector(*axes.frequency, sizes.frequency, "frequency");
+    validate_axis_vector(*axes.duration, sizes.duration, "duration");
 
-void mark_trial_completed(std::vector<uint8_t> &completed, size_t trial_index) {
-    if (trial_index >= completed.size())
-        throw std::runtime_error("completed trial index out of range: " +
-                                 std::to_string(trial_index));
-    if (completed[trial_index] != 0)
-        throw std::runtime_error("trial completed more than once: " + std::to_string(trial_index));
-    completed[trial_index] = 1;
-}
+    uint64_t product = 1;
+    product = checked_mul_u64(product, axes.strike->size(), "plan N_trials");
+    product = checked_mul_u64(product, axes.dip->size(), "plan N_trials");
+    product = checked_mul_u64(product, axes.rake->size(), "plan N_trials");
+    product = checked_mul_u64(product, axes.iso->size(), "plan N_trials");
+    product = checked_mul_u64(product, axes.clvd->size(), "plan N_trials");
+    product = checked_mul_u64(product, axes.location->size(), "plan N_trials");
+    product = checked_mul_u64(product, axes.frequency->size(), "plan N_trials");
+    product = checked_mul_u64(product, axes.duration->size(), "plan N_trials");
 
-void validate_trials_completed(const std::vector<uint8_t> &completed) {
-    for (size_t trial = 0; trial < completed.size(); ++trial) {
-        if (completed[trial] != 1)
-            throw std::runtime_error("trial was not completed: " + std::to_string(trial));
+    if (product != static_cast<uint64_t>(n_trials)) {
+        throw std::runtime_error("plan N_trials mismatch: stored " + std::to_string(n_trials) +
+                                 ", axis product " + std::to_string(product));
     }
 }
 

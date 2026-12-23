@@ -12,20 +12,30 @@ struct Hdf5Handle {
     /// Silent link-exists check (no HDF5-DIAG noise for missing paths).
     static bool link_exists(hid_t file, const char *path);
 
-    // Open/close
+    // Open/create/close
     void open(const char *path, unsigned flags);
+    void create(const char *path);
     void close();
 
     // Scalar readers
     int read_int_scalar(const char *path);
+    int64_t read_int64_scalar(const char *path);
     double read_double_scalar(const char *path);
+
+    // Scalar writers
+    void write_int32_scalar(const char *path, int32_t value);
+    void write_int64_scalar(const char *path, int64_t value);
 
     // 1D readers
     std::vector<int> read_int_1d(const char *path);
     std::vector<double> read_double_1d(const char *path);
 
-    // 2D reader — returns data as flat vector, outputs rows/cols
+    // 2D readers — return data as flat vector, output rows/cols
     std::vector<double> read_double_2d(const char *path, int &rows, int &cols);
+    std::vector<float> read_float_2d(const char *path, int &rows, int &cols);
+    std::vector<int8_t> read_int8_2d(const char *path, int &rows, int &cols);
+    std::vector<int16_t> read_int16_2d(const char *path, int &rows, int &cols);
+    std::vector<int32_t> read_int32_2d(const char *path, int &rows, int &cols);
 
     // 3D reader - returns data as flat vector, outputs all three dims
     std::vector<double> read_double_3d(const char *path, int &dim1, int &dim2, int &dim3);

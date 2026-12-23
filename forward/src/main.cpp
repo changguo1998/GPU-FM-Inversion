@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <hdf5.h>
 #include <iostream>
 #include <limits>
@@ -11,6 +12,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <unistd.h>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -19,27 +21,29 @@
 #include "backends/device.h"
 #include "data_cache.h"
 #include "hdf5_io.h"
-#include "intermediates_transaction.h"
 #include "kernels/fp32_norm.h"
 #include "kernels/waveform_kernel.h"
 #include "kernels/xcorr_kernel.h"
 #include "mt_utils.h"
 #include "validation.h"
 
-// main — forward stage entry point: forward <database.h5> <status_N.h5>
-// runs the misfit kernels and writes raw intermediates to
-// status_N.h5:/intermediates/{Module}/ (final extract/compose is Julia assess.jl).
+// main — forward stage entry point:
+//   forward [--backend auto|cpu|cuda] [--precision fp64|fp32] [--cuda-batch-trials N]
+//           <database.h5> <plan_N.h5> <intermediates_N.h5>
+// Reads compact /plan axes, applies Gaussian STF convolution on the fly, runs
+// XCorr/waveform kernels, and atomically writes immutable intermediates_N.h5.
 
-// Per-module config metadata read from database.h5:/config/{Module}/
 struct ModuleConfig {
     std::string name;
     std::string op;      // "Xcorr" / "Expression"
     std::string phase;   // "P" / "S"
     std::string channel; // "" or "H"/"V"
     std::string intermediate_key;
-    bool is_composed;
+    bool is_composed = false;
     std::vector<std::string> primitives;
 };
+
+enum class LagStorageType : uint8_t { Int8 = 1, Int16 = 2, Int32 = 3 };
 
 struct XCorrGroupSpec {
     std::string key;
@@ -53,14 +57,7 @@ struct XCorrGroupSpec {
     int n_phases = 0;
     double dt = 0.0;
     std::vector<int> maxlag_by_band;
-};
-
-struct ComboGroup {
-    CacheKey key;
-    bool is_contiguous = true;
-    int begin = 0;
-    int count = 0;
-    std::vector<int> indices; // populated only when !is_contiguous
+    LagStorageType lag_type = LagStorageType::Int32;
 };
 
 struct CanonicalWriter {
@@ -79,38 +76,24 @@ struct CanonicalWriter {
     }
 };
 
-struct GroupBuffers {
-    std::vector<double> cc_max;
-    std::vector<int32_t> best_lag;
-    std::vector<double> syn_energy;
-    std::vector<double> amp_scale;
-    std::vector<int8_t> sign_scale;
-};
-
-class TempGroupCleanupGuard {
+class TempFileCleanupGuard {
   public:
-    TempGroupCleanupGuard(Hdf5Handle &file, std::string root)
-        : file_(file), root_(std::move(root)) {
+    explicit TempFileCleanupGuard(std::string path) : path_(std::move(path)) {
     }
-    TempGroupCleanupGuard(const TempGroupCleanupGuard &) = delete;
-    TempGroupCleanupGuard &operator=(const TempGroupCleanupGuard &) = delete;
-    ~TempGroupCleanupGuard() {
+    TempFileCleanupGuard(const TempFileCleanupGuard &) = delete;
+    TempFileCleanupGuard &operator=(const TempFileCleanupGuard &) = delete;
+    ~TempFileCleanupGuard() {
         if (!active_)
             return;
-        try {
-            if (file_.group_exists(root_.c_str()))
-                file_.delete_group(root_.c_str());
-            file_.flush();
-        } catch (...) {
-        }
+        std::error_code ec;
+        std::filesystem::remove(path_, ec);
     }
     void dismiss() {
         active_ = false;
     }
 
   private:
-    Hdf5Handle &file_;
-    std::string root_;
+    std::string path_;
     bool active_ = true;
 };
 
@@ -121,7 +104,8 @@ struct CommandLineOptions {
     fm::ComputePrecision precision;
     std::optional<size_t> cuda_batch_trials;
     std::string database_path;
-    std::string status_path;
+    std::string plan_path;
+    std::string output_path;
 };
 
 struct BackendSelection {
@@ -131,7 +115,8 @@ struct BackendSelection {
 };
 
 constexpr const char *USAGE = "Usage: forward [--backend auto|cpu|cuda] [--precision fp64|fp32] "
-                              "[--cuda-batch-trials N] <database.h5> <status_N.h5>";
+                              "[--cuda-batch-trials N] <database.h5> <plan_N.h5> "
+                              "<intermediates_N.h5>";
 
 fm::ComputePrecision parse_precision(const std::string &value) {
     if (value == "fp64")
@@ -205,14 +190,18 @@ CommandLineOptions parse_command_line(int argc, char *argv[]) {
             positional.push_back(argument);
         }
     }
-    if (positional.size() != 2)
+    if (positional.size() != 3)
         throw std::runtime_error(USAGE);
 
     std::optional<size_t> batch_trials;
     if (batch_value)
         batch_trials = parse_positive_size(*batch_value, "--cuda-batch-trials");
-    return {parse_backend(backend_value), parse_precision(precision_value), batch_trials,
-            positional[0], positional[1]};
+    return {parse_backend(backend_value),
+            parse_precision(precision_value),
+            batch_trials,
+            positional[0],
+            positional[1],
+            positional[2]};
 }
 
 BackendSelection select_backend(BackendRequest request) {
@@ -241,94 +230,88 @@ std::string intermediate_key(const ModuleConfig &module) {
     return key;
 }
 
-void validate_intermediates_group(Hdf5Handle &file, const std::string &root,
-                                  const std::vector<XCorrGroupSpec> &active_groups, int n_trials,
-                                  bool need_psr, bool need_waveform_scale) {
-    if (!file.group_exists(root.c_str()))
-        throw std::runtime_error(root + ": group does not exist");
-
-    for (const auto &spec : active_groups) {
-        const std::string group = root + "/" + spec.key;
-        if (!file.group_exists(group.c_str()))
-            throw std::runtime_error(group + ": group does not exist");
-        file.validate_dataset_2d((group + "/cc_max").c_str(), H5T_NATIVE_DOUBLE, spec.n_phases,
-                                 n_trials);
-        file.validate_dataset_2d((group + "/best_lag").c_str(), H5T_NATIVE_INT32, spec.n_phases,
-                                 n_trials);
-        if (need_psr)
-            file.validate_dataset_2d((group + "/syn_energy").c_str(), H5T_NATIVE_DOUBLE,
-                                     spec.n_phases, n_trials);
-        if (need_waveform_scale) {
-            file.validate_dataset_2d((group + "/amp_scale").c_str(), H5T_NATIVE_DOUBLE,
-                                     spec.n_phases, n_trials);
-            file.validate_dataset_2d((group + "/sign_scale").c_str(), H5T_NATIVE_INT8,
-                                     spec.n_phases, n_trials);
-        }
-    }
+LagStorageType choose_lag_storage_type(int max_eff_maxlag) {
+    if (max_eff_maxlag <= 127)
+        return LagStorageType::Int8;
+    if (max_eff_maxlag <= 32767)
+        return LagStorageType::Int16;
+    return LagStorageType::Int32;
 }
 
-void release_vector(std::vector<int> &values) {
-    values.clear();
-    values.shrink_to_fit();
+const char *lag_type_name(LagStorageType lag_type) {
+    switch (lag_type) {
+    case LagStorageType::Int8:
+        return "int8";
+    case LagStorageType::Int16:
+        return "int16";
+    case LagStorageType::Int32:
+        return "int32";
+    }
+    return "unknown";
 }
 
-bool same_index_sequence(const std::vector<int> &idx, const ComboGroup &a, const ComboGroup &b) {
-    if (a.count != b.count)
-        return false;
-    if (a.is_contiguous && b.is_contiguous) {
-        return std::memcmp(idx.data() + a.begin, idx.data() + b.begin,
-                           static_cast<size_t>(a.count) * sizeof(int)) == 0;
+hid_t lag_hdf5_type(LagStorageType lag_type) {
+    switch (lag_type) {
+    case LagStorageType::Int8:
+        return H5T_NATIVE_INT8;
+    case LagStorageType::Int16:
+        return H5T_NATIVE_INT16;
+    case LagStorageType::Int32:
+        return H5T_NATIVE_INT32;
     }
-    for (int k = 0; k < a.count; ++k) {
-        const int ta = a.is_contiguous ? a.begin + k : a.indices[static_cast<size_t>(k)];
-        const int tb = b.is_contiguous ? b.begin + k : b.indices[static_cast<size_t>(k)];
-        if (idx[static_cast<size_t>(ta)] != idx[static_cast<size_t>(tb)])
-            return false;
-    }
-    return true;
+    throw std::runtime_error("unknown LagStorageType");
 }
 
-bool has_shared_mt_grid(const std::vector<ComboGroup> &groups, const std::vector<int> &s_idx,
-                        const std::vector<int> &d_idx, const std::vector<int> &r_idx,
-                        const std::vector<int> &iso_idx, const std::vector<int> &clvd_idx) {
-    if (groups.size() <= 1)
-        return true;
-    const ComboGroup &ref = groups[0];
-    for (size_t g = 1; g < groups.size(); ++g) {
-        const ComboGroup &cur = groups[g];
-        if (!same_index_sequence(s_idx, ref, cur) || !same_index_sequence(d_idx, ref, cur) ||
-            !same_index_sequence(r_idx, ref, cur) || !same_index_sequence(iso_idx, ref, cur) ||
-            !same_index_sequence(clvd_idx, ref, cur))
-            return false;
-    }
-    return true;
-}
+void build_shared_mt(const std::vector<int> &s_axes, const std::vector<int> &d_axes,
+                     const std::vector<int> &r_axes, const std::vector<int> &iso_axes,
+                     const std::vector<int> &clvd_axes, const std::vector<double> &strike_vals,
+                     const std::vector<double> &dip_vals, const std::vector<double> &rake_vals,
+                     const std::vector<double> &iso_vals, const std::vector<double> &clvd_vals,
+                     std::vector<double> &mt_out) {
+    size_t n_mt = 1;
+    n_mt = fm::checked_mul(n_mt, s_axes.size(), "shared MT size");
+    n_mt = fm::checked_mul(n_mt, d_axes.size(), "shared MT size");
+    n_mt = fm::checked_mul(n_mt, r_axes.size(), "shared MT size");
+    n_mt = fm::checked_mul(n_mt, iso_axes.size(), "shared MT size");
+    n_mt = fm::checked_mul(n_mt, clvd_axes.size(), "shared MT size");
+    if (n_mt > static_cast<size_t>(std::numeric_limits<int>::max()))
+        throw std::runtime_error("MT grid size exceeds INT_MAX");
 
-void build_combo_mt(const ComboGroup &group, const std::vector<int> &s_idx,
-                    const std::vector<int> &d_idx, const std::vector<int> &r_idx,
-                    const std::vector<int> &iso_idx, const std::vector<int> &clvd_idx,
-                    const std::vector<double> &strike_vals, const std::vector<double> &dip_vals,
-                    const std::vector<double> &rake_vals, const std::vector<double> &iso_vals,
-                    const std::vector<double> &clvd_vals, std::vector<double> &mt_out) {
-    const size_t n_sub = static_cast<size_t>(group.count);
-    mt_out.resize(fm::checked_mul(n_sub, 6, "combo moment tensor"));
+    mt_out.resize(fm::checked_mul(n_mt, 6, "shared moment tensor"));
     const double deg2rad = M_PI / 180.0;
+    const size_t n_d = d_axes.size();
+    const size_t n_r = r_axes.size();
+    const size_t n_i = iso_axes.size();
+    const size_t n_c = clvd_axes.size();
+    const size_t stride_r = n_i * n_c;
+    const size_t stride_d = n_r * stride_r;
+    const size_t stride_s = n_d * stride_d;
+
 #pragma omp parallel for schedule(static)
-    for (int si = 0; si < group.count; ++si) {
-        const size_t t =
-            static_cast<size_t>(group.is_contiguous ? group.begin + si : group.indices[si]);
-        const MomentTensor mt = sdr_to_mt(strike_vals[static_cast<size_t>(s_idx[t] - 1)] * deg2rad,
-                                          dip_vals[static_cast<size_t>(d_idx[t] - 1)] * deg2rad,
-                                          rake_vals[static_cast<size_t>(r_idx[t] - 1)] * deg2rad,
-                                          iso_vals[static_cast<size_t>(iso_idx[t] - 1)],
-                                          clvd_vals[static_cast<size_t>(clvd_idx[t] - 1)]);
-        double *dst = mt_out.data() + static_cast<size_t>(si) * 6;
-        dst[0] = mt.Mxx;
-        dst[1] = mt.Myy;
-        dst[2] = mt.Mzz;
-        dst[3] = mt.Mxy;
-        dst[4] = mt.Mxz;
-        dst[5] = mt.Myz;
+    for (size_t si = 0; si < s_axes.size(); ++si) {
+        const double s_rad = strike_vals[static_cast<size_t>(s_axes[si] - 1)] * deg2rad;
+        for (size_t di = 0; di < n_d; ++di) {
+            const double d_rad = dip_vals[static_cast<size_t>(d_axes[di] - 1)] * deg2rad;
+            for (size_t ri = 0; ri < n_r; ++ri) {
+                const double r_rad = rake_vals[static_cast<size_t>(r_axes[ri] - 1)] * deg2rad;
+                for (size_t ii = 0; ii < n_i; ++ii) {
+                    const double iso_v = iso_vals[static_cast<size_t>(iso_axes[ii] - 1)];
+                    for (size_t ci = 0; ci < n_c; ++ci) {
+                        const double clvd_v = clvd_vals[static_cast<size_t>(clvd_axes[ci] - 1)];
+                        const size_t idx =
+                            si * stride_s + di * stride_d + ri * stride_r + ii * n_c + ci;
+                        const MomentTensor mt = sdr_to_mt(s_rad, d_rad, r_rad, iso_v, clvd_v);
+                        double *dst = mt_out.data() + idx * 6;
+                        dst[0] = mt.Mxx;
+                        dst[1] = mt.Myy;
+                        dst[2] = mt.Mzz;
+                        dst[3] = mt.Mxy;
+                        dst[4] = mt.Mxz;
+                        dst[5] = mt.Myz;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -348,25 +331,26 @@ int main(int argc, char *argv[]) {
         std::cout << std::endl;
 
         const std::string &database_path = options.database_path;
-        const std::string &status_path = options.status_path;
+        const std::string &plan_path = options.plan_path;
+        const std::string &output_path = options.output_path;
 
-        // 1. Read trials from status_N.h5 and physical axes from database.h5:/paraspace
-        Hdf5Handle status_file;
-        status_file.open(status_path.c_str(), H5F_ACC_RDWR);
+        // 1. Read compact /plan from plan_N.h5 and physical axes from database.h5:/paraspace.
+        Hdf5Handle plan_file;
+        plan_file.open(plan_path.c_str(), H5F_ACC_RDONLY);
+        const int64_t N_trials = plan_file.read_int64_scalar("/plan/N_trials");
+        const int32_t iteration = plan_file.read_int_scalar("/plan/iteration");
+        const auto s_axes = plan_file.read_int_1d("/plan/strike_indices");
+        const auto d_axes = plan_file.read_int_1d("/plan/dip_indices");
+        const auto r_axes = plan_file.read_int_1d("/plan/rake_indices");
+        const auto iso_axes = plan_file.read_int_1d("/plan/iso_indices");
+        const auto clvd_axes = plan_file.read_int_1d("/plan/clvd_indices");
+        const auto loc_axes = plan_file.read_int_1d("/plan/location_indices");
+        const auto f_axes = plan_file.read_int_1d("/plan/freq_indices");
+        const auto dur_axes = plan_file.read_int_1d("/plan/duration_indices");
+        plan_file.close();
 
         Hdf5Handle db_reader;
         db_reader.open(database_path.c_str(), H5F_ACC_RDONLY);
-
-        const int N_trials = status_file.read_int_scalar("/trials/N_trials");
-
-        auto s_idx_host = status_file.read_int_1d("/trials/strike_idx");
-        auto d_idx_host = status_file.read_int_1d("/trials/dip_idx");
-        auto r_idx_host = status_file.read_int_1d("/trials/rake_idx");
-        auto iso_idx_host = status_file.read_int_1d("/trials/iso_idx");
-        auto clvd_idx_host = status_file.read_int_1d("/trials/clvd_idx");
-        auto loc_idx_host = status_file.read_int_1d("/trials/location_idx");
-        auto f_idx_host = status_file.read_int_1d("/trials/freq_idx");
-        auto duration_idx_host = status_file.read_int_1d("/trials/duration_idx");
 
         const auto strike_vals = db_reader.read_double_1d("/paraspace/strike");
         const auto dip_vals = db_reader.read_double_1d("/paraspace/dip");
@@ -385,13 +369,13 @@ int main(int argc, char *argv[]) {
                 "/paraspace/{latitude,longitude,depth} must be non-empty and equal length");
         }
 
-        fm::validate_trial_indices(
-            N_trials,
-            fm::TrialIndexView(s_idx_host, d_idx_host, r_idx_host, iso_idx_host, clvd_idx_host,
-                               loc_idx_host, f_idx_host, duration_idx_host),
-            fm::ParaspaceSizes {strike_vals.size(), dip_vals.size(), rake_vals.size(),
-                                iso_vals.size(), clvd_vals.size(), depth_vals.size(),
-                                frequency_vals.size(), duration_vals.size()});
+        fm::validate_plan_axes(N_trials,
+                               fm::PlanAxesView(s_axes, d_axes, r_axes, iso_axes, clvd_axes,
+                                                loc_axes, f_axes, dur_axes),
+                               fm::ParaspaceSizes {strike_vals.size(), dip_vals.size(),
+                                                   rake_vals.size(), iso_vals.size(),
+                                                   clvd_vals.size(), depth_vals.size(),
+                                                   frequency_vals.size(), duration_vals.size()});
         fm::validate_finite(strike_vals.data(), strike_vals.size(), "/paraspace/strike");
         fm::validate_finite(dip_vals.data(), dip_vals.size(), "/paraspace/dip");
         fm::validate_finite(rake_vals.data(), rake_vals.size(), "/paraspace/rake");
@@ -403,84 +387,31 @@ int main(int argc, char *argv[]) {
         fm::validate_finite(frequency_vals.data(), frequency_vals.size(), "/paraspace/frequency");
         fm::validate_finite(duration_vals.data(), duration_vals.size(), "/paraspace/duration");
 
-        for (size_t i = 0; i < iso_vals.size(); ++i) {
-            if (iso_vals[i] < -1.0 || iso_vals[i] > 1.0)
+        for (double v : iso_vals) {
+            if (v < -1.0 || v > 1.0)
                 throw std::runtime_error("/paraspace/iso value out of range [-1.0, 1.0]");
         }
-        for (size_t i = 0; i < clvd_vals.size(); ++i) {
-            if (clvd_vals[i] < -0.5 || clvd_vals[i] > 0.5)
+        for (double v : clvd_vals) {
+            if (v < -0.5 || v > 0.5)
                 throw std::runtime_error("/paraspace/clvd value out of range [-0.5, 0.5]");
         }
 
-        // 2. Single-pass combo grouping with contiguous-slice fast path.
-        const size_t trial_count = static_cast<size_t>(N_trials);
-        std::vector<ComboGroup> groups;
-        std::unordered_map<CacheKey, size_t, CacheKeyHash> group_of_key;
-        size_t last_group = 0;
-        for (int t = 0; t < N_trials; ++t) {
-            const CacheKey key {f_idx_host[t], loc_idx_host[t], duration_idx_host[t]};
-            size_t group_index = 0;
-            if (!groups.empty() && groups[last_group].key == key) {
-                group_index = last_group;
-            } else {
-                const auto it = group_of_key.find(key);
-                if (it == group_of_key.end()) {
-                    group_index = groups.size();
-                    groups.push_back(ComboGroup {key, true, t, 1, {}});
-                    group_of_key.emplace(key, group_index);
-                    last_group = group_index;
-                    continue;
-                }
-                group_index = it->second;
-            }
-
-            ComboGroup &group = groups[group_index];
-            if (group.is_contiguous && t == group.begin + group.count) {
-                ++group.count;
-            } else {
-                if (group.is_contiguous) {
-                    group.indices.reserve(static_cast<size_t>(group.count) + 1);
-                    for (int k = 0; k < group.count; ++k)
-                        group.indices.push_back(group.begin + k);
-                    group.is_contiguous = false;
-                }
-                group.indices.push_back(t);
-                ++group.count;
-            }
-            last_group = group_index;
-        }
-
-        release_vector(loc_idx_host);
-        release_vector(f_idx_host);
-        release_vector(duration_idx_host);
-
-        bool all_contiguous = true;
-        size_t max_group_trials = 0;
-        std::vector<CacheKey> combos;
-        combos.reserve(groups.size());
-        for (const auto &group : groups) {
-            combos.push_back(group.key);
-            all_contiguous = all_contiguous && group.is_contiguous;
-            max_group_trials = std::max(max_group_trials, static_cast<size_t>(group.count));
-        }
-
-        // Reuse one [n_mt × 6] buffer when every combo shares the exact same MT sequence.
-        const bool shared_mt_grid = has_shared_mt_grid(groups, s_idx_host, d_idx_host, r_idx_host,
-                                                       iso_idx_host, clvd_idx_host);
+        // 2. Build shared [n_mt × 6] MT table and (location, freq, duration) combo order.
         std::vector<double> mt_shared;
-        std::vector<double> mt_combo_buf;
-        if (shared_mt_grid && !groups.empty()) {
-            build_combo_mt(groups[0], s_idx_host, d_idx_host, r_idx_host, iso_idx_host,
-                           clvd_idx_host, strike_vals, dip_vals, rake_vals, iso_vals, clvd_vals,
-                           mt_shared);
-            release_vector(s_idx_host);
-            release_vector(d_idx_host);
-            release_vector(r_idx_host);
-            release_vector(iso_idx_host);
-            release_vector(clvd_idx_host);
-        }
+        build_shared_mt(s_axes, d_axes, r_axes, iso_axes, clvd_axes, strike_vals, dip_vals,
+                        rake_vals, iso_vals, clvd_vals, mt_shared);
+        const size_t n_mt = mt_shared.size() / 6;
 
-        // 3. Read module config from database.h5:/config
+        std::vector<CacheKey> combos;
+        combos.reserve(
+            fm::checked_mul(fm::checked_mul(loc_axes.size(), f_axes.size(), "combo count"),
+                            dur_axes.size(), "combo count"));
+        for (int loc_idx : loc_axes)
+            for (int f_idx : f_axes)
+                for (int dur_idx : dur_axes)
+                    combos.emplace_back(f_idx, loc_idx, dur_idx);
+
+        // 3. Read module config from database.h5:/config.
         const auto module_names = db_reader.read_string_1d("/config/misfit_modules");
         std::vector<ModuleConfig> modules;
         for (const auto &m : module_names) {
@@ -517,14 +448,12 @@ int main(int argc, char *argv[]) {
             }
         }
 
-        // Group Level 1 XCorr modules by canonical intermediate key.
-        // Modules sharing the same key must share identical configuration; distinct keys are
-        // evaluated completely independently (different phase, bands, trims, maxlags, windows).
         const auto dt_arr = db_reader.read_double_1d("/station/dt");
         fm::validate_finite(dt_arr.data(), dt_arr.size(), "/station/dt");
         if (dt_arr.empty())
             throw std::runtime_error("invalid XCorr sampling configuration: /station/dt is empty");
 
+        // Group Level 1 XCorr modules by canonical deduplicated intermediate_key.
         std::vector<XCorrGroupSpec> all_groups;
         std::unordered_map<std::string, size_t> group_pos;
         for (const auto &mc : modules) {
@@ -591,10 +520,9 @@ int main(int argc, char *argv[]) {
                 throw std::runtime_error("incompatible candidate band count for group '" +
                                          spec.key + "'");
         }
-        for (const auto &combo : combos) {
-            const int f_idx = std::get<0>(combo);
+        for (int f_idx : f_axes) {
             if (f_idx < 1 || static_cast<size_t>(f_idx) > max_bands)
-                throw std::runtime_error("trial freq_idx " + std::to_string(f_idx) +
+                throw std::runtime_error("plan freq_idx " + std::to_string(f_idx) +
                                          " exceeds configured candidate bands " +
                                          std::to_string(max_bands));
         }
@@ -604,7 +532,7 @@ int main(int argc, char *argv[]) {
         size_t total_phase_count = 0;
         size_t max_group_phases = 0;
         for (auto &spec : all_groups) {
-            const std::string station_path = "/" + spec.data_module + "/station_idx";
+            const std::string station_path = "/" + spec.key + "/station_idx";
             if (!db_reader.group_exists(station_path.c_str()))
                 continue;
             auto si_vec = db_reader.read_int_1d(station_path.c_str());
@@ -650,26 +578,21 @@ int main(int argc, char *argv[]) {
         const int N_phases = static_cast<int>(total_phase_count);
         const int N_stations = static_cast<int>(all_station_indices.size());
 
-        auto validate_intermediates = [&](const std::string &root) {
-            validate_intermediates_group(status_file, root, active_groups, N_trials, need_psr,
-                                         need_waveform_scale);
-        };
-        fm::recover_intermediates(status_file, validate_intermediates);
-
         db_reader.close();
 
-        // 4. Prepare one streaming DataCache per independent XCorr group.
+        // 4. Prepare one streaming DataCache per deduplicated XCorr group.
         std::vector<std::unique_ptr<DataCache>> caches;
         caches.reserve(active_groups.size());
         size_t max_cc_rows = 0;
         size_t max_samples = 0;
-        for (const auto &spec : active_groups) {
-            auto cache = std::make_unique<DataCache>(spec.data_module, spec.maxlag_by_band,
-                                                     need_waveform_scale);
+        for (auto &spec : active_groups) {
+            auto cache = std::make_unique<DataCache>(spec.key, spec.maxlag_by_band, spec.dt,
+                                                     duration_vals, need_waveform_scale);
             cache->prepare(database_path, combos);
             if (cache->n_phases() != spec.n_phases)
                 throw std::runtime_error("XCorr channel_id / station_idx mismatch in group '" +
                                          spec.key + "'");
+            spec.lag_type = choose_lag_storage_type(cache->max_eff_maxlag());
             max_cc_rows = std::max(max_cc_rows, cache->max_cc_rows());
             max_samples = std::max(max_samples, cache->max_samples());
             caches.push_back(std::move(cache));
@@ -678,45 +601,34 @@ int main(int argc, char *argv[]) {
         std::unique_ptr<fm::CudaXcorrExecutor> cuda_executor;
         if (selection.backend == Backend::CUDA) {
             cuda_executor = std::make_unique<fm::CudaXcorrExecutor>(
-                max_group_phases, max_cc_rows, max_samples, max_group_trials,
-                options.cuda_batch_trials, need_psr, need_waveform_scale, options.precision);
+                max_group_phases, max_cc_rows, max_samples, n_mt, options.cuda_batch_trials,
+                need_psr, need_waveform_scale, options.precision);
             std::cout << "fm_forward: CUDA batch capacity=" << cuda_executor->batch_capacity()
                       << std::endl;
         }
 
-        // Reusable FP32 host scratch buffers for CPU FP32 path.
         const bool is_cpu_f32 = (selection.backend == Backend::OpenMP &&
                                  options.precision == fm::ComputePrecision::FP32);
         fm::NormalizedComboFP32 norm_f32;
         std::vector<float> mt_shared_f32;
-        std::vector<float> mt_combo_f32;
-        if (is_cpu_f32 && shared_mt_grid && !groups.empty())
-            fm::pack_mt_fp32(mt_shared.data(), mt_shared.size() / 6, mt_shared_f32);
+        if (is_cpu_f32 && !combos.empty())
+            fm::pack_mt_fp32(mt_shared.data(), n_mt, mt_shared_f32);
 
-        // Reusable per-(combo, group) row-major [g.n_phases × n_sub] output scratch buffers.
+        // Reusable per-(combo, group) row-major [g.n_phases × n_mt] output buffers.
         std::vector<double> cc_max_sub;
+        std::vector<float> cc_max_f32;
         std::vector<int32_t> best_lag_sub;
+        std::vector<int8_t> best_lag_i8;
+        std::vector<int16_t> best_lag_i16;
         std::vector<double> energy_sub;
         std::vector<double> amp_scale_sub;
         std::vector<int8_t> sign_scale_sub;
-        std::vector<uint8_t> completed(trial_count, 0);
 
         double evaluation_ms = 0.0;
-        auto resolve_combo_mt = [&](const ComboGroup &group) -> const double * {
-            if (shared_mt_grid)
-                return mt_shared.data();
-            build_combo_mt(group, s_idx_host, d_idx_host, r_idx_host, iso_idx_host, clvd_idx_host,
-                           strike_vals, dip_vals, rake_vals, iso_vals, clvd_vals, mt_combo_buf);
-            return mt_combo_buf.data();
-        };
-
-        auto evaluate_combo_group = [&](const ComboGroup &group, size_t g_idx,
-                                        const double *mt_ptr) {
+        auto evaluate_combo_group = [&](const CacheKey &combo, size_t g_idx) {
             const auto started = std::chrono::steady_clock::now();
-            const auto [f_idx, loc_idx, duration_idx] = group.key;
-            const int n_sub = group.count;
-            if (n_sub <= 0)
-                throw std::runtime_error("empty trial combo");
+            const auto [f_idx, loc_idx, duration_idx] = combo;
+            const int n_sub = static_cast<int>(n_mt);
 
             const XCorrGroupSpec &spec = active_groups[g_idx];
             const CacheEntry &entry = caches[g_idx]->load_combo(f_idx, loc_idx, duration_idx);
@@ -736,7 +648,7 @@ int main(int argc, char *argv[]) {
             const int maxlag_e = entry.xcorr.maxlag;
             const size_t group_phases = static_cast<size_t>(spec.n_phases);
             const size_t combo_output_count =
-                fm::checked_mul(group_phases, static_cast<size_t>(n_sub), "combo XCorr output");
+                fm::checked_mul(group_phases, n_mt, "combo XCorr output");
             if (combo_output_count > static_cast<size_t>(std::numeric_limits<int>::max()))
                 throw std::runtime_error("combo XCorr work-item count exceeds INT_MAX");
 
@@ -755,45 +667,38 @@ int main(int argc, char *argv[]) {
                                                   " location=" + std::to_string(loc_idx) +
                                                   " duration=" + std::to_string(duration_idx);
                 cuda_executor->evaluate(
-                    mt_ptr, entry.xcorr.cc.data(), entry.xcorr.synamp.data(), entry.xcorr.obs_norm2,
-                    need_waveform_scale ? entry.waveform.gf.data() : nullptr, cc_max_sub.data(),
-                    best_lag_sub.data(), need_psr ? energy_sub.data() : nullptr,
+                    mt_shared.data(), entry.xcorr.cc.data(), entry.xcorr.synamp.data(),
+                    entry.xcorr.obs_norm2, need_waveform_scale ? entry.waveform.gf.data() : nullptr,
+                    cc_max_sub.data(), best_lag_sub.data(), need_psr ? energy_sub.data() : nullptr,
                     need_waveform_scale ? amp_scale_sub.data() : nullptr,
-                    need_waveform_scale ? sign_scale_sub.data() : nullptr, group_phases,
-                    static_cast<size_t>(n_sub), static_cast<size_t>(cc_pp),
+                    need_waveform_scale ? sign_scale_sub.data() : nullptr, group_phases, n_mt,
+                    static_cast<size_t>(cc_pp),
                     need_waveform_scale ? static_cast<size_t>(entry.waveform.n_samples) : 0,
-                    maxlag_e, combo_context, shared_mt_grid);
+                    maxlag_e, combo_context, true);
             } else if (is_cpu_f32) {
-                const float *mt_f32_ptr = nullptr;
-                if (shared_mt_grid) {
-                    mt_f32_ptr = mt_shared_f32.data();
-                } else {
-                    fm::pack_mt_fp32(mt_ptr, static_cast<size_t>(n_sub), mt_combo_f32);
-                    mt_f32_ptr = mt_combo_f32.data();
-                }
                 fm::normalize_combo_fp32(
                     entry.xcorr.cc.data(), entry.xcorr.synamp.data(), entry.xcorr.obs_norm2,
                     need_waveform_scale ? entry.waveform.gf.data() : nullptr, group_phases,
                     static_cast<size_t>(cc_pp),
                     need_waveform_scale ? static_cast<size_t>(entry.waveform.n_samples) : 0,
                     norm_f32);
-                fm::launch_xcorr_openmp_f32(mt_f32_ptr, norm_f32.cc.data(), norm_f32.synamp.data(),
-                                            norm_f32.syn_scale.data(), norm_f32.obs_valid.data(),
-                                            cc_max_sub.data(), best_lag_sub.data(),
-                                            need_psr ? energy_sub.data() : nullptr, spec.n_phases,
-                                            n_sub, cc_pp, maxlag_e);
+                fm::launch_xcorr_openmp_f32(
+                    mt_shared_f32.data(), norm_f32.cc.data(), norm_f32.synamp.data(),
+                    norm_f32.syn_scale.data(), norm_f32.obs_valid.data(), cc_max_sub.data(),
+                    best_lag_sub.data(), need_psr ? energy_sub.data() : nullptr, spec.n_phases,
+                    n_sub, cc_pp, maxlag_e);
                 if (need_waveform_scale)
-                    fm::launch_waveform_openmp_f32(mt_f32_ptr, norm_f32.gf.data(),
+                    fm::launch_waveform_openmp_f32(mt_shared_f32.data(), norm_f32.gf.data(),
                                                    norm_f32.gf_scale.data(), amp_scale_sub.data(),
                                                    sign_scale_sub.data(), spec.n_phases, n_sub,
                                                    entry.waveform.n_samples);
             } else {
-                fm::launch_xcorr_openmp(mt_ptr, entry.xcorr.cc.data(), entry.xcorr.synamp.data(),
-                                        entry.xcorr.obs_norm2, cc_max_sub.data(),
-                                        best_lag_sub.data(), need_psr ? energy_sub.data() : nullptr,
-                                        spec.n_phases, n_sub, cc_pp, maxlag_e);
+                fm::launch_xcorr_openmp(
+                    mt_shared.data(), entry.xcorr.cc.data(), entry.xcorr.synamp.data(),
+                    entry.xcorr.obs_norm2, cc_max_sub.data(), best_lag_sub.data(),
+                    need_psr ? energy_sub.data() : nullptr, spec.n_phases, n_sub, cc_pp, maxlag_e);
                 if (need_waveform_scale)
-                    fm::launch_waveform_openmp(mt_ptr, entry.waveform.gf.data(),
+                    fm::launch_waveform_openmp(mt_shared.data(), entry.waveform.gf.data(),
                                                amp_scale_sub.data(), sign_scale_sub.data(),
                                                spec.n_phases, n_sub, entry.waveform.n_samples);
             }
@@ -803,155 +708,105 @@ int main(int argc, char *argv[]) {
                                  .count();
         };
 
-        // 5-7. Execute and atomically commit status_N.h5:/intermediates.
-        if (all_contiguous) {
-            // Fast path: stream each contiguous combo directly via HDF5 hyperslab writes.
-            auto streaming_writer = [&](const std::string &root) {
-                // Cleanup guard declared before dataset handles so handles close before deletion.
-                TempGroupCleanupGuard cleanup(status_file, root);
-                std::vector<CanonicalWriter> writers(active_groups.size());
+        auto pack_outputs = [&](const XCorrGroupSpec &spec) {
+            const size_t n = cc_max_sub.size();
+            cc_max_f32.resize(n);
+            for (size_t i = 0; i < n; ++i)
+                cc_max_f32[i] = static_cast<float>(cc_max_sub[i]);
 
-                status_file.create_group(root.c_str());
-                for (size_t g_idx = 0; g_idx < active_groups.size(); ++g_idx) {
-                    const XCorrGroupSpec &spec = active_groups[g_idx];
-                    const std::string group = root + "/" + spec.key;
-                    status_file.create_group(group.c_str());
-
-                    CanonicalWriter &w = writers[g_idx];
-                    w.cc.create(status_file.file_id, (group + "/cc_max").c_str(), H5T_NATIVE_DOUBLE,
-                                spec.n_phases, N_trials);
-                    w.lag.create(status_file.file_id, (group + "/best_lag").c_str(),
-                                 H5T_NATIVE_INT32, spec.n_phases, N_trials);
-                    if (need_psr)
-                        w.energy.create(status_file.file_id, (group + "/syn_energy").c_str(),
-                                        H5T_NATIVE_DOUBLE, spec.n_phases, N_trials);
-                    if (need_waveform_scale) {
-                        w.amp.create(status_file.file_id, (group + "/amp_scale").c_str(),
-                                     H5T_NATIVE_DOUBLE, spec.n_phases, N_trials);
-                        w.sign.create(status_file.file_id, (group + "/sign_scale").c_str(),
-                                      H5T_NATIVE_INT8, spec.n_phases, N_trials);
-                    }
+            if (spec.lag_type == LagStorageType::Int8) {
+                best_lag_i8.resize(n);
+                for (size_t i = 0; i < n; ++i) {
+                    const int32_t v = best_lag_sub[i];
+                    if (v < -128 || v > 127)
+                        throw std::runtime_error("best_lag overflows int8 for group " + spec.key);
+                    best_lag_i8[i] = static_cast<int8_t>(v);
                 }
-
-                for (const auto &group : groups) {
-                    const double *mt_ptr = resolve_combo_mt(group);
-                    const hsize_t col_offset = static_cast<hsize_t>(group.begin);
-                    const hsize_t col_count = static_cast<hsize_t>(group.count);
-
-                    for (size_t g_idx = 0; g_idx < active_groups.size(); ++g_idx) {
-                        evaluate_combo_group(group, g_idx, mt_ptr);
-                        CanonicalWriter &w = writers[g_idx];
-                        w.cc.write_columns(cc_max_sub.data(), H5T_NATIVE_DOUBLE, col_offset,
-                                           col_count);
-                        w.lag.write_columns(best_lag_sub.data(), H5T_NATIVE_INT32, col_offset,
-                                            col_count);
-                        if (need_psr)
-                            w.energy.write_columns(energy_sub.data(), H5T_NATIVE_DOUBLE, col_offset,
-                                                   col_count);
-                        if (need_waveform_scale) {
-                            w.amp.write_columns(amp_scale_sub.data(), H5T_NATIVE_DOUBLE, col_offset,
-                                                col_count);
-                            w.sign.write_columns(sign_scale_sub.data(), H5T_NATIVE_INT8, col_offset,
-                                                 col_count);
-                        }
-                    }
-
-                    for (int si = 0; si < group.count; ++si)
-                        fm::mark_trial_completed(completed, static_cast<size_t>(group.begin + si));
+            } else if (spec.lag_type == LagStorageType::Int16) {
+                best_lag_i16.resize(n);
+                for (size_t i = 0; i < n; ++i) {
+                    const int32_t v = best_lag_sub[i];
+                    if (v < -32768 || v > 32767)
+                        throw std::runtime_error("best_lag overflows int16 for group " + spec.key);
+                    best_lag_i16[i] = static_cast<int16_t>(v);
                 }
+            }
+        };
 
-                fm::validate_trials_completed(completed);
-                for (auto &w : writers)
-                    w.close();
-                cleanup.dismiss();
-            };
-            fm::commit_intermediates(status_file, streaming_writer, validate_intermediates);
-        } else {
-            // Fallback path for shuffled/non-contiguous trials: buffer full arrays and scatter.
-            std::vector<GroupBuffers> buffers(active_groups.size());
+        // 5. Stream combos into PID-suffixed temp HDF5 file, then atomically rename.
+        const std::filesystem::path out_fs(output_path);
+        if (out_fs.has_parent_path())
+            std::filesystem::create_directories(out_fs.parent_path());
+        const std::string tmp_path = output_path + ".tmp." + std::to_string(getpid());
+        TempFileCleanupGuard cleanup(tmp_path);
+
+        Hdf5Handle out_file;
+        out_file.create(tmp_path.c_str());
+        out_file.create_group("/meta");
+        out_file.write_int64_scalar("/meta/N_trials", N_trials);
+        out_file.write_int32_scalar("/meta/iteration", iteration);
+
+        out_file.create_group("/intermediates");
+        std::vector<CanonicalWriter> writers(active_groups.size());
+        const hsize_t total_cols = static_cast<hsize_t>(N_trials);
+        for (size_t g_idx = 0; g_idx < active_groups.size(); ++g_idx) {
+            const XCorrGroupSpec &spec = active_groups[g_idx];
+            const std::string group = "/intermediates/" + spec.key;
+            out_file.create_group(group.c_str());
+
+            CanonicalWriter &w = writers[g_idx];
+            w.cc.create(out_file.file_id, (group + "/cc_max").c_str(), H5T_NATIVE_FLOAT,
+                        spec.n_phases, total_cols);
+            w.lag.create(out_file.file_id, (group + "/best_lag").c_str(),
+                         lag_hdf5_type(spec.lag_type), spec.n_phases, total_cols);
+            if (need_psr)
+                w.energy.create(out_file.file_id, (group + "/syn_energy").c_str(),
+                                H5T_NATIVE_DOUBLE, spec.n_phases, total_cols);
+            if (need_waveform_scale) {
+                w.amp.create(out_file.file_id, (group + "/amp_scale").c_str(), H5T_NATIVE_DOUBLE,
+                             spec.n_phases, total_cols);
+                w.sign.create(out_file.file_id, (group + "/sign_scale").c_str(), H5T_NATIVE_INT8,
+                              spec.n_phases, total_cols);
+            }
+        }
+
+        const hsize_t col_count = static_cast<hsize_t>(n_mt);
+        for (size_t ci = 0; ci < combos.size(); ++ci) {
+            const hsize_t col_offset = static_cast<hsize_t>(ci) * col_count;
             for (size_t g_idx = 0; g_idx < active_groups.size(); ++g_idx) {
-                const size_t output_count =
-                    fm::checked_mul(static_cast<size_t>(active_groups[g_idx].n_phases), trial_count,
-                                    "group output");
-                buffers[g_idx].cc_max.assign(output_count, 0.0);
-                buffers[g_idx].best_lag.assign(output_count, 0);
+                const XCorrGroupSpec &spec = active_groups[g_idx];
+                evaluate_combo_group(combos[ci], g_idx);
+                pack_outputs(spec);
+                CanonicalWriter &w = writers[g_idx];
+                w.cc.write_columns(cc_max_f32.data(), H5T_NATIVE_FLOAT, col_offset, col_count);
+                if (spec.lag_type == LagStorageType::Int8) {
+                    w.lag.write_columns(best_lag_i8.data(), H5T_NATIVE_INT8, col_offset, col_count);
+                } else if (spec.lag_type == LagStorageType::Int16) {
+                    w.lag.write_columns(best_lag_i16.data(), H5T_NATIVE_INT16, col_offset,
+                                        col_count);
+                } else {
+                    w.lag.write_columns(best_lag_sub.data(), H5T_NATIVE_INT32, col_offset,
+                                        col_count);
+                }
                 if (need_psr)
-                    buffers[g_idx].syn_energy.assign(output_count, 0.0);
+                    w.energy.write_columns(energy_sub.data(), H5T_NATIVE_DOUBLE, col_offset,
+                                           col_count);
                 if (need_waveform_scale) {
-                    buffers[g_idx].amp_scale.assign(output_count, 0.0);
-                    buffers[g_idx].sign_scale.assign(output_count, 0);
+                    w.amp.write_columns(amp_scale_sub.data(), H5T_NATIVE_DOUBLE, col_offset,
+                                        col_count);
+                    w.sign.write_columns(sign_scale_sub.data(), H5T_NATIVE_INT8, col_offset,
+                                         col_count);
                 }
             }
-
-            for (const auto &group : groups) {
-                const double *mt_ptr = resolve_combo_mt(group);
-                const size_t n_sub = static_cast<size_t>(group.count);
-                for (size_t g_idx = 0; g_idx < active_groups.size(); ++g_idx) {
-                    evaluate_combo_group(group, g_idx, mt_ptr);
-                    const int n_ph = active_groups[g_idx].n_phases;
-                    GroupBuffers &buf = buffers[g_idx];
-                    for (int ph = 0; ph < n_ph; ++ph) {
-                        const size_t src_base = static_cast<size_t>(ph) * n_sub;
-                        const size_t row_base = static_cast<size_t>(ph) * trial_count;
-                        for (int si = 0; si < group.count; ++si) {
-                            const size_t trial_index = static_cast<size_t>(
-                                group.is_contiguous ? group.begin + si : group.indices[si]);
-                            const size_t src = src_base + static_cast<size_t>(si);
-                            const size_t dst = row_base + trial_index;
-                            buf.cc_max[dst] = cc_max_sub[src];
-                            buf.best_lag[dst] = best_lag_sub[src];
-                            if (need_psr)
-                                buf.syn_energy[dst] = energy_sub[src];
-                            if (need_waveform_scale) {
-                                buf.amp_scale[dst] = amp_scale_sub[src];
-                                buf.sign_scale[dst] = sign_scale_sub[src];
-                            }
-                        }
-                    }
-                }
-                for (int si = 0; si < group.count; ++si) {
-                    const size_t trial_index = static_cast<size_t>(
-                        group.is_contiguous ? group.begin + si : group.indices[si]);
-                    fm::mark_trial_completed(completed, trial_index);
-                }
-            }
-
-            fm::validate_trials_completed(completed);
-
-            auto write_intermediates = [&](const std::string &root) {
-                status_file.create_group(root.c_str());
-                for (size_t g_idx = 0; g_idx < active_groups.size(); ++g_idx) {
-                    const XCorrGroupSpec &spec = active_groups[g_idx];
-                    const GroupBuffers &buf = buffers[g_idx];
-                    const std::string group = root + "/" + spec.key;
-                    status_file.create_group(group.c_str());
-                    status_file.write_double_2d((group + "/cc_max").c_str(), buf.cc_max.data(),
-                                                spec.n_phases, N_trials);
-                    status_file.write_int32_2d((group + "/best_lag").c_str(), buf.best_lag.data(),
-                                               spec.n_phases, N_trials);
-                    if (need_psr)
-                        status_file.write_double_2d((group + "/syn_energy").c_str(),
-                                                    buf.syn_energy.data(), spec.n_phases, N_trials);
-                    if (need_waveform_scale) {
-                        status_file.write_double_2d((group + "/amp_scale").c_str(),
-                                                    buf.amp_scale.data(), spec.n_phases, N_trials);
-                        status_file.write_int8_2d((group + "/sign_scale").c_str(),
-                                                  buf.sign_scale.data(), spec.n_phases, N_trials);
-                    }
-                }
-            };
-            fm::commit_intermediates(status_file, write_intermediates, validate_intermediates);
         }
 
-        if (!shared_mt_grid) {
-            release_vector(s_idx_host);
-            release_vector(d_idx_host);
-            release_vector(r_idx_host);
-            release_vector(iso_idx_host);
-            release_vector(clvd_idx_host);
-        }
+        for (auto &w : writers)
+            w.close();
+        out_file.flush();
+        out_file.close();
+        std::filesystem::rename(tmp_path, output_path);
+        cleanup.dismiss();
 
-        status_file.close();
         for (auto &cache : caches)
             cache->release_all();
 
@@ -965,13 +820,18 @@ int main(int argc, char *argv[]) {
                                     std::chrono::steady_clock::now() - forward_started)
                                     .count();
         std::cout << "fm_forward: timing ms evaluation=" << evaluation_ms << " total=" << total_ms
-                  << " (streaming=" << (all_contiguous ? 1 : 0)
-                  << ", shared_mt=" << (shared_mt_grid ? 1 : 0)
-                  << ", groups=" << active_groups.size() << ")" << std::endl;
+                  << " (groups=" << active_groups.size() << ", lag_types=";
+        for (size_t g_idx = 0; g_idx < active_groups.size(); ++g_idx) {
+            if (g_idx > 0)
+                std::cout << ",";
+            std::cout << active_groups[g_idx].key << ":"
+                      << lag_type_name(active_groups[g_idx].lag_type);
+        }
+        std::cout << ")" << std::endl;
 
         std::cout << "fm_forward: " << N_trials << " trials × " << combos.size() << " combos -> "
                   << active_groups.size() << " groups, " << N_phases << " phases, " << N_stations
-                  << " stations (intermediates written)" << std::endl;
+                  << " stations (wrote " << output_path << ")" << std::endl;
 
     } catch (const std::exception &e) {
         std::cerr << "fm_forward error: " << e.what() << std::endl;

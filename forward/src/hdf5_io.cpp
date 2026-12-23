@@ -37,6 +37,11 @@ void Hdf5Handle::open(const char *path, unsigned flags) {
     check_null("H5Fopen", file_id);
 }
 
+void Hdf5Handle::create(const char *path) {
+    file_id = H5Fcreate(path, H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
+    check_null("H5Fcreate", file_id);
+}
+
 void Hdf5Handle::close() {
     if (file_id >= 0) {
         check_herr("H5Fclose", H5Fclose(file_id));
@@ -57,6 +62,17 @@ int Hdf5Handle::read_int_scalar(const char *path) {
     return value;
 }
 
+int64_t Hdf5Handle::read_int64_scalar(const char *path) {
+    hid_t dset = H5Dopen(file_id, path, H5P_DEFAULT);
+    check_null("H5Dopen (int64_scalar)", dset);
+
+    int64_t value = 0;
+    check_herr("H5Dread (int64_scalar)",
+               H5Dread(dset, H5T_NATIVE_INT64, H5S_ALL, H5S_ALL, H5P_DEFAULT, &value));
+    check_herr("H5Dclose (int64_scalar)", H5Dclose(dset));
+    return value;
+}
+
 double Hdf5Handle::read_double_scalar(const char *path) {
     hid_t dset = H5Dopen(file_id, path, H5P_DEFAULT);
     check_null("H5Dopen (double_scalar)", dset);
@@ -66,6 +82,44 @@ double Hdf5Handle::read_double_scalar(const char *path) {
                H5Dread(dset, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, &value));
     check_herr("H5Dclose (double_scalar)", H5Dclose(dset));
     return value;
+}
+
+// --- Scalar writers ---
+
+void Hdf5Handle::write_int32_scalar(const char *path, int32_t value) {
+    hid_t space = H5Screate(H5S_SCALAR);
+    check_null("H5Screate (write_int32_scalar)", space);
+    hid_t dset =
+        H5Dcreate(file_id, path, H5T_NATIVE_INT32, space, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+    if (dset < 0) {
+        H5Sclose(space);
+        throw std::runtime_error("HDF5 error (invalid id) in H5Dcreate (write_int32_scalar)");
+    }
+    const herr_t write_status =
+        H5Dwrite(dset, H5T_NATIVE_INT32, H5S_ALL, H5S_ALL, H5P_DEFAULT, &value);
+    const herr_t space_status = H5Sclose(space);
+    const herr_t dset_status = H5Dclose(dset);
+    check_herr("H5Dwrite (write_int32_scalar)", write_status);
+    check_herr("H5Sclose (write_int32_scalar)", space_status);
+    check_herr("H5Dclose (write_int32_scalar)", dset_status);
+}
+
+void Hdf5Handle::write_int64_scalar(const char *path, int64_t value) {
+    hid_t space = H5Screate(H5S_SCALAR);
+    check_null("H5Screate (write_int64_scalar)", space);
+    hid_t dset =
+        H5Dcreate(file_id, path, H5T_NATIVE_INT64, space, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+    if (dset < 0) {
+        H5Sclose(space);
+        throw std::runtime_error("HDF5 error (invalid id) in H5Dcreate (write_int64_scalar)");
+    }
+    const herr_t write_status =
+        H5Dwrite(dset, H5T_NATIVE_INT64, H5S_ALL, H5S_ALL, H5P_DEFAULT, &value);
+    const herr_t space_status = H5Sclose(space);
+    const herr_t dset_status = H5Dclose(dset);
+    check_herr("H5Dwrite (write_int64_scalar)", write_status);
+    check_herr("H5Sclose (write_int64_scalar)", space_status);
+    check_herr("H5Dclose (write_int64_scalar)", dset_status);
 }
 
 // --- 1D readers ---
@@ -124,37 +178,60 @@ std::vector<double> Hdf5Handle::read_double_1d(const char *path) {
     return result;
 }
 
-// --- 2D reader ---
+// --- 2D readers ---
 
-std::vector<double> Hdf5Handle::read_double_2d(const char *path, int &rows, int &cols) {
+template <typename T>
+static std::vector<T> read_typed_2d(hid_t file_id, const char *path, hid_t mem_type, int &rows,
+                                    int &cols, const char *label) {
     hid_t dset = H5Dopen(file_id, path, H5P_DEFAULT);
-    check_null("H5Dopen (double_2d)", dset);
+    check_null(label, dset);
 
     hid_t space = H5Dget_space(dset);
-    check_null("H5Dget_space (double_2d)", space);
+    if (space < 0) {
+        H5Dclose(dset);
+        throw std::runtime_error(std::string("HDF5 error (invalid id) in H5Dget_space ") + label);
+    }
 
     int ndims = H5Sget_simple_extent_ndims(space);
     if (ndims != 2) {
         H5Sclose(space);
         H5Dclose(dset);
-        throw std::runtime_error("read_double_2d: dataset is not 2-dimensional");
+        throw std::runtime_error(std::string(label) + ": dataset is not 2-dimensional");
     }
 
     hsize_t dims[2] = {0, 0};
-    check_herr("H5Sget_simple_extent_dims (double_2d)",
-               H5Sget_simple_extent_dims(space, dims, nullptr));
+    check_herr(label, H5Sget_simple_extent_dims(space, dims, nullptr));
 
-    rows = checked_int_dimension(dims[0], "read_double_2d rows");
-    cols = checked_int_dimension(dims[1], "read_double_2d cols");
+    rows = checked_int_dimension(dims[0], label);
+    cols = checked_int_dimension(dims[1], label);
 
-    std::vector<double> result(
-        fm::checked_mul(static_cast<size_t>(rows), static_cast<size_t>(cols), "read_double_2d"));
-    check_herr("H5Dread (double_2d)",
-               H5Dread(dset, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, result.data()));
+    std::vector<T> result(
+        fm::checked_mul(static_cast<size_t>(rows), static_cast<size_t>(cols), label));
+    check_herr(label, H5Dread(dset, mem_type, H5S_ALL, H5S_ALL, H5P_DEFAULT, result.data()));
 
-    check_herr("H5Sclose (double_2d)", H5Sclose(space));
-    check_herr("H5Dclose (double_2d)", H5Dclose(dset));
+    check_herr(label, H5Sclose(space));
+    check_herr(label, H5Dclose(dset));
     return result;
+}
+
+std::vector<double> Hdf5Handle::read_double_2d(const char *path, int &rows, int &cols) {
+    return read_typed_2d<double>(file_id, path, H5T_NATIVE_DOUBLE, rows, cols, "read_double_2d");
+}
+
+std::vector<float> Hdf5Handle::read_float_2d(const char *path, int &rows, int &cols) {
+    return read_typed_2d<float>(file_id, path, H5T_NATIVE_FLOAT, rows, cols, "read_float_2d");
+}
+
+std::vector<int8_t> Hdf5Handle::read_int8_2d(const char *path, int &rows, int &cols) {
+    return read_typed_2d<int8_t>(file_id, path, H5T_NATIVE_INT8, rows, cols, "read_int8_2d");
+}
+
+std::vector<int16_t> Hdf5Handle::read_int16_2d(const char *path, int &rows, int &cols) {
+    return read_typed_2d<int16_t>(file_id, path, H5T_NATIVE_INT16, rows, cols, "read_int16_2d");
+}
+
+std::vector<int32_t> Hdf5Handle::read_int32_2d(const char *path, int &rows, int &cols) {
+    return read_typed_2d<int32_t>(file_id, path, H5T_NATIVE_INT32, rows, cols, "read_int32_2d");
 }
 
 // --- 3D reader ---

@@ -21,6 +21,17 @@ struct CacheKeyHash {
     }
 };
 
+namespace fm {
+
+/// Return Gaussian STF half-width in samples using round-half-to-even parity with Julia.
+int gaussian_stf_halfwidth(double sigma, double dt);
+
+/// Convolve padded phase-major GF [n_phases × (n_out + 2*stf_pad) × 6] into [n_phases × n_out × 6].
+void convolve_gaussian_stf_padded(const double *gf_pad, int n_phases, int n_out, int stf_pad,
+                                  double sigma, double dt, double *gf_out);
+
+} // namespace fm
+
 // ─ Per-module cache storage (row-major flat arrays) ─
 
 struct XCorrCache {
@@ -77,35 +88,40 @@ struct CacheEntry {
     }
 };
 
-// ─ DataCache — streaming single-group cache with per-band obs reuse ─
+// ─ DataCache — streaming single-group cache with raw padded GF reuse across durations ─
 
 class DataCache {
   public:
-    /// Construct for one independent XCorr module with per-band maxlag counts.
-    DataCache(std::string module_name, std::vector<int> maxlag_by_band,
-              bool retain_waveforms = false);
+    /// Construct for one deduplicated intermediate group with per-band maxlag counts and durations.
+    DataCache(std::string group_key, std::vector<int> maxlag_by_band, double dt,
+              std::vector<double> durations, bool retain_waveforms = false);
     ~DataCache();
     DataCache(const DataCache &) = delete;
     DataCache &operator=(const DataCache &) = delete;
 
-    /// Map a global trial freq_idx (1-based) to this module's local band index (1-based).
+    /// Map a global trial freq_idx (1-based) to this group's local band index (1-based).
     int local_band(int freq_idx) const;
 
     /// Open database.h5, cache per-band obs/obs_norm2 once, and validate combo GF metadata.
     void prepare(const std::string &database_path, const std::vector<CacheKey> &combos);
 
-    /// Read GF and compute O(N + maxlag) reductions for one combo into the reusable active entry.
+    /// Read padded GF (cached across durations), convolve STF, and compute O(N + maxlag)
+    /// reductions.
     const CacheEntry &load_combo(int freq_idx, int location_idx, int duration_idx);
 
     /// Close database handle and release all cached buffers.
     void release_all();
 
-    const std::string &module_name() const {
-        return module_name_;
+    const std::string &group_key() const {
+        return group_key_;
     }
 
     int n_phases() const {
         return n_phases_;
+    }
+
+    int max_eff_maxlag() const {
+        return max_eff_maxlag_;
     }
 
     size_t max_cc_rows() const {
@@ -120,12 +136,19 @@ class DataCache {
     std::unique_ptr<Hdf5Handle> h5_;
     std::unordered_map<int, FreqObsCache> obs_cache_;
     CacheEntry current_entry_;
+    std::vector<double> raw_gf_pad_; // [n_phases × (N + 2*stf_pad) × 6]
+    int raw_gf_freq_ = -1;
+    int raw_gf_loc_ = -1;
+    int stf_pad_ = 0;
     std::vector<double> gf_scratch_;
 
-    std::string module_name_;
+    std::string group_key_;
     std::vector<int> maxlag_by_band_;
+    double dt_ = 0.0;
+    std::vector<double> durations_;
     bool retain_waveforms_;
     int n_phases_ = 0;
+    int max_eff_maxlag_ = 0;
     size_t max_cc_rows_ = 0;
     size_t max_samples_ = 0;
 };
