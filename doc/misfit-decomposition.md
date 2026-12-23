@@ -101,12 +101,12 @@ end
 ## 8. assess.jl 流程
 
 ```
-1. 读 status_N.h5:/intermediates/  2. 读 database.h5:/config/{Module}/（operator/phase/output/bases/is_composed）
-3. 读 database.h5:/station, /{Module}/station_idx
-4. Level 1 实例: misfit = EXTRACTORS[(operator, output)](intermediate, ctx) → /misfits/{name}
-5. DSL Expression：对齐 bases 后，把中间量代入表达式树 → /misfits/{name}
-6. Legacy Level 2（拓扑排序）: misfit = COMPOSERS[operator](...) → /misfits/{name}
-7. 汇总：同 channel 的 phase 目标求和 → 加 channel 目标 → 同 station channels 求和 → 加 station 目标 → stations 求和
+1. 读 `intermediates_N.h5:/intermediates/` 或 `FMSTRM01` 二进制管道（`--stream-stdin`）  2. 读 `database.h5:/config/{Module}/`（operator/phase/output/bases/is_composed）
+3. 读 `database.h5:/station`, `/{intermediate_key}/station_idx`
+4. Level 1 实例: misfit = EXTRACTORS[(operator, output)](intermediate, ctx) → 分块求值（`--save-level full` 时写入 `/misfits/{name}`）
+5. DSL Expression：对齐 bases 后，把中间量代入表达式树 → 分块求值
+6. Legacy Level 2（拓扑排序）: misfit = COMPOSERS[operator](...)
+7. 分块分层汇总：同 channel 的 phase 目标求和 → 加 channel 目标 → 同 station channels 求和 → 加 station 目标 → stations 求和，维护 Top-K 并写入 `assess_N.h5`
 ```
 
 ## 9. use_misfit! 后端接口（shared/config）

@@ -6,31 +6,28 @@
 |---------------|-------------|------------------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------|
 | `EventInfo` | Yes | `longitude`, `latitude`, `depth`, `magnitude`, `origintime` | Event location and magnitude |
 | `StationInfo` | Yes | `id`, `network`, `station`, `channel`, `latitude`, `longitude`, `elevation`, `dt`, `begin_time` | Station metadata |
-| `ModuleData` | Yes | `obs`, `obs_norm2`, `gf`, `synamp`, `synamp_lag`, `dot_obs_gf_lag`, `amp_P`, `amp_S`, `obs_psr`, `channel_id`, `station_idx` | Unified per-module preprocessing output |
+| `ModuleData` | Yes | `obs`, `obs_norm2`, `gf`, `stf_pad`, `channel_id`, `station_idx` | Deduplicated per-group preprocessing output (no STF axis) |
 | `PhasePick` | Yes | `station_id`, `P_time`, `S_time`, `P_polarity` | Phase arrival picks |
-| `TrialSet` | Yes | `strike_idx`, `dip_idx`, `rake_idx`, `iso_idx`, `clvd_idx`, `location_idx`, `freq_idx`, `duration_idx` | Search trial generation output (indices only; physical values live in `/paraspace`) |
 | `Strategy` | No | `strike_indices`, `dip_indices`, `rake_indices`, `iso_indices`, `clvd_indices`, `location_indices`, `freq_indices`, `duration_indices`, `iteration` | Full 8-axis index-only search strategy pointing into `/paraspace` |
+| `TrialPlan` | Yes | 8 `Int32` axis vectors + `iteration::Int32` + `N_trials::Int64` | Compact virtual Cartesian trial plan (replaces materialized trial tables) |
 | `ConfigError` | No (Config) | `func`, `msg` | Config interface error |
 
-`ModuleData` replaced the earlier `XCorrObs`, `XCorrGF`, `PolarityGF` structs.
-It stores per-band observation data and per-location/per-band/per-duration GF data keyed by 1-based `Int` `location_idx`, with
-per-operator reduction fields populated depending on module type:
-
-- `obs_norm2`, `synamp_lag`, `dot_obs_gf_lag` — XCorr (per-lag reductions)
-- `synamp` — legacy single-window Gram matrix (XCorr, pre per-lag refactor)
-- `amp_P`, `amp_S`, `obs_psr` — legacy standalone PSR fields; active PSR reuses XCorr `obs_norm2` and forward `syn_energy`
-- `gf` — trimmed GF waveforms (debug-only, XCorr)
+`ModuleData` stores per-band observation data (`obs`, `obs_norm2`) and padded,
+duration-free per-location/per-band GF data (`gf`, `stf_pad`) keyed by 1-based
+`Int` `location_idx`. Legacy `synamp`, `synamp_lag`, `dot_obs_gf_lag`, `amp_P`,
+`amp_S`, `obs_psr`, and standalone Polarity fields are removed.
 
 ## Key Functions
 
 ### Database Writing
 
-- `write_database(h5file, config, event, station, channel_data, gf_data, module_data::Dict{String, ModuleData}; paraspace=nothing)` — creates `database.h5` from scratch; writes `/paraspace`, `/config`, `/event`, `/station`, `/channel`, `/gf`, and per-module groups `/{ModuleName}/` with obs and gf data
-- `write_strategy(h5file, strategy)` — writes `/strategy` to `status_N.h5`
-- `write_trials(h5file, trials)` — writes `/trials` to `status_N.h5`
+- `atomic_h5write(f, path)` — writes into PID-suffixed `.tmp.<pid>` and atomically renames into `path`
+- `write_database(h5file, config, event, station, channel_data, gf_data, module_data::Dict{String, ModuleData}; paraspace=nothing)` — creates immutable `database.h5` with deduplicated `/{intermediate_key}/` groups
+- `write_strategy(h5file, strategy)` — writes `/strategy` to immutable `strategy_0.h5`
+- `write_plan(h5file, plan)` — writes `/plan` to immutable `plan_{N}.h5`
 - `write_misfits(h5file, modname, data)` — writes per-module misfit matrix to `/misfits`
 - `write_paraspace(h5file, paraspace)` — writes `/paraspace` group
-- `write_output(h5file, solution, uncertainty, per_phase, per_station_summary, summary)` — writes final `output.h5`
+- `write_output(h5file, solution, uncertainty, per_phase, per_station_summary, summary)` — writes immutable `output.h5`
 
 ### Database Reading
 
@@ -39,8 +36,8 @@ per-operator reduction fields populated depending on module type:
 - `read_stations(h5file) -> Vector{StationInfo}`
 - `read_phase_picks(h5file) -> Vector{PhasePick}` — reads the raw-input `/phase_picks` group
 - `read_waveform(h5file, phase_id) -> Vector{Float64}` — reads raw-input `/waveforms/{phase_id}`
-- `read_trials(h5file) -> TrialSet`
 - `read_strategy(h5file) -> Strategy`
+- `read_plan(h5file) -> TrialPlan`
 - `read_misfits(h5file) -> Dict{Symbol, Matrix{Float64}}` — reads all misfit matrices from `/misfits`
 - `read_greens(h5file, phase_id, location_idx) -> Matrix{Float64}` — reads raw GF at `/gf/{location_idx}/{channel_id}` (group names are 1-based indices into `/paraspace/{latitude,longitude,depth}`)
 - `read_paraspace(h5file) -> Dict{String, Any}` — reads `/paraspace`
@@ -52,7 +49,7 @@ per-operator reduction fields populated depending on module type:
 - `compute_azimuth(lat1, lon1, lat2, lon2) -> Float64` — azimuth (degrees, 0 = N)
 - `extract_station(phase_id) -> String` — station key from phase identifier
 - `extract_phase_type(phase_id) -> String` — phase type ("P" or "S") from phase identifier
-- `find_latest_status(status_dir) -> (filepath, iteration)` — finds highest `status_N.h5`
+- `find_latest_strategy(dirs...)` / `find_latest_file(dir, prefix)` — discovers latest immutable `strategy_*.h5`, `plan_*.h5`, `assess_*.h5`
 
 ## HDF5 Schema
 
@@ -60,7 +57,7 @@ See `doc/schema.md` for the full schema specification.
 
 Key points:
 
-- Per-module data is written to `/{ModuleName}/` — group name matches the module instance name from `misfit_modules`
-- `/{ModuleName}/obs/{band}/` contains preprocessed observation data
-- `/{ModuleName}/gf/{location_idx}/{band}/{duration}/` contains preprocessed Green's functions
-- Metadata (`channel_id`, `station_idx`) is written at the module group root
+- Per-group data is written once to `/{intermediate_key}/` — shared by alias modules (e.g. `LagP` shares `XcorrP`)
+- `/{intermediate_key}/obs/{band}/` contains `obs` and `obs_norm2`
+- `/{intermediate_key}/gf/{location_idx}/{band}/` contains padded `gf` and `stf_pad` (no duration axis)
+- Metadata (`channel_id`, `station_idx`) is written at the group root

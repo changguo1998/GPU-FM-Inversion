@@ -205,6 +205,82 @@ end
             end
         end
 
+        @testset "stream pipe vs cached bit-for-bit parity" begin
+            assess_stream = joinpath(status_dir, "assess_stream.h5")
+            fwd_exe = forward_executable()
+            assess_script = joinpath(PROJECT_ROOT, "scripts", "assess.jl")
+            cmd_stream = pipeline(
+                `$fwd_exe --stream-stdout $db $plan0`,
+                addenv(
+                    `$(Base.julia_cmd()) --project=$PROJECT_ROOT $assess_script --stream-stdin --save-level full $db $plan0 $assess_stream`,
+                    "FM_ASSESS_CHUNK_TRIALS" => "17",
+                ),
+            )
+            @test success(cmd_stream)
+            h5open(assess_full, "r") do ff
+                h5open(assess_stream, "r") do fs
+                    @test read(fs["/aggregate/total"]) == read(ff["/aggregate/total"])
+                    @test read(fs["/top_k/trial_idx"]) == read(ff["/top_k/trial_idx"])
+                    @test read(fs["/top_k/total"]) == read(ff["/top_k/total"])
+                    @test read(fs["/top_k/station_total"]) == read(ff["/top_k/station_total"])
+                    for name in
+                        ("XcorrP", "XcorrS", "LagP", "LagS", "Psr", "PolarityP", "CombinedP")
+                        @test read(fs["/misfits/$name"]) == read(ff["/misfits/$name"])
+                        @test read(fs["/top_k/misfits/$name"]) == read(ff["/top_k/misfits/$name"])
+                    end
+                    for key in ("XcorrP", "XcorrS")
+                        @test read(fs["/top_k/intermediates/$key/cc_max"]) ==
+                              read(ff["/top_k/intermediates/$key/cc_max"])
+                        @test read(fs["/top_k/intermediates/$key/best_lag"]) ==
+                              read(ff["/top_k/intermediates/$key/best_lag"])
+                    end
+                end
+            end
+
+            # Subset --modules must still drain all streamed groups cleanly.
+            assess_sub_cached = joinpath(status_dir, "assess_sub_cached.h5")
+            assess_sub_stream = joinpath(status_dir, "assess_sub_stream.h5")
+            @test run_stage_script(
+                joinpath("scripts", "assess.jl"),
+                ["--modules", "XcorrP,PolarityP", db, plan0, inter0, assess_sub_cached],
+            ).ok
+            cmd_sub = pipeline(
+                `$fwd_exe --stream-stdout $db $plan0`,
+                `$(Base.julia_cmd()) --project=$PROJECT_ROOT $assess_script --stream-stdin --modules XcorrP,PolarityP $db $plan0 $assess_sub_stream`,
+            )
+            @test success(cmd_sub)
+            h5open(assess_sub_cached, "r") do fc
+                h5open(assess_sub_stream, "r") do fs
+                    @test read(fs["/aggregate/total"]) == read(fc["/aggregate/total"])
+                    @test read(fs["/top_k/trial_idx"]) == read(fc["/top_k/trial_idx"])
+                    @test read(fs["/top_k/misfits/XcorrP"]) == read(fc["/top_k/misfits/XcorrP"])
+                    @test read(fs["/top_k/misfits/PolarityP"]) ==
+                          read(fc["/top_k/misfits/PolarityP"])
+                end
+            end
+
+            # Truncated stream must fail loudly without leaving target or temp files.
+            assess_trunc = joinpath(status_dir, "assess_trunc.h5")
+            trunc_bytes = IOBuffer()
+            raw_stream = read(`$fwd_exe --stream-stdout $db $plan0`)
+            @test length(raw_stream) > 64
+            write(trunc_bytes, raw_stream[1:64])
+            seekstart(trunc_bytes)
+            p_trunc = run(
+                pipeline(
+                    ignorestatus(
+                        `$(Base.julia_cmd()) --project=$PROJECT_ROOT $assess_script --stream-stdin --save-level full $db $plan0 $assess_trunc`,
+                    );
+                    stdin = trunc_bytes,
+                    stdout = devnull,
+                    stderr = devnull,
+                ),
+            )
+            @test !success(p_trunc)
+            @test !isfile(assess_trunc)
+            @test isempty(filter(n -> startswith(n, "assess_trunc.h5.tmp."), readdir(status_dir)))
+        end
+
         @testset "square-matrix intermediate transpose" begin
             n_p = h5open(f -> length(read(f["/XcorrP/channel_id"])), db, "r")
             sq_plan = joinpath(status_dir, "plan_square.h5")

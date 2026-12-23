@@ -7,11 +7,12 @@ set -euo pipefail
 #
 # assess.jl writes .decision.txt: non-empty = continue, empty = converged → output.jl
 # Usage: bash driver.sh --data-dir <dir> [--run-dir <dir>] [--skip-input]
-#                       [--save-level compact|full] [--top-k <K>]
-#                       [--trial-budget <N>] [--magnitude-method <method>]
+#                       [--mode stream|cached] [--save-level compact|full]
+#                       [--top-k <K>] [--trial-budget <N>]
+#                       [--magnitude-method <method>]
 
 help() {
-    echo "Usage: bash driver.sh --data-dir <dir> [--run-dir <dir>] [--skip-input] [--save-level compact|full] [--top-k <K>] [--trial-budget <N>] [--magnitude-method <method>]"
+    echo "Usage: bash driver.sh --data-dir <dir> [--run-dir <dir>] [--skip-input] [--mode stream|cached] [--save-level compact|full] [--top-k <K>] [--trial-budget <N>] [--magnitude-method <method>]"
 }
 
 # Defaults
@@ -20,6 +21,7 @@ CALL_FORWARD="${FM_FORWARD_EXE:-$SCRIPT_DIR/forward/build/forward}"
 DATA_DIR=""
 RUN_DIR=""
 SKIP_INPUT=0
+MODE="stream"
 SAVE_LEVEL="compact"
 TOP_K="100"
 TRIAL_BUDGET=""
@@ -48,6 +50,14 @@ while [[ $# -gt 0 ]]; do
         --skip-input)
             SKIP_INPUT=1
             shift
+            ;;
+        --mode)
+            [[ $# -ge 2 ]] || {
+                help >&2
+                exit 1
+            }
+            MODE="$2"
+            shift 2
             ;;
         --save-level)
             [[ $# -ge 2 ]] || {
@@ -142,6 +152,11 @@ if [[ ! -d "$DATA_DIR" ]]; then
     exit 1
 fi
 
+if [[ "$MODE" != "stream" && "$MODE" != "cached" ]]; then
+    error "invalid --mode: $MODE (expected stream or cached)"
+    exit 1
+fi
+
 if [[ "$SAVE_LEVEL" != "compact" && "$SAVE_LEVEL" != "full" ]]; then
     error "invalid --save-level: $SAVE_LEVEL (expected compact or full)"
     exit 1
@@ -232,13 +247,21 @@ while true; do
     info "($iteration) preprocess"
     "${CMD_CALL_JULIA[@]}" "$SCRIPT_DIR/scripts/preprocess.jl"
 
-    info "($iteration) forward"
-    "$CALL_FORWARD" "$DATABASE_H5" "$PLAN_FILE" "$INTER_FILE"
+    if [[ "$MODE" == "stream" ]]; then
+        info "($iteration) forward | assess (stream)"
+        "$CALL_FORWARD" --stream-stdout "$DATABASE_H5" "$PLAN_FILE" |
+            "${CMD_CALL_JULIA[@]}" "$SCRIPT_DIR/scripts/assess.jl" \
+                --stream-stdin --save-level "$SAVE_LEVEL" --top-k "$TOP_K" \
+                "$DATABASE_H5" "$PLAN_FILE" "$ASSESS_FILE"
+    else
+        info "($iteration) forward"
+        "$CALL_FORWARD" "$DATABASE_H5" "$PLAN_FILE" "$INTER_FILE"
 
-    info "($iteration) assess"
-    "${CMD_CALL_JULIA[@]}" "$SCRIPT_DIR/scripts/assess.jl" \
-        --save-level "$SAVE_LEVEL" --top-k "$TOP_K" \
-        "$DATABASE_H5" "$PLAN_FILE" "$INTER_FILE" "$ASSESS_FILE"
+        info "($iteration) assess"
+        "${CMD_CALL_JULIA[@]}" "$SCRIPT_DIR/scripts/assess.jl" \
+            --save-level "$SAVE_LEVEL" --top-k "$TOP_K" \
+            "$DATABASE_H5" "$PLAN_FILE" "$INTER_FILE" "$ASSESS_FILE"
+    fi
 
     if [[ ! -f "$ASSESS_DECISION_FILE" || -z "$(cat "$ASSESS_DECISION_FILE")" ]]; then
         info "assess converged — stopping after iteration $iteration"

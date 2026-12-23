@@ -31,29 +31,15 @@ lengths must otherwise match.
 ## Waveform comparison
 
 ```bash
-bash plot_waveforms.sh --data-dir <dir> --backend gnuplot
+bash plot_waveforms.sh --data-dir <dir> [--run-dir <run>] --backend gnuplot
 ```
 
-`scripts/extract_waveform_comparison.jl` finds the best trial in the latest
-status file (rejecting empty or non-finite aggregate misfits), dynamically
-discovers Xcorr `P`/`S` base modules from `/config` (preferring active base
-modules present in `status:/misfits` or referenced by active composed modules
-before falling back to all configured modules, preferring full-component
-modules per phase, and resolving each module's intermediate group via
-`/config/<module>/intermediate_key` with legacy fallback
-`{operator}{phase}[_{channel}]`), reads only the best-trial row via HDF5
-hyperslab slicing, resolves each module's local frequency band index as
-`length(band_low) == 1 ? 1 : frequency_index` when reading saved `obs` and
-filtering full waveforms, reconstructs synthetic waveforms from the selected
-Green's functions and solution moment tensor, and applies each channel's signed
-`best_lag` to the full preprocessed waveform before trimming the plotting
-window. If one phase is absent, it emits
-an empty NaN placeholder panel so the remaining phase still plots cleanly. When
-`/config/<module>/filter_order` is absent, it defaults to `4`. Before writing
-temporary Gnuplot data, it separately verifies the stored `cc_max` using the
-inversion kernel's fixed-window convention (`atol = 1e-4, rtol = 1e-4` to
-accommodate both FP64 and FP32 forward precision while still catching 1-sample
-shifts).
+`scripts/extract_waveform_comparison.jl` takes 5 arguments
+(`<database.h5> <plan_N.h5> <assess_N.h5> <output.h5> <out_dir>`), reads
+`/top_k/intermediates/{key}/*` from `assess_N.h5` and deduplicated `/{key}/` from
+`database.h5`, preprocesses full waveforms BEFORE applying online
+`Signal.convolve_gaussian_stf`, and verifies `cc_max` (`atol = 1e-4, rtol = 1e-4`
+covering both FP64 and FP32 forward). `--run-dir` defaults to `--data-dir`.
 
 `plot_waveforms.sh` handles a missing `status/` directory cleanly under
 `set -euo pipefail` and validates that at least one station is extracted before

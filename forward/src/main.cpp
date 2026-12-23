@@ -1,7 +1,10 @@
 #include <algorithm>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <csignal>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -29,9 +32,39 @@
 
 // main — forward stage entry point:
 //   forward [--backend auto|cpu|cuda] [--precision fp64|fp32] [--cuda-batch-trials N]
-//           <database.h5> <plan_N.h5> <intermediates_N.h5>
+//           [--stream-stdout] <database.h5> <plan_N.h5> [<intermediates_N.h5>]
 // Reads compact /plan axes, applies Gaussian STF convolution on the fly, runs
-// XCorr/waveform kernels, and atomically writes immutable intermediates_N.h5.
+// XCorr/waveform kernels, and either streams FMSTRM01 frames to stdout or
+// atomically writes immutable intermediates_N.h5.
+
+static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__,
+              "FMSTRM01 binary stream requires a little-endian host");
+
+constexpr char STREAM_MAGIC[8] = {'F', 'M', 'S', 'T', 'R', 'M', '0', '1'};
+constexpr uint32_t STREAM_VERSION = 1u;
+constexpr uint32_t STREAM_COMBO_TAG = 0x434D424Fu; // "CMBO"
+constexpr uint32_t STREAM_END_TAG = 0x454E4453u;   // "ENDS"
+
+void write_all(int fd, const void *data, size_t nbytes) {
+    const uint8_t *ptr = static_cast<const uint8_t *>(data);
+    size_t remaining = nbytes;
+    while (remaining > 0) {
+        const ssize_t written = ::write(fd, ptr, remaining);
+        if (written < 0) {
+            if (errno == EINTR)
+                continue;
+            throw std::runtime_error(std::string("stream write failed: ") + std::strerror(errno));
+        }
+        if (written == 0)
+            throw std::runtime_error("stream write returned 0 bytes");
+        ptr += static_cast<size_t>(written);
+        remaining -= static_cast<size_t>(written);
+    }
+}
+
+template <typename T> void write_pod(int fd, const T &value) {
+    write_all(fd, &value, sizeof(T));
+}
 
 struct ModuleConfig {
     std::string name;
@@ -103,6 +136,7 @@ struct CommandLineOptions {
     BackendRequest backend;
     fm::ComputePrecision precision;
     std::optional<size_t> cuda_batch_trials;
+    bool stream_stdout;
     std::string database_path;
     std::string plan_path;
     std::string output_path;
@@ -115,8 +149,8 @@ struct BackendSelection {
 };
 
 constexpr const char *USAGE = "Usage: forward [--backend auto|cpu|cuda] [--precision fp64|fp32] "
-                              "[--cuda-batch-trials N] <database.h5> <plan_N.h5> "
-                              "<intermediates_N.h5>";
+                              "[--cuda-batch-trials N] [--stream-stdout] <database.h5> "
+                              "<plan_N.h5> [<intermediates_N.h5>]";
 
 fm::ComputePrecision parse_precision(const std::string &value) {
     if (value == "fp64")
@@ -169,6 +203,7 @@ CommandLineOptions parse_command_line(int argc, char *argv[]) {
     if (const char *environment = std::getenv("FM_CUDA_BATCH_TRIALS"))
         batch_value = environment;
 
+    bool stream_stdout = false;
     std::vector<std::string> positional;
     for (int index = 1; index < argc; ++index) {
         const std::string argument = argv[index];
@@ -184,13 +219,16 @@ CommandLineOptions parse_command_line(int argc, char *argv[]) {
             if (++index >= argc)
                 throw std::runtime_error("--cuda-batch-trials requires a value");
             batch_value = argv[index];
+        } else if (argument == "--stream-stdout") {
+            stream_stdout = true;
         } else if (argument.rfind("--", 0) == 0) {
             throw std::runtime_error("unknown option: " + argument);
         } else {
             positional.push_back(argument);
         }
     }
-    if (positional.size() != 3)
+    const size_t expected_args = stream_stdout ? 2 : 3;
+    if (positional.size() != expected_args)
         throw std::runtime_error(USAGE);
 
     std::optional<size_t> batch_trials;
@@ -199,9 +237,10 @@ CommandLineOptions parse_command_line(int argc, char *argv[]) {
     return {parse_backend(backend_value),
             parse_precision(precision_value),
             batch_trials,
+            stream_stdout,
             positional[0],
             positional[1],
-            positional[2]};
+            stream_stdout ? "" : positional[2]};
 }
 
 BackendSelection select_backend(BackendRequest request) {
@@ -319,16 +358,17 @@ int main(int argc, char *argv[]) {
     try {
         const auto forward_started = std::chrono::steady_clock::now();
         const CommandLineOptions options = parse_command_line(argc, argv);
+        std::ostream &log_out = options.stream_stdout ? std::cerr : std::cout;
         const BackendSelection selection = select_backend(options.backend);
         if (options.cuda_batch_trials && selection.backend != Backend::CUDA)
             throw std::runtime_error("--cuda-batch-trials requires CUDA backend");
 
-        std::cout << "fm_forward: requested backend=" << backend_name(options.backend)
-                  << ", selected backend=" << (selection.backend == Backend::CUDA ? "cuda" : "cpu")
-                  << ", precision=" << precision_name(options.precision);
+        log_out << "fm_forward: requested backend=" << backend_name(options.backend)
+                << ", selected backend=" << (selection.backend == Backend::CUDA ? "cuda" : "cpu")
+                << ", precision=" << precision_name(options.precision);
         if (selection.backend == Backend::CUDA)
-            std::cout << ", device=0 (" << selection.device_name << ")";
-        std::cout << std::endl;
+            log_out << ", device=0 (" << selection.device_name << ")";
+        log_out << std::endl;
 
         const std::string &database_path = options.database_path;
         const std::string &plan_path = options.plan_path;
@@ -603,8 +643,8 @@ int main(int argc, char *argv[]) {
             cuda_executor = std::make_unique<fm::CudaXcorrExecutor>(
                 max_group_phases, max_cc_rows, max_samples, n_mt, options.cuda_batch_trials,
                 need_psr, need_waveform_scale, options.precision);
-            std::cout << "fm_forward: CUDA batch capacity=" << cuda_executor->batch_capacity()
-                      << std::endl;
+            log_out << "fm_forward: CUDA batch capacity=" << cuda_executor->batch_capacity()
+                    << std::endl;
         }
 
         const bool is_cpu_f32 = (selection.backend == Backend::OpenMP &&
@@ -733,105 +773,164 @@ int main(int argc, char *argv[]) {
             }
         };
 
-        // 5. Stream combos into PID-suffixed temp HDF5 file, then atomically rename.
-        const std::filesystem::path out_fs(output_path);
-        if (out_fs.has_parent_path())
-            std::filesystem::create_directories(out_fs.parent_path());
-        const std::string tmp_path = output_path + ".tmp." + std::to_string(getpid());
-        TempFileCleanupGuard cleanup(tmp_path);
-
-        Hdf5Handle out_file;
-        out_file.create(tmp_path.c_str());
-        out_file.create_group("/meta");
-        out_file.write_int64_scalar("/meta/N_trials", N_trials);
-        out_file.write_int32_scalar("/meta/iteration", iteration);
-
-        out_file.create_group("/intermediates");
-        std::vector<CanonicalWriter> writers(active_groups.size());
-        const hsize_t total_cols = static_cast<hsize_t>(N_trials);
-        for (size_t g_idx = 0; g_idx < active_groups.size(); ++g_idx) {
-            const XCorrGroupSpec &spec = active_groups[g_idx];
-            const std::string group = "/intermediates/" + spec.key;
-            out_file.create_group(group.c_str());
-
-            CanonicalWriter &w = writers[g_idx];
-            w.cc.create(out_file.file_id, (group + "/cc_max").c_str(), H5T_NATIVE_FLOAT,
-                        spec.n_phases, total_cols);
-            w.lag.create(out_file.file_id, (group + "/best_lag").c_str(),
-                         lag_hdf5_type(spec.lag_type), spec.n_phases, total_cols);
-            if (need_psr)
-                w.energy.create(out_file.file_id, (group + "/syn_energy").c_str(),
-                                H5T_NATIVE_DOUBLE, spec.n_phases, total_cols);
-            if (need_waveform_scale) {
-                w.amp.create(out_file.file_id, (group + "/amp_scale").c_str(), H5T_NATIVE_DOUBLE,
-                             spec.n_phases, total_cols);
-                w.sign.create(out_file.file_id, (group + "/sign_scale").c_str(), H5T_NATIVE_INT8,
-                              spec.n_phases, total_cols);
+        // 5. Either stream FMSTRM01 frames to stdout or atomically write intermediates_N.h5.
+        if (options.stream_stdout) {
+            std::signal(SIGPIPE, SIG_IGN);
+            std::cout.flush();
+            std::fflush(stdout);
+            const int fd = STDOUT_FILENO;
+            const uint32_t flags = (need_psr ? 1u : 0u) | (need_waveform_scale ? 2u : 0u);
+            write_all(fd, STREAM_MAGIC, sizeof(STREAM_MAGIC));
+            write_pod(fd, STREAM_VERSION);
+            write_pod(fd, iteration);
+            write_pod(fd, N_trials);
+            write_pod(fd, static_cast<uint64_t>(n_mt));
+            write_pod(fd, static_cast<uint32_t>(combos.size()));
+            write_pod(fd, static_cast<uint32_t>(active_groups.size()));
+            write_pod(fd, flags);
+            for (const XCorrGroupSpec &spec : active_groups) {
+                const uint32_t key_len = static_cast<uint32_t>(spec.key.size());
+                write_pod(fd, key_len);
+                write_all(fd, spec.key.data(), key_len);
+                write_pod(fd, static_cast<uint32_t>(spec.n_phases));
+                write_pod(fd, static_cast<uint8_t>(spec.lag_type));
             }
-        }
 
-        const hsize_t col_count = static_cast<hsize_t>(n_mt);
-        for (size_t ci = 0; ci < combos.size(); ++ci) {
-            const hsize_t col_offset = static_cast<hsize_t>(ci) * col_count;
+            const uint64_t n_mt_u64 = static_cast<uint64_t>(n_mt);
+            for (size_t ci = 0; ci < combos.size(); ++ci) {
+                write_pod(fd, STREAM_COMBO_TAG);
+                write_pod(fd, static_cast<uint32_t>(ci));
+                write_pod(fd, static_cast<uint64_t>(ci) * n_mt_u64);
+                write_pod(fd, n_mt_u64);
+                for (size_t g_idx = 0; g_idx < active_groups.size(); ++g_idx) {
+                    const XCorrGroupSpec &spec = active_groups[g_idx];
+                    evaluate_combo_group(combos[ci], g_idx);
+                    pack_outputs(spec);
+                    write_all(fd, cc_max_f32.data(), cc_max_f32.size() * sizeof(float));
+                    if (spec.lag_type == LagStorageType::Int8) {
+                        write_all(fd, best_lag_i8.data(), best_lag_i8.size() * sizeof(int8_t));
+                    } else if (spec.lag_type == LagStorageType::Int16) {
+                        write_all(fd, best_lag_i16.data(), best_lag_i16.size() * sizeof(int16_t));
+                    } else {
+                        write_all(fd, best_lag_sub.data(), best_lag_sub.size() * sizeof(int32_t));
+                    }
+                    if (need_psr)
+                        write_all(fd, energy_sub.data(), energy_sub.size() * sizeof(double));
+                    if (need_waveform_scale) {
+                        write_all(fd, amp_scale_sub.data(), amp_scale_sub.size() * sizeof(double));
+                        write_all(fd, sign_scale_sub.data(),
+                                  sign_scale_sub.size() * sizeof(int8_t));
+                    }
+                }
+            }
+
+            const uint32_t reserved = 0u;
+            write_pod(fd, STREAM_END_TAG);
+            write_pod(fd, reserved);
+            write_pod(fd, static_cast<uint64_t>(N_trials));
+        } else {
+            const std::filesystem::path out_fs(output_path);
+            if (out_fs.has_parent_path())
+                std::filesystem::create_directories(out_fs.parent_path());
+            const std::string tmp_path = output_path + ".tmp." + std::to_string(getpid());
+            TempFileCleanupGuard cleanup(tmp_path);
+
+            Hdf5Handle out_file;
+            out_file.create(tmp_path.c_str());
+            out_file.create_group("/meta");
+            out_file.write_int64_scalar("/meta/N_trials", N_trials);
+            out_file.write_int32_scalar("/meta/iteration", iteration);
+
+            out_file.create_group("/intermediates");
+            std::vector<CanonicalWriter> writers(active_groups.size());
+            const hsize_t total_cols = static_cast<hsize_t>(N_trials);
             for (size_t g_idx = 0; g_idx < active_groups.size(); ++g_idx) {
                 const XCorrGroupSpec &spec = active_groups[g_idx];
-                evaluate_combo_group(combos[ci], g_idx);
-                pack_outputs(spec);
+                const std::string group = "/intermediates/" + spec.key;
+                out_file.create_group(group.c_str());
+
                 CanonicalWriter &w = writers[g_idx];
-                w.cc.write_columns(cc_max_f32.data(), H5T_NATIVE_FLOAT, col_offset, col_count);
-                if (spec.lag_type == LagStorageType::Int8) {
-                    w.lag.write_columns(best_lag_i8.data(), H5T_NATIVE_INT8, col_offset, col_count);
-                } else if (spec.lag_type == LagStorageType::Int16) {
-                    w.lag.write_columns(best_lag_i16.data(), H5T_NATIVE_INT16, col_offset,
-                                        col_count);
-                } else {
-                    w.lag.write_columns(best_lag_sub.data(), H5T_NATIVE_INT32, col_offset,
-                                        col_count);
-                }
+                w.cc.create(out_file.file_id, (group + "/cc_max").c_str(), H5T_NATIVE_FLOAT,
+                            spec.n_phases, total_cols);
+                w.lag.create(out_file.file_id, (group + "/best_lag").c_str(),
+                             lag_hdf5_type(spec.lag_type), spec.n_phases, total_cols);
                 if (need_psr)
-                    w.energy.write_columns(energy_sub.data(), H5T_NATIVE_DOUBLE, col_offset,
-                                           col_count);
+                    w.energy.create(out_file.file_id, (group + "/syn_energy").c_str(),
+                                    H5T_NATIVE_DOUBLE, spec.n_phases, total_cols);
                 if (need_waveform_scale) {
-                    w.amp.write_columns(amp_scale_sub.data(), H5T_NATIVE_DOUBLE, col_offset,
-                                        col_count);
-                    w.sign.write_columns(sign_scale_sub.data(), H5T_NATIVE_INT8, col_offset,
-                                         col_count);
+                    w.amp.create(out_file.file_id, (group + "/amp_scale").c_str(),
+                                 H5T_NATIVE_DOUBLE, spec.n_phases, total_cols);
+                    w.sign.create(out_file.file_id, (group + "/sign_scale").c_str(),
+                                  H5T_NATIVE_INT8, spec.n_phases, total_cols);
                 }
             }
-        }
 
-        for (auto &w : writers)
-            w.close();
-        out_file.flush();
-        out_file.close();
-        std::filesystem::rename(tmp_path, output_path);
-        cleanup.dismiss();
+            const hsize_t col_count = static_cast<hsize_t>(n_mt);
+            for (size_t ci = 0; ci < combos.size(); ++ci) {
+                const hsize_t col_offset = static_cast<hsize_t>(ci) * col_count;
+                for (size_t g_idx = 0; g_idx < active_groups.size(); ++g_idx) {
+                    const XCorrGroupSpec &spec = active_groups[g_idx];
+                    evaluate_combo_group(combos[ci], g_idx);
+                    pack_outputs(spec);
+                    CanonicalWriter &w = writers[g_idx];
+                    w.cc.write_columns(cc_max_f32.data(), H5T_NATIVE_FLOAT, col_offset, col_count);
+                    if (spec.lag_type == LagStorageType::Int8) {
+                        w.lag.write_columns(best_lag_i8.data(), H5T_NATIVE_INT8, col_offset,
+                                            col_count);
+                    } else if (spec.lag_type == LagStorageType::Int16) {
+                        w.lag.write_columns(best_lag_i16.data(), H5T_NATIVE_INT16, col_offset,
+                                            col_count);
+                    } else {
+                        w.lag.write_columns(best_lag_sub.data(), H5T_NATIVE_INT32, col_offset,
+                                            col_count);
+                    }
+                    if (need_psr)
+                        w.energy.write_columns(energy_sub.data(), H5T_NATIVE_DOUBLE, col_offset,
+                                               col_count);
+                    if (need_waveform_scale) {
+                        w.amp.write_columns(amp_scale_sub.data(), H5T_NATIVE_DOUBLE, col_offset,
+                                            col_count);
+                        w.sign.write_columns(sign_scale_sub.data(), H5T_NATIVE_INT8, col_offset,
+                                             col_count);
+                    }
+                }
+            }
+
+            for (auto &w : writers)
+                w.close();
+            out_file.flush();
+            out_file.close();
+            std::filesystem::rename(tmp_path, output_path);
+            cleanup.dismiss();
+        }
 
         for (auto &cache : caches)
             cache->release_all();
 
         if (cuda_executor) {
             const fm::CudaTimings &timings = cuda_executor->timings();
-            std::cout << "fm_forward: CUDA timing ms context=" << selection.cuda_context_ms
-                      << " allocation=" << timings.initialization_ms << " h2d=" << timings.h2d_ms
-                      << " kernel=" << timings.kernel_ms << " d2h=" << timings.d2h_ms << std::endl;
+            log_out << "fm_forward: CUDA timing ms context=" << selection.cuda_context_ms
+                    << " allocation=" << timings.initialization_ms << " h2d=" << timings.h2d_ms
+                    << " kernel=" << timings.kernel_ms << " d2h=" << timings.d2h_ms << std::endl;
         }
         const double total_ms = std::chrono::duration<double, std::milli>(
                                     std::chrono::steady_clock::now() - forward_started)
                                     .count();
-        std::cout << "fm_forward: timing ms evaluation=" << evaluation_ms << " total=" << total_ms
-                  << " (groups=" << active_groups.size() << ", lag_types=";
+        log_out << "fm_forward: timing ms evaluation=" << evaluation_ms << " total=" << total_ms
+                << " (groups=" << active_groups.size() << ", lag_types=";
         for (size_t g_idx = 0; g_idx < active_groups.size(); ++g_idx) {
             if (g_idx > 0)
-                std::cout << ",";
-            std::cout << active_groups[g_idx].key << ":"
-                      << lag_type_name(active_groups[g_idx].lag_type);
+                log_out << ",";
+            log_out << active_groups[g_idx].key << ":"
+                    << lag_type_name(active_groups[g_idx].lag_type);
         }
-        std::cout << ")" << std::endl;
+        log_out << ")" << std::endl;
 
-        std::cout << "fm_forward: " << N_trials << " trials × " << combos.size() << " combos -> "
-                  << active_groups.size() << " groups, " << N_phases << " phases, " << N_stations
-                  << " stations (wrote " << output_path << ")" << std::endl;
+        log_out << "fm_forward: " << N_trials << " trials × " << combos.size() << " combos -> "
+                << active_groups.size() << " groups, " << N_phases << " phases, " << N_stations
+                << " stations ("
+                << (options.stream_stdout ? "streamed to stdout" : ("wrote " + output_path)) << ")"
+                << std::endl;
 
     } catch (const std::exception &e) {
         std::cerr << "fm_forward error: " << e.what() << std::endl;

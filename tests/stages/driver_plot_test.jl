@@ -49,6 +49,10 @@ end
         @test !r_bad_save.ok
         @test occursin("invalid --save-level", r_bad_save.stderr)
 
+        r_bad_mode = run_cmd(`bash $driver --data-dir $empty_dir --mode invalid`)
+        @test !r_bad_mode.ok
+        @test occursin("invalid --mode", r_bad_mode.stderr)
+
         r_bad_topk = run_cmd(`bash $driver --data-dir $empty_dir --top-k 0`)
         @test !r_bad_topk.ok
         @test occursin("invalid --top-k", r_bad_topk.stderr)
@@ -93,6 +97,7 @@ end
         @test isfile(joinpath(dir, "result.toml"))
         @test isfile(joinpath(dir, "report.md"))
         @test isfile(joinpath(dir, "driver.log"))
+        @test !isfile(joinpath(dir, "status", "intermediates_0.h5"))
 
         db_path = joinpath(dir, "database.h5")
         plan_path = joinpath(dir, "status", "plan_0.h5")

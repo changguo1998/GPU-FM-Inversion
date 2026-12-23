@@ -2,17 +2,19 @@
 
 ## Role
 
-Runs once per iteration (preprocess → **forward** → assess). Reads the trial
-set from `status_N.h5` and the preprocessed reductions from `database.h5`,
-runs the misfit kernels per (freq, location, duration) combo, and writes RAW INTERMEDIATE
-PRODUCTS to `status_N.h5:/intermediates/`. Final misfit values (extract /
-compose) are produced by `assess.jl` — this stage never writes `/misfits`.
+Runs once per iteration (preprocess → **forward** → assess). Reads the compact
+virtual `/plan` from `plan_N.h5` and the deduplicated preprocessed data from
+`database.h5`, applies Gaussian STF `±3σ` convolution on the fly in
+`DataCache::load_combo`, runs the misfit kernels per `(location, freq, duration)`
+combo, and either streams `FMSTRM01` binary frames to `stdout` (`--stream-stdout`,
+default in `driver.sh`) or atomically writes compact immutable `intermediates_N.h5`.
+Final misfit values are produced by `assess.jl` — this stage never writes `/misfits`.
 
 ## Usage
 
 ```bash
 forward/build/forward [--backend auto|cpu|cuda] [--precision fp64|fp32] \
-    [--cuda-batch-trials N] <database.h5> <status_N.h5>
+    [--cuda-batch-trials N] [--stream-stdout] <database.h5> <plan_N.h5> [<intermediates_N.h5>]
 ```
 
 环境变量 `FM_FORWARD_BACKEND`、`FM_FORWARD_PRECISION`、`FM_CUDA_BATCH_TRIALS`
@@ -35,9 +37,10 @@ CPU-only build 不启用 CUDA language、不链接 cudart。CUDA build 仍可强
 ## Inputs
 
 | File | Access | Used for |
-|---------------|------------|----------------------------------------------------------------------------------|
-| `database.h5` | read-only | `/paraspace` axis values, `/config/{Module}`, `/{ModuleName}/obs|gf`, `/station` |
-| `status_N.h5` | read-write | `/trials` (read), `/intermediates/*` (write) |
+|---|---|---|
+| `database.h5` | read-only | `/paraspace` axis values, `/config/{Module}`, `/{intermediate_key}/{obs,gf}`, `/station` |
+| `plan_N.h5` | read-only | compact virtual `/plan` (8 axis vectors + `N_trials` + `iteration`) |
+| `intermediates_N.h5` | write (cached mode) | atomic `.tmp.<pid>` → rename output; omitted with `--stream-stdout` |
 
 ### Lag half-width is derived per group and per band from config
 
@@ -78,38 +81,46 @@ GPU 上可避开 1:64 的 FP64 算力瓶颈。
 
 The per-lag `synamp` uses the **same shift direction as the dot products**
 (GF shifted by −lag), so the normalization obeys Cauchy–Schwarz and `cc ≤ 1`.
-Both quantities are recomputed by C++ from P+S windowed obs/GF per combo — the stored
-`dot_obs_gf_lag` reduction covers only depth index 1, so per-depth evaluation
-cannot consume it.
+Both quantities are recomputed by C++ from P+S windowed obs/GF per combo after
+online `±3σ` Gaussian STF convolution on the padded GF (`N_samples + 2*stf_pad`).
 
-Verified (2026-09-18): independent Julia reference recomputation matches OpenMP
-and CUDA P+S `cc_max` to ≤1e-9 and `best_lag` exactly. Tests cover shuffled
-multi-combo trials and auto/1/7/8 batch capacities.
-
-`duration_idx` selects a Gaussian STF σ from `/paraspace/duration`. `input.jl`
-precomputes each duration variant; forward includes it in the cache key and
-does no runtime convolution.
+`duration_idx` selects a Gaussian STF σ from `/paraspace/duration` and is
+convolved on the fly inside `DataCache::load_combo`, eliminating the `duration_idx`
+axis from `database.h5`.
 
 ## Outputs
 
-### `status_N.h5:/intermediates/{intermediate_key}/`
+### `FMSTRM01` binary pipe (`--stream-stdout`)
+
+When `--stream-stdout` is passed, all diagnostic messages are routed to `stderr`,
+`SIGPIPE` is ignored, and `stdout` carries little-endian frames:
+
+1. **Preamble**: `FMSTRM01` (8B) + `version=1` (`UInt32`) + `iteration` (`Int32`)
+   - `N_trials` (`Int64`) + `n_mt` (`UInt64`) + `n_combos` (`UInt32`)
+   - `n_groups` (`UInt32`) + `flags` (`bit0=need_psr`, `bit1=need_waveform_scale`)
+   - per group `(key_len::UInt32, key, n_phases::UInt32, lag_type::UInt8)`.
+1. **Per-combo frame** (`ci = 0..n_combos-1`): `CMBO` (`0x434D424F`)
+   - `combo_idx` (`UInt32`) + `trial_offset` (`UInt64`) + `trial_count` (`UInt64`)
+   - per group row-major `[n_phases × n_mt]` buffers (`cc_max` `Float32`, adaptive
+     `best_lag` `Int8/Int16/Int32`, optional `syn_energy` `Float64`, optional
+     `amp_scale` `Float64` + `sign_scale` `Int8`).
+1. **End sentinel**: `ENDS` (`0x454E4453`) + `reserved=0` (`UInt32`)
+   - `total_trials_sent` (`UInt64`).
+
+### `intermediates_N.h5:/intermediates/{intermediate_key}/` (cached mode)
 
 Grouped by `/config/{Module}/intermediate_key` (legacy default
-`{Operator}{Phase}[_{channel}]`, e.g. `XcorrP`, `XcorrS`). Distinct groups are
-computed independently across phases, bands, trims, maxlags, and window lengths;
-module instances sharing one key are deduplicated and validated for matching
-config. Commit sequence is
-`/intermediates.__tmp__` → validate/flush → backup old final → promote → flush →
-remove backup. Startup validates final and recovers a valid backup when needed;
-orphan temporary groups are removed. Failed preflight or compute never changes final.
+`{Operator}{Phase}[_{channel}]`, e.g. `XcorrP`, `XcorrS`). Written atomically via
+PID-suffixed `.tmp.<pid>` → `rename` with an RAII cleanup guard; no in-file
+backup/temp groups are used.
 
 | Dataset | Type | Shape (HDF5) | Description |
-|--------------|---------|-------------------------|--------------------------------------------------------|
-| `cc_max` | Float64 | `[N_phases × N_trials]` | max normalized CC per (phase, trial) |
-| `best_lag` | Int32 | `[N_phases × N_trials]` | best-lag offset in samples (∈ [−maxlag, maxlag]) |
-| `syn_energy` | Float64 | `[N_phases × N_trials]` | center-lag synthetic energy; conditional on PSR |
-| `amp_scale` | Float64 | `[N_phases × N_trials]` | half peak-to-peak synthetic amplitude; written to both `XcorrP` and `XcorrS`, conditional on waveform scale |
-| `sign_scale` | Int8 | `[N_phases × N_trials]` | sign of earlier extremum; written to both `XcorrP` and `XcorrS`, conditional on waveform scale |
+|---|---|---|---|
+| `cc_max` | Float32 | `[N_phases × N_trials]` | max normalized CC per (phase, trial) |
+| `best_lag` | Int8/Int16/Int32 | `[N_phases × N_trials]` | adaptive per group by `max_eff_maxlag` (≤127 / ≤32767 / else) |
+| `syn_energy` | Float64 | `[N_phases × N_trials]` | center-lag synthetic energy; conditional on PSR/energy/rms |
+| `amp_scale` | Float64 | `[N_phases × N_trials]` | half peak-to-peak synthetic amplitude; conditional on waveform scale |
+| `sign_scale` | Int8 | `[N_phases × N_trials]` | sign of earlier extremum; conditional on waveform scale |
 
 Storage is C-order `[N_phases × N_trials]`; `HDF5.jl` reads it as
 `(N_trials, N_phases)` (reversed dims) — account for this in consumers.
@@ -121,8 +132,9 @@ Storage is C-order `[N_phases × N_trials]`; `HDF5.jl` reads it as
 - `Expression.primitives` 含 `energy`/`rms` 时输出中心 lag 能量；含
   `amp_scale`/`sign_scale` 时保留并计算 XCorr P/S 窗口波形，在 `XcorrP` 和 `XcorrS` 均输出
   `amp_scale`/`sign_scale`。组合目标不恢复独立预处理路径。
-- 单次扫描 `/trials` 按 `(freq_idx, location_idx, duration_idx)` 分组；当全部 combo 均为连续区间时，通过 `Hdf5Dataset2D`（`H5D_FILL_TIME_NEVER`）逐 combo 执行 hyperslab 列切片流式写入 `/intermediates.__tmp__`，并用 RAII 守卫确保中途异常时先关句柄再删除临时组；仅乱序/非连续输入回退全量缓冲 scatter。
-- 共享/惰性 MT：全部 combo 共享相同 `(strike, dip, rake, iso, clvd)` 序列时仅转换一次 `[n_mt × 6]` 并复用（CUDA 单批可跳过重复 MT H2D）；异构网格按 combo 惰性转换。
+- `main.cpp` builds one shared `[n_mt × 6]` MT table from `/plan` and iterates
+  `(location_idx, freq_idx, duration_idx)` combos in deterministic order; cached
+  mode streams each combo directly via `Hdf5Dataset2D` (`H5D_FILL_TIME_NEVER`).
 - 遗留独立 `Polarity` / `PSR` kernel 与对应冗余缓冲已移除；非组合模块仅接受 `Xcorr`。
 - Active XCorr modules sharing the **same** `intermediate_key` must use
   identical band, trim, max-lag, dt and window length. Distinct groups (e.g.,
@@ -147,9 +159,9 @@ largest combo trial count and `INT_MAX/N_phases`; explicit `--cuda-batch-trials`
 is an additional upper bound. MT and outputs reuse one maximum-batch allocation.
 Each combo uses the default stream in strict order: reductions H2D once, then
 per batch MT H2D (skipped when reusing a single-batch shared MT grid) → kernel
-→ synchronize → pitched outputs D2H (`cudaMemcpy2D`). When all combos are
-contiguous, outputs stream directly into `/intermediates.__tmp__` before one
-transactional promotion; shuffled inputs buffer on host before commit.
+→ synchronize → pitched outputs D2H (`cudaMemcpy2D`). Outputs stream either to
+`stdout` (`FMSTRM01`) or directly into the temp HDF5 file via `Hdf5Dataset2D`
+before one atomic rename.
 
 CUDA launcher uses 128 threads/block. RTX 5060 Ti 构建下 kernel 使用 96
 registers/thread，无 local-memory spill；64/128/256 实测接近，128 为当前默认值。

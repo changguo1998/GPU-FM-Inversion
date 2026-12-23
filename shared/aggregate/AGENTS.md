@@ -41,14 +41,13 @@ std/mean in a zero-allocation, column-major, multithreaded loop over trials.
 ## Hierarchical sum
 
 `hierarchical_sum` applies no averaging, normalization, or weights. It sorts
-objective names deterministically, precomputes channel row indices, and runs a
-fused column-major multithreaded loop over trials: summing phase-indexed values
-per physical channel, adding channel-indexed values, accumulating channel totals
-directly into station sums (no row slicing), adding native station-indexed
-values, and summing stations into one value per trial. Signed Lag modules pass
-through `absolute_modules` for aggregation only. Non-finite individual entries
-are skipped, while a trial with no finite contributions across all objectives
-gets `total[trial] = Inf`.
+objective names deterministically, precomputes channel row indices via
+`build_hierarchical_plan`, and delegates chunked evaluation to
+`hierarchical_sum_chunk!(bufs, plan, chunk_misfits, chunk_len)` using reusable
+`HierarchicalBuffers` for streaming `assess.jl` (with zero full-matrix RAM
+allocation). Signed Lag modules pass through `absolute_modules` for aggregation
+only. Non-finite individual entries are skipped, while a trial with no finite
+contributions across all objectives gets `total[trial] = Inf`.
 
 ## Coding conventions
 

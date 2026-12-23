@@ -11,17 +11,18 @@ The previous Grid-based assess refinement strategy is archived under
 ## Exports
 
 | Function | Used by | Role |
-| `generate_trials(strategy::IO.Strategy)` | `preprocess.jl` | Cartesian product of all 8 index axes in `strategy` (`location → freq → duration → strike → dip → rake → iso → clvd`) |
+| `plan_from_strategy(strategy::IO.Strategy)` | `preprocess.jl` | Convert full 8-axis `IO.Strategy` into compact virtual `IO.TrialPlan` |
 | `default_grid()` | legacy / tests | Return the canonical full-space 5° SDR grid (`IO.DEFAULT_GRID`) |
 | `is_periodic_strike(strikes)` | `preprocess.jl` | Return `true` when sorted strike values cover the full 360° circle |
-| `budgeted_plan(strategy, budget; strike_periodic=true)` | `preprocess.jl` | Select a deterministic coarse trial set within a budget |
-| `generate_trials(plan::SearchPlan)` | search planning | Materialize selected global indices as `IO.TrialSet` |
+| `budgeted_plan(strategy, budget; strike_periodic=true)` | `preprocess.jl` | Select a deterministic coarse axis plan within a budget |
+| `plan_n_trials(plan)` | `preprocess.jl`, `assess.jl`, `output.jl` | Total Cartesian trial count (`Int64`) |
+| `decode_trial(plan, idx)` / `decode_freq_idx(plan, idx)` | `assess.jl`, `output.jl`, `extract_waveform_comparison.jl` | O(1) mixed-radix decoding of 1-based global trial index |
 
-## Trial nesting order
+## Virtual trial nesting order
 
-`generate_trials` nests `location → freq → duration → strike → dip → rake → iso → clvd`
+Mixed-radix ordering nests `location × freq × duration × strike × dip × rake × iso × clvd`
 (`location` outermost, `clvd` innermost), grouping each `(location, freq, duration)`
-forward-cache combo contiguously.
+forward-cache combo contiguously without materializing a trial table.
 
 ## Axis expansion
 

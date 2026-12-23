@@ -2,10 +2,11 @@
 
 ## Role
 
-Consumes `database.h5` (preprocessed obs + per-location/per-duration Green's functions +
-`/paraspace`) and `status_{N}.h5:/trials`; recomputes each misfit kernel per
-trial and writes **intermediate products** to `status_{N}.h5:/intermediates/`
-(never final misfits — Julia `assess.jl` owns semantics). Stateless per run.
+Consumes `database.h5` (deduplicated preprocessed `obs` + padded, no-STF Green's functions +
+`/paraspace`) and `plan_{N}.h5` (compact 8-axis virtual `/plan`), applies Gaussian STF
+`±3σ` convolution on the fly in `DataCache::load_combo`, runs XCorr/waveform kernels, and
+either streams `FMSTRM01` binary frames to `stdout` (`--stream-stdout`) or atomically writes
+immutable `intermediates_{N}.h5` via `.tmp.<pid>` → rename. Stateless per run.
 
 ## Layout
 
@@ -20,33 +21,28 @@ forward/
     kernels/              shared XCorr work-item + OpenMP/CUDA launchers
     backends/             CUDA runtime, reusable buffers, batch planner
     validation.*          preflight and checked size arithmetic
-    intermediates_transaction.*  atomic HDF5 replacement/recovery
   build/forward           binary (CMake build dir)
 ```
 
 ## Conventions
 
-- C-order arrays: `cc_max[N_phases × N_trials]`; HDF5.jl reads as
-  `(N_trials, N_phases)`.
+- C-order arrays: `cc_max[N_phases × N_trials]` (`Float32`); HDF5.jl reads as
+  `(N_trials, N_phases)`. `best_lag` is adaptive per group (`Int8` if `max_eff_maxlag <= 127`,
+  `Int16` if `<= 32767`, else `Int32`). `syn_energy`/`amp_scale` remain `Float64`, `sign_scale` `Int8`.
 - PSR adds center-lag `syn_energy = mᵀGᵀGm`; waveform scaling adds
   `amp_scale=(max-min)/2` and the sign of the earlier min/max extremum on both
   `XcorrP` and `XcorrS`.
-- Legacy standalone Polarity/PSR kernels and redundant buffers (`mt_pol_*`,
-  `syn_sign`, `dot_value`, `Trial` vector) are removed; only base `Xcorr`
-  operators are accepted.
-- Single-pass combo grouping detects contiguous `(freq_idx, location_idx, duration_idx)`
-  ranges in `/trials`. When all combos are contiguous, `main.cpp` streams each
-  combo directly into `/intermediates.__tmp__` via `Hdf5Dataset2D` hyperslab
-  column writes (`H5D_FILL_TIME_NEVER`) with an RAII temp-group cleanup guard;
-  shuffled inputs fall back to full buffered scatter.
-- Shared/lazy MT evaluation: when every combo shares the exact same MT index
-  sequence, `main.cpp` converts one `[n_mt × 6]` buffer once and CUDA skips
-  repeated MT H2D uploads; heterogeneous grids convert lazily per combo.
-- `DataCache` manages one independent XCorr intermediate group (`prepare`
-  caches `obs` and `obs_norm2` once per unique local band index `local_band(freq_idx)`
-  and validates GF metadata without loading payloads; `load_combo` reuses the
-  cached active entry when fixed-band modules see repeated `(local_f, loc, dur)`
-  and computes `synamp` via O(N+maxlag) prefix/suffix sums with OpenMP).
+- Virtual `/plan` decoding: `main.cpp` builds one shared `[n_mt × 6]` MT table and loops
+  `(location, freq, duration)` combos deterministically without materializing `/trials`.
+- Online Gaussian STF convolution: `DataCache::load_combo` reads padded GF
+  `/{key}/gf/{loc}/{band}/gf` (`N_samples + 2*stf_pad`), applies `±3σ` Gaussian convolution for
+  `duration_idx`, slices the central window, and computes per-lag `cc` and `O(N + maxlag)` `synamp`
+  via OpenMP prefix/suffix sums.
+- `--stream-stdout` (`FMSTRM01` binary pipe protocol): routes all diagnostic logs to `stderr`,
+  ignores `SIGPIPE`, writes little-endian preamble + per-combo `CMBO` frames (`cc_max` `Float32`,
+  adaptive `best_lag`, optional `syn_energy`/`amp_scale`/`sign_scale`) + `ENDS` sentinel.
+- Cached mode atomically writes `intermediates_{N}.h5` via PID-suffixed temp file and `rename`
+  using `Hdf5Dataset2D` (`H5D_FILL_TIME_NEVER`) column-slice writes; no in-file backup/temp groups.
 - Row-major layouts: `cc[N_phases × cc_pp × 6]`, upper-triangular
   `synamp[N_phases × cc_pp × 21]`, `gf[N_phases × n_samples × 6]`, and
   trial-fastest outputs `[N_phases × N_trials]`. XCorr avoids per-lag `sqrt` via
@@ -68,10 +64,9 @@ forward/
   `CudaXcorrExecutor::evaluate` accepts per-group `n_phases <= max_phases` so one
   GPU executor serves all groups.
 - station indices 0-based internally, 1-based in HDF5.
-- cache key is `(freq_idx, location_idx, duration_idx)`; `location_idx` selects 3D hypocenter GF and `duration_idx` selects precomputed Gaussian STF σ.
+- cache key is `(freq_idx, location_idx, duration_idx)`; `location_idx` selects 3D hypocenter GF and `duration_idx` selects Gaussian STF σ applied on the fly.
 - MT conversion applies Zhu & Ben-Zion (2013) `sdr_to_mt(s, d, r, iso, clvd)` with `iso ∈ [-1, 1]`, `clvd ∈ [-0.5, 0.5]`.
-- `/intermediates` uses temporary + backup groups for atomic replacement and
-  startup recovery. A failed preflight/kernel/write preserves the previous final group.
+- Cached mode writes immutable `intermediates_{N}.h5` via `.tmp.<pid>` → rename with RAII cleanup guard. A failed preflight/kernel/write leaves no target or temp file.
 - CUDA reuses maximum-combo input buffers and maximum-batch MT/output buffers for
   the whole run. Default stream is deliberately synchronous; no async pipeline.
 
@@ -80,13 +75,13 @@ forward/
 ```bash
 cmake -S forward -B forward/build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 cmake --build forward/build -j8
-./forward/build/forward <database.h5> <status_N.h5>
+./forward/build/forward [--stream-stdout] <database.h5> <plan_N.h5> [<intermediates_N.h5>]
 
 CUDACXX=/path/to/nvcc cmake -S forward -B forward/build-cuda \
     -DFM_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120
 cmake --build forward/build-cuda -j8
 ./forward/build-cuda/forward --backend cuda --precision fp32 \
-    --cuda-batch-trials 10000 <database.h5> <status_N.h5>
+    --cuda-batch-trials 10000 <database.h5> <plan_N.h5> <intermediates_N.h5>
 ```
 
 CLI `--backend` overrides `FM_FORWARD_BACKEND`; `--precision` overrides

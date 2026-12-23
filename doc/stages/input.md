@@ -2,7 +2,7 @@
 
 ## Role
 
-Runs once at the start of the pipeline (before the main loop). Reads `config.jl`, locates external data (waveforms, station metadata, phase picks, Green's functions) via `Config.load_*()` interface, preprocesses all data into `database.h5` using `shared/signal/` for filtering/trimming and `shared/io/` for HDF5 I/O, and writes the initial strategy into `status_0.h5`.
+Runs once at the start of the pipeline (before the main loop). Reads `config.jl`, locates external data (waveforms, station metadata, phase picks, Green's functions) via `Config.load_*()` interface, preprocesses all data into immutable `database.h5` (deduplicated by `intermediate_key`, padded GF without STF axis) using `shared/signal/` and `shared/io/`, and atomically writes the initial strategy into `<DATA_DIR>/status/strategy_0.h5`.
 
 ## 执行流程
 
@@ -32,14 +32,13 @@ Runs once at the start of the pipeline (before the main loop). Reads `config.jl`
 5. 加载格林函数 → /gf
    └─ Config.load_gf() 逐 3D 位置×通道, 校验 dt_gf 并经 Signal.resample_waveform 重采样至目标 dt, 存 gf_data{location_idx → ch_id → Float64[N×6]}
    └─ 写库组名用 1-based location_idx (/gf/{location_idx}, 对应 /paraspace/{latitude,longitude,depth}
-      与 /trials/location_idx), 同深度不同震中不会冲突
+      与 /plan/location_indices), 同深度不同震中不会冲突
 
-6. 预处理波形 (Layer 0 共享预处理 + 算子 process)
-   ├─ Layer 0: 对每个 (freq_band, filter_order) 与 duration 候选, GF 逐分量卷积 Gaussian STF，
-   │    再与 obs 一起执行 Signal.preprocess_waveform!(...; order=filter_order)
-   ├─ 算子 process(): 按模块独立过滤 channel（如有）与多频带公共窗，输出 obs/obs_norm2 + per-lag
-   │    synamp_lag[loc][local_band][duration] + dot_obs_gf_lag[local_band][duration]
-   └─ 各深度独立预处理 GF；Expression 复用 XCorr 窗口，不产生独立预处理数据
+6. 预处理波形 (按 intermediate_key 去重, 无 STF 轴)
+   ├─ 对每个 (freq_band, filter_order), obs 与 GF 执行 Signal.preprocess_waveform!(...; order=filter_order)
+   ├─ 按 canonical intermediate_key 去重（如 LagP 复用 XcorrP，不重复落盘），输出 obs/obs_norm2
+   │    以及保留对称 ±stf_pad 边界填充的 gf（stf_pad = round(Int, 3 * max_sigma / dt)）
+   └─ 不再预计算 duration_idx 维度与 synamp_lag/dot_obs_gf_lag 矩阵；Gaussian STF 卷积推迟到 forward/output.jl 在线执行
 
 
 7. 组装字典
@@ -49,20 +48,18 @@ Runs once at the start of the pipeline (before the main loop). Reads `config.jl`
    └─ db_config: misfit_modules, sample_rate (optional), gf_moment, magnitude_method,
                   {ModuleName}/{params}  ← 按模块名分组的配置, 不含任何索引
 
-8. 写入 database.h5
-   └─ 组装 module_data::Dict{String, IO.ModuleData}
-   └─ 遍历 misfit_modules (Level 1), result_to_moduledata(r) 映射各 reductions
-   └─ IO.write_database(db_path, db_config, event, station, channel, gf,
-                         module_data; paraspace = paraspace)
-   └─ 每个模块的 channel_id + station_idx 由 ModuleData 携带, 自动写入
+8. 原子写入 database.h5
+   └─ 组装 module_data::Dict{String, IO.ModuleData}（按 canonical intermediate_key 去重）
+   └─ IO.write_database(..., paraspace = paraspace) 经 .tmp.<pid> → rename 写入
+   └─ 每个组的 channel_id + station_idx 由 ModuleData 携带, 自动写入
 
-9. 写入 status_0.h5
+9. 原子写入 status/strategy_0.h5
    └─ IO.Strategy(strike_indices=[1..n_strikes], dip_indices=[1..n_dips],
                    rake_indices=[1..n_rakes], iso_indices=[1..n_isos],
                    clvd_indices=[1..n_clvds], location_indices=[1..n_locations],
                    freq_indices=[1..n_search_bands], duration_indices=[1..n_durations],
                    iteration=0)
-   └─ IO.write_strategy(status0_path, strategy)
+   └─ IO.write_strategy(strategy0_path, strategy) 经 .tmp.<pid> → rename 写入
 ```
 
 ### 关键设计
@@ -72,21 +69,21 @@ Runs once at the start of the pipeline (before the main loop). Reads `config.jl`
 - **各深度 GF 独立预处理**: 不再复用第一个深度
 - **config 无索引**: `band_low`/`band_high`/`freq_indices` 为整数索引，分别存于 `/config` 与 `/strategy`
 
-当前 XCorr P+S 数据接入、Layer 0 预处理和 duration 变体预计算已完成；PSR/极性共享这些波形窗。
-`database.h5` 和 `status_0.h5` 是后续阶段的接口契约。
+当前 XCorr P+S 数据接入、去重无 STF 裁窗预处理已完成；PSR/极性共享这些波形窗。
+`database.h5` 和 `status/strategy_0.h5` 是后续阶段的不可变接口契约。
 
 ## Inputs
 
 | Source | Description |
-|-------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+|---|---|
 | `config.jl` | Bootstrap configuration: frequency bands, depth range, initial grid params, module settings, paths to external data (waveforms, station metadata, Green's functions) |
 
 ## Outputs
 
 | Source | Description |
-|---------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `database.h5` | All preprocessed data: GF at all depths, filtered waveform variants, per-module preprocessing, algorithm config (`/config`, including DSL objectives and compiled operator settings), expanded float arrays (`/paraspace`) |
-| `status_0.h5` | Initial strategy (`/strategy`) — integer indices referencing `/paraspace`. No trials yet. |
+|---|---|
+| `database.h5` | Static preprocessed data: raw/resampled GF at all locations, deduplicated `/{intermediate_key}/` obs and padded GF (no duration axis), algorithm config (`/config`), expanded float arrays (`/paraspace`) |
+| `status/strategy_0.h5` | Initial strategy (`/strategy`) — integer indices referencing `/paraspace`. |
 
 ## 三层分离设计
 
@@ -104,9 +101,9 @@ Runs once at the start of the pipeline (before the main loop). Reads `config.jl`
 1. **Load Green's functions**: read external GF files, store by phase × depth in `database.h5`
 1. **Write algorithm config**: load `config.jl`, write `db_config` (module list, module params, and module parameter references) into `database.h5` — **no physical parameter values**
 1. **Write expanded parameter space**: resolve `Config.mt_grid()` via `Config.resolve_mt_grid()` (`strike`/`dip`/`rake`/`iso`/`clvd`), build `frequency` from unique band edges, store all axes as `/paraspace` in `database.h5`
-1. **Write initial strategy**: build 9-field index-only `IO.Strategy` (`1:n` for each axis, `iteration=0`) → `/strategy` in `status_0.h5`
-1. **Write phase metadata**: write `channel_id` + `station_idx` into each `/{ModuleName}` group in `database.h5` (carried by `ModuleData`)
-1. **Create file skeleton**: `status_0.h5` is created with `/strategy` populated.
+1. **Write initial strategy**: build 9-field index-only `IO.Strategy` (`1:n` for each axis, `iteration=0`) → `/strategy` in `status/strategy_0.h5`
+1. **Write phase metadata**: write `channel_id` + `station_idx` into each deduplicated `/{intermediate_key}` group in `database.h5` (carried by `ModuleData`)
+1. **Atomic immutable writes**: both `database.h5` and `status/strategy_0.h5` are written via `.tmp.<pid>` → rename.
 1. **Per-depth GF preprocessing**: each trial depth independently filters and windows its own Green's functions during XCorr preprocessing.
 
 ## Script Style

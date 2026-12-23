@@ -2,36 +2,46 @@
 
 ## Role
 
-Runs once per iteration (preprocess → forward → **assess**). Reads the raw
-intermediates from `status_N.h5:/intermediates/`, transforms them into misfit
-matrices (Level 1 extractors), aggregates composed modules (Level 2 composers),
-and writes channel/native-entry objective values to `status_N.h5:/misfits/`.
-Aggregation is a separate channel → station → trial summation under `/aggregate/`.
-Also emits the iteration convergence decision consumed by `driver.sh`.
+Runs once per iteration (preprocess → forward → **assess**). Consumes raw
+intermediates either from `stdin` (`--stream-stdin`, `FMSTRM01` binary pipe) or
+chunk-by-chunk from `intermediates_N.h5`, runs DSL/extractor/composer evaluation
+and hierarchical aggregation inside each chunk with reusable buffers, tracks
+Top-K candidates deterministically, and atomically writes immutable `assess_N.h5`.
+Default `--save-level compact` stores only 1D `/aggregate/total` and `/top_k/*`
+(keeping peak RAM low on 100M-trial events); `--save-level full` additionally
+streams full `/misfits/*` and `/aggregate/{channel,station}/*` matrices directly
+to disk.
 
 ## Usage
 
 ```bash
-julia scripts/assess.jl [--modules Mod1,Mod2,...] <database.h5> <status_N.h5>
+# Cached mode
+julia scripts/assess.jl [--modules M1,M2,...] [--save-level compact|full] \
+    [--top-k K] <database.h5> <plan_N.h5> <intermediates_N.h5> <assess_N.h5>
+
+# Stream pipe mode (used by driver.sh --mode stream)
+forward --stream-stdout <database.h5> <plan_N.h5> | \
+    julia scripts/assess.jl --stream-stdin [--modules M1,M2,...] \
+        [--save-level compact|full] [--top-k K] <database.h5> <plan_N.h5> <assess_N.h5>
 ```
 
-When `DATA_DIR` is set in the environment, `assess.log` is written via
-`StageLog` and an empty `.decision.txt` is written into it (converged). Exit
-code 0 on success.
+When `RUN_DIR` (or `DATA_DIR`) is set, `assess.log` is written via `StageLog`
+and an empty `.decision.txt` is written into it (converged). Exit code 0 on success.
 
 Optional `--modules` (or env `FM_ASSESS_MODULES`, CLI takes precedence) selects
-a subset of `/config/misfit_modules` to evaluate and aggregate without rerunning
-`forward`. Existing `/misfits` is replaced on write so no stale datasets remain.
-
-Optional environment variable `FM_ASSESS_CHUNK_TRIALS` controls the trial chunk
-size for multithreaded DSL evaluation (positive integer, default `16384`).
+a subset of `/config/misfit_modules`; in stream mode, unused streamed groups are
+still drained cleanly to prevent `EPIPE`. Optional `--save-level` (or
+`FM_ASSESS_SAVE_LEVEL`, default `compact`), `--top-k` (or `FM_ASSESS_TOP_K`,
+default `100`), and `FM_ASSESS_CHUNK_TRIALS` (default `16384`) control
+persistence and chunk size.
 
 ## Inputs
 
 | File | Used for |
-|---------------|------------------------------------------------------------------------|
-| `database.h5` | `/config` (module list + params), `/station`, `/{Module}/station_idx` |
-| `status_N.h5` | `/intermediates/{key}/` (read), `/trials` (count), `/misfits/` (write) |
+|---|---|
+| `database.h5` | `/config` (module list + params), `/station`, `/{intermediate_key}/{channel_id,station_idx,obs}` |
+| `plan_N.h5` | virtual `/plan` (`N_trials`, `iteration`, O(1) `decode_freq_idx`) |
+| `intermediates_N.h5` or `stdin` | `cc_max`, `best_lag`, optional `syn_energy`/`amp_scale`/`sign_scale` |
 
 ## Processing
 
@@ -75,13 +85,10 @@ size for multithreaded DSL evaluation (positive integer, default `16384`).
    its absolute value; raw `/misfits/Lag*` remains signed. Individual non-finite
    entries are skipped; trials with zero finite contributions receive `total = Inf`.
 
-1. **Write `/misfits/`, `/misfit_index/`, `/aggregate/`**: written in a single
-   `r+` HDF5 transaction (replacing previous groups, idempotent).
+1. **Write immutable `assess_N.h5`**: atomically committed via `.tmp.<pid>` → `rename`.
 
-   - `/misfits/`: one dataset per module, shape `[N_entries × N_trials]`.
-   - `/misfit_index/{ModuleName}`: channel IDs, station indices, and whether
-     rows are phase- or channel-indexed, without reducing the trial axis.
-   - `/aggregate/`: channel- and station-level decompositions plus final `total`.
+   - Always writes `/meta`, `/misfit_index`, `/aggregate/channel/{channel_id,station_idx}`, `/aggregate/total`, and `/top_k/{trial_idx,total,station_total,misfits/*,intermediates/*/{cc_max,best_lag}}`.
+   - With `--save-level full`, streams `/misfits/*` and `/aggregate/{channel,station}/*` chunk-by-chunk directly to the temp file during the loop.
 
 1. **Convergence decision**: current implementation converges on the first
    iteration (writes an empty `.decision.txt`). The multi-iteration strategy
@@ -89,36 +96,37 @@ size for multithreaded DSL evaluation (positive integer, default `16384`).
 
 ## Outputs
 
-### `status_N.h5:/misfits/{ModuleName}`
+### `assess_N.h5:/top_k` (always persisted)
+
+Sorted deterministically by `(total, trial_idx)` ascending; contains `trial_idx`,
+`total`, `station_total`, `misfits/{ModuleName}`, and `intermediates/{key}/{cc_max::Float32,best_lag::Int32}`.
+
+### `assess_N.h5:/misfits/{ModuleName}` (only `--save-level full`)
 
 | Dataset | Type | Shape | Description |
-|------------------------------------------|---------|--------------------------|----------------------------|
+|---|---|---|---|
 | `XcorrP/S`, `LagP/S`, `Psr`, `PolarityP` | Float64 | `[N_entries × N_trials]` | per-objective value matrix |
 
-### `{DATA_DIR}/.decision.txt`
+### `{RUN_DIR}/.decision.txt`
 
 Empty file = converged (driver exits the loop). Non-empty = continue.
 
-### `status_N.h5:/aggregate`
+### `assess_N.h5:/aggregate`
 
-`channel/{phase_sum,direct_sum,total}` contains the channel-level decomposition;
-`station/{channel_sum,direct_sum,total}` contains the station-level decomposition;
-`total` contains the final sum per trial.
+`total` (`Float64[N_trials]`) is always persisted. In `--save-level full`,
+`channel/{phase_sum,direct_sum,total}` and `station/{channel_sum,direct_sum,total}`
+are also streamed.
 
 ## Notes
 
-- Intermediate fields are loaded lazily by `(key, field)` and kept in raw
-  `(N_trials, N_entries)` layout until L1-tiled chunk gather into
-  `[N_entries × N_trials]` (safe even when `N_trials == N_entries`).
-- `evaluate_pipeline` memoizes identical subtrees (CSE) per invocation, avoiding
-  duplicate computation of shared expressions such as `p_synthetic_signed`.
-- `LagCC` uses per-entry station `dt` from `/station/dt` via `/{Module}/station_idx`.
-- DSL observation lookup indexes `/{base}/obs/{freq_idx}/obs` per trial; single-band
-  runs broadcast `[N_entries × 1]` columns without materializing `[N_entries × N_trials]`.
+- Stream mode pre-allocates reusable `(n_mt, n_phases)` buffers per group matching
+  C++ row-major `[n_phases × n_mt]` with zero transpose, and validates `FMSTRM01`
+  preamble, `CMBO` frame headers, and `ENDS` sentinel without reading past `ENDS`.
+- Truncated or corrupted streams fail loudly without leaving target or `.tmp.*` files.
+- `evaluate_pipeline` memoizes identical subtrees (CSE) per invocation.
+- `LagCC` uses per-entry station `dt` from `/station/dt` via `/{key}/station_idx`.
 - Logs timing breakdown (`total`, `eval`, `aggregate`, `write`, `threads`) and
-  writes `assess.log` via `StageLog` when `DATA_DIR` is set.
-- 当前基线注册 XcorrP/S、LagP/S、Psr、PolarityP。Lag 保留方向符号。
-- assess does NOT modify `/strategy` or `/trials`.
-- Baseline (2026-12-21): hierarchical-sum best trial = (loc_idx=2, 0, 0, 10 km),
-  iso=0.0, clvd=0.0, σ=0.2 s, origin_time_shift=0.0 s, misfit ≈ 2.06253e-3
-  (`0.0020625275112775465`); moment tensor matches true `(30, 60, 90, 0, 0)`.
+  writes `assess.log` via `StageLog` when `RUN_DIR` (or `DATA_DIR`) is set.
+- Baseline (2026-12-23): hierarchical-sum best trial = (loc_idx=2, 0, 0, 10 km),
+  iso=0.0, clvd=0.0, σ=0.2 s, origin_time_shift=0.0 s, misfit ≈ 3.62316e-3
+  (`0.0036231623414367305`); moment tensor matches true `(30, 60, 90, 0, 0)`.

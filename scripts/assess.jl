@@ -5,8 +5,8 @@
 #
 # Usage:
 #   julia scripts/assess.jl [--modules M1,M2,...] [--save-level compact|full]
-#                           [--top-k K] <database.h5> <plan_N.h5>
-#                           <intermediates_N.h5> <assess_N.h5>
+#                           [--top-k K] [--stream-stdin] <database.h5> <plan_N.h5>
+#                           [<intermediates_N.h5>] <assess_N.h5>
 #
 # Level 1 (base): EXTRACTORS[(operator, output)] or compiled DSL expressions
 #                 transform chunked intermediates into misfit matrices.
@@ -19,6 +19,84 @@ using StageLog
 using IO, Config, Aggregate, Misfit, Search
 
 const _TILE_TRIALS = 64
+const _STREAM_MAGIC = UInt8.(codeunits("FMSTRM01"))
+const _STREAM_VERSION = UInt32(1)
+const _STREAM_COMBO_TAG = UInt32(0x434D424F) # "CMBO"
+const _STREAM_END_TAG = UInt32(0x454E4453)   # "ENDS"
+
+struct StreamGroupSpec
+    key::String
+    n_phases::Int
+    lag_type::UInt8
+end
+
+struct StreamHeader
+    iteration::Int32
+    n_trials::Int64
+    n_mt::UInt64
+    n_combos::UInt32
+    need_psr::Bool
+    need_waveform_scale::Bool
+    groups::Vector{StreamGroupSpec}
+end
+
+function _stream_read_exact(io::Base.IO, ::Type{T}, label::String)::T where {T}
+    try
+        return read(io, T)
+    catch e
+        e isa EOFError && error("assess: truncated FMSTRM01 stream while reading $label")
+        rethrow()
+    end
+end
+
+function _stream_read_exact!(io::Base.IO, buf::AbstractArray, label::String)
+    try
+        read!(io, buf)
+    catch e
+        e isa EOFError && error("assess: truncated FMSTRM01 stream while reading $label")
+        rethrow()
+    end
+    return buf
+end
+
+function read_stream_header(io::Base.IO)::StreamHeader
+    ENDIAN_BOM == 0x04030201 || error("assess: FMSTRM01 stream requires a little-endian host")
+    magic = Vector{UInt8}(undef, 8)
+    _stream_read_exact!(io, magic, "preamble magic")
+    magic == _STREAM_MAGIC || error("assess: invalid FMSTRM01 stream magic")
+    version = _stream_read_exact(io, UInt32, "preamble version")
+    version == _STREAM_VERSION ||
+        error("assess: unsupported FMSTRM01 stream version $version (expected $_STREAM_VERSION)")
+    iter = _stream_read_exact(io, Int32, "preamble iteration")
+    n_trials = _stream_read_exact(io, Int64, "preamble N_trials")
+    n_mt = _stream_read_exact(io, UInt64, "preamble n_mt")
+    n_combos = _stream_read_exact(io, UInt32, "preamble n_combos")
+    n_groups = _stream_read_exact(io, UInt32, "preamble n_groups")
+    flags = _stream_read_exact(io, UInt32, "preamble flags")
+    (flags & ~UInt32(0x3)) == 0 ||
+        error("assess: unsupported FMSTRM01 flags $(string(flags; base = 16))")
+    need_psr = (flags & UInt32(0x1)) != 0
+    need_wf = (flags & UInt32(0x2)) != 0
+
+    groups = StreamGroupSpec[]
+    seen = Set{String}()
+    for gi in 1:Int(n_groups)
+        klen = _stream_read_exact(io, UInt32, "group[$gi] key_len")
+        klen > 0 || error("assess: empty key in FMSTRM01 group[$gi]")
+        kbytes = Vector{UInt8}(undef, Int(klen))
+        _stream_read_exact!(io, kbytes, "group[$gi] key")
+        key = String(kbytes)
+        key in seen && error("assess: duplicate group key '$key' in FMSTRM01 stream")
+        push!(seen, key)
+        np = Int(_stream_read_exact(io, UInt32, "group[$gi] n_phases"))
+        np > 0 || error("assess: non-positive n_phases for FMSTRM01 group '$key'")
+        lag_type = _stream_read_exact(io, UInt8, "group[$gi] lag_type")
+        lag_type in (0x01, 0x02, 0x03) ||
+            error("assess: invalid lag_type $lag_type for FMSTRM01 group '$key'")
+        push!(groups, StreamGroupSpec(key, np, lag_type))
+    end
+    return StreamHeader(iter, n_trials, n_mt, n_combos, need_psr, need_wf, groups)
+end
 
 function parse_positive_int(raw::AbstractString, label::String)::Int
     val = try
@@ -56,6 +134,7 @@ function parse_assess_args(args::Vector{String})
     cli_modules = nothing
     cli_save_level = nothing
     cli_top_k = nothing
+    stream_stdin = false
     positional = String[]
     i = 1
     while i <= length(args)
@@ -72,6 +151,9 @@ function parse_assess_args(args::Vector{String})
             i < length(args) || error("assess: missing value for --top-k")
             cli_top_k = args[i + 1]
             i += 2
+        elseif flag == "--stream-stdin"
+            stream_stdin = true
+            i += 1
         elseif startswith(flag, "--")
             error("assess: unknown option '$flag'")
         else
@@ -79,17 +161,19 @@ function parse_assess_args(args::Vector{String})
             i += 1
         end
     end
-    length(positional) == 4 || error(
-        "Usage: julia scripts/assess.jl [--modules M1,M2,...] [--save-level compact|full] [--top-k K] <database.h5> <plan_N.h5> <intermediates_N.h5> <assess_N.h5>",
+    expected = stream_stdin ? 3 : 4
+    length(positional) == expected || error(
+        "Usage: julia scripts/assess.jl [--modules M1,M2,...] [--save-level compact|full] [--top-k K] [--stream-stdin] <database.h5> <plan_N.h5> [<intermediates_N.h5>] <assess_N.h5>",
     )
     return (
         modules = cli_modules,
         save_level = cli_save_level,
         top_k = cli_top_k,
+        stream_stdin = stream_stdin,
         db_path = positional[1],
         plan_path = positional[2],
-        inter_path = positional[3],
-        assess_path = positional[4],
+        inter_path = stream_stdin ? "" : positional[3],
+        assess_path = stream_stdin ? positional[3] : positional[4],
     )
 end
 
@@ -611,12 +695,7 @@ function read_obs_group(
     return mat
 end
 
-function build_dsl_spec(
-    name::String,
-    db_h5::HDF5.File,
-    inter_h5::HDF5.File,
-    paraspace_freq::Vector{Float64},
-)::DslSpec
+function build_dsl_spec(name::String, db_h5::HDF5.File, paraspace_freq::Vector{Float64})::DslSpec
     mcfg = cfg[name]
     expr = Misfit.decode_expression(cfg["objectives"][name])
     bases = Int8(mcfg["is_composed"]) == 1 ? String.(mcfg["bases"]) : [name]
@@ -861,7 +940,7 @@ const _summary_topk = Ref(0)
 const _summary_chunk = Ref(0)
 
 db_h5 = h5open(db_path, "r")
-inter_h5 = h5open(inter_path, "r")
+inter_h5 = cli.stream_stdin ? nothing : h5open(inter_path, "r")
 try
     eval_names = String[]
     active_xcorr_keys = String[]
@@ -873,7 +952,35 @@ try
     topk_ref = Ref{Union{Nothing, TopKTracker}}(nothing)
     chunk_rows_ref = Ref(Dict{String, Int}())
 
-    if haskey(inter_h5, "/meta/N_trials")
+    stream_hdr = cli.stream_stdin ? read_stream_header(stdin) : nothing
+    stream_group_map = Dict{String, StreamGroupSpec}()
+    if stream_hdr !== nothing
+        stream_hdr.iteration == Int32(iteration) || error(
+            "assess: stream iteration ($(stream_hdr.iteration)) != plan iteration ($iteration)",
+        )
+        stream_hdr.n_trials == Int64(N_trials) ||
+            error("assess: stream N_trials ($(stream_hdr.n_trials)) != plan N_trials ($N_trials)")
+        expected_combos =
+            length(plan.location_indices) *
+            length(plan.freq_indices) *
+            length(plan.duration_indices)
+        expected_mt =
+            length(plan.strike_indices) *
+            length(plan.dip_indices) *
+            length(plan.rake_indices) *
+            length(plan.iso_indices) *
+            length(plan.clvd_indices)
+        stream_hdr.n_combos == UInt32(expected_combos) || error(
+            "assess: stream n_combos ($(stream_hdr.n_combos)) != plan combos ($expected_combos)",
+        )
+        stream_hdr.n_mt == UInt64(expected_mt) ||
+            error("assess: stream n_mt ($(stream_hdr.n_mt)) != plan n_mt ($expected_mt)")
+        Int64(stream_hdr.n_combos) * Int64(stream_hdr.n_mt) == Int64(N_trials) ||
+            error("assess: stream n_combos * n_mt != N_trials ($N_trials)")
+        for g in stream_hdr.groups
+            stream_group_map[g.key] = g
+        end
+    elseif haskey(inter_h5, "/meta/N_trials")
         inter_n = Int64(read(inter_h5["/meta/N_trials"]))
         inter_n == Int64(N_trials) ||
             error("assess: intermediates /meta/N_trials ($inter_n) != plan N_trials ($N_trials)")
@@ -900,8 +1007,19 @@ try
     end
 
     valid_inter_keys = Set{String}()
-    for key in keys(group_channel_id)
-        haskey(inter_h5, "/intermediates/$key") && push!(valid_inter_keys, key)
+    if stream_hdr !== nothing
+        for g in stream_hdr.groups
+            if haskey(group_n_phases, g.key) && g.n_phases != group_n_phases[g.key]
+                error(
+                    "assess: stream group '$(g.key)' n_phases ($(g.n_phases)) != expected ($(group_n_phases[g.key]))",
+                )
+            end
+            haskey(group_channel_id, g.key) && push!(valid_inter_keys, g.key)
+        end
+    else
+        for key in keys(group_channel_id)
+            haskey(inter_h5, "/intermediates/$key") && push!(valid_inter_keys, key)
+        end
     end
     active_xcorr_keys = collect_base_xcorr_keys(cfg, modules, valid_inter_keys)
     for key in active_xcorr_keys
@@ -920,13 +1038,25 @@ try
         op = Symbol(mcfg["operator"])
         out = Symbol(mcfg["output"])
         key = intermediate_key(mcfg)
-        grp = "/intermediates/$key"
-        haskey(inter_h5, grp) || continue
+        if stream_hdr !== nothing
+            haskey(stream_group_map, key) || continue
+        else
+            haskey(inter_h5, "/intermediates/$key") || continue
+        end
         fields = if op == :Xcorr && out == :cc_max
             ["cc_max"]
         elseif op == :Xcorr && out == :best_lag
             ["best_lag"]
+        elseif stream_hdr !== nothing
+            fs = ["cc_max", "best_lag"]
+            stream_hdr.need_psr && push!(fs, "syn_energy")
+            if stream_hdr.need_waveform_scale
+                push!(fs, "amp_scale")
+                push!(fs, "sign_scale")
+            end
+            fs
         else
+            grp = "/intermediates/$key"
             String[
                 String(fn) for fn in keys(inter_h5[grp]) if
                 inter_h5["$grp/$fn"] isa HDF5.Dataset && ndims(inter_h5["$grp/$fn"]) == 2
@@ -955,7 +1085,7 @@ try
     # Prepare DSL specs (reading obs only once on main thread).
     for m_name in modules
         m_name in dsl_names || continue
-        spec = build_dsl_spec(m_name, db_h5, inter_h5, paraspace_freq)
+        spec = build_dsl_spec(m_name, db_h5, paraspace_freq)
         push!(dsl_specs, spec)
         misfit_channel_id[m_name] = spec.target_ids
         misfit_station_idx[m_name] = spec.station_idx
@@ -990,21 +1120,38 @@ try
     empty!(obs_store)
     sort!(eval_names)
 
-    # Validate required intermediate datasets and cache handles.
+    # Validate required intermediate datasets (or stream header fields).
     inter_dsets = Dict{Tuple{String, String}, HDF5.Dataset}()
-    for (key, field) in required_fields
-        path = "/intermediates/$key/$field"
-        haskey(inter_h5, path) || error("assess: missing intermediate dataset $path")
-        dset = inter_h5[path]
-        ndims(dset) == 2 || error("assess: $path is not a 2D matrix")
-        size(dset, 1) == N_trials ||
-            error("assess: $path row count $(size(dset, 1)) != N_trials ($N_trials)")
-        if haskey(group_n_phases, key)
-            size(dset, 2) == group_n_phases[key] || error(
-                "assess: $path entry count $(size(dset, 2)) != expected ($(group_n_phases[key]))",
-            )
+    if stream_hdr !== nothing
+        for (key, field) in required_fields
+            haskey(stream_group_map, key) ||
+                error("assess: missing stream group '$key' for required field '$field'")
+            if field in ("cc_max", "best_lag")
+                continue
+            elseif field == "syn_energy"
+                stream_hdr.need_psr || error("assess: stream missing syn_energy required by '$key'")
+            elseif field in ("amp_scale", "sign_scale")
+                stream_hdr.need_waveform_scale ||
+                    error("assess: stream missing $field required by '$key'")
+            else
+                error("assess: unsupported stream field '$field' for group '$key'")
+            end
         end
-        inter_dsets[(key, field)] = dset
+    else
+        for (key, field) in required_fields
+            path = "/intermediates/$key/$field"
+            haskey(inter_h5, path) || error("assess: missing intermediate dataset $path")
+            dset = inter_h5[path]
+            ndims(dset) == 2 || error("assess: $path is not a 2D matrix")
+            size(dset, 1) == N_trials ||
+                error("assess: $path row count $(size(dset, 1)) != N_trials ($N_trials)")
+            if haskey(group_n_phases, key)
+                size(dset, 2) == group_n_phases[key] || error(
+                    "assess: $path entry count $(size(dset, 2)) != expected ($(group_n_phases[key]))",
+                )
+            end
+            inter_dsets[(key, field)] = dset
+        end
     end
 
     absolute_modules = Set{String}()
@@ -1169,14 +1316,91 @@ try
         return nothing
     end
 
-    # === 3. Outer chunked loop (main-thread HDF5 reads) ===
+    # === 3. Outer chunked loop (FMSTRM01 pipe or HDF5 reads) ===
     chunk_raw = Dict{Tuple{String, String}, AbstractMatrix}()
-    for t0 in 1:max_chunk:N_trials
-        t1 = min(t0 + max_chunk - 1, N_trials)
-        for (kf, dset) in inter_dsets
-            chunk_raw[kf] = dset[t0:t1, :]
+    if stream_hdr !== nothing
+        n_mt_int = Int(stream_hdr.n_mt)
+        # Pre-allocate reusable per-combo buffers for ALL streamed groups so unused
+        # groups are still drained cleanly when --modules selects a subset.
+        stream_bufs = Dict{Tuple{String, String}, Matrix}()
+        for g in stream_hdr.groups
+            stream_bufs[(g.key, "cc_max")] = Matrix{Float32}(undef, n_mt_int, g.n_phases)
+            lag_t = g.lag_type == 0x01 ? Int8 : (g.lag_type == 0x02 ? Int16 : Int32)
+            stream_bufs[(g.key, "best_lag")] = Matrix{lag_t}(undef, n_mt_int, g.n_phases)
+            if stream_hdr.need_psr
+                stream_bufs[(g.key, "syn_energy")] = Matrix{Float64}(undef, n_mt_int, g.n_phases)
+            end
+            if stream_hdr.need_waveform_scale
+                stream_bufs[(g.key, "amp_scale")] = Matrix{Float64}(undef, n_mt_int, g.n_phases)
+                stream_bufs[(g.key, "sign_scale")] = Matrix{Int8}(undef, n_mt_int, g.n_phases)
+            end
         end
-        process_chunk!(t0, t1 - t0 + 1, chunk_raw)
+
+        for ci in 0:(Int(stream_hdr.n_combos) - 1)
+            tag = _stream_read_exact(stdin, UInt32, "combo[$ci] tag")
+            tag == _STREAM_COMBO_TAG ||
+                error("assess: invalid FMSTRM01 frame tag $(string(tag; base = 16)) at combo $ci")
+            cidx = _stream_read_exact(stdin, UInt32, "combo[$ci] index")
+            cidx == UInt32(ci) || error("assess: FMSTRM01 combo index mismatch ($cidx != $ci)")
+            trial_offset = _stream_read_exact(stdin, UInt64, "combo[$ci] trial_offset")
+            trial_count = _stream_read_exact(stdin, UInt64, "combo[$ci] trial_count")
+            expected_offset = UInt64(ci) * stream_hdr.n_mt
+            trial_offset == expected_offset || error(
+                "assess: FMSTRM01 combo[$ci] trial_offset mismatch ($trial_offset != $expected_offset)",
+            )
+            trial_count == stream_hdr.n_mt || error(
+                "assess: FMSTRM01 combo[$ci] trial_count mismatch ($trial_count != $(stream_hdr.n_mt))",
+            )
+
+            for g in stream_hdr.groups
+                _stream_read_exact!(stdin, stream_bufs[(g.key, "cc_max")], "$(g.key)/cc_max")
+                _stream_read_exact!(stdin, stream_bufs[(g.key, "best_lag")], "$(g.key)/best_lag")
+                if stream_hdr.need_psr
+                    _stream_read_exact!(
+                        stdin,
+                        stream_bufs[(g.key, "syn_energy")],
+                        "$(g.key)/syn_energy",
+                    )
+                end
+                if stream_hdr.need_waveform_scale
+                    _stream_read_exact!(
+                        stdin,
+                        stream_bufs[(g.key, "amp_scale")],
+                        "$(g.key)/amp_scale",
+                    )
+                    _stream_read_exact!(
+                        stdin,
+                        stream_bufs[(g.key, "sign_scale")],
+                        "$(g.key)/sign_scale",
+                    )
+                end
+            end
+
+            for s0 in 1:max_chunk:n_mt_int
+                s1 = min(s0 + max_chunk - 1, n_mt_int)
+                for kf in required_fields
+                    chunk_raw[kf] = @view(stream_bufs[kf][s0:s1, :])
+                end
+                process_chunk!(Int(trial_offset) + s0, s1 - s0 + 1, chunk_raw)
+            end
+        end
+
+        end_tag = _stream_read_exact(stdin, UInt32, "end sentinel tag")
+        end_tag == _STREAM_END_TAG ||
+            error("assess: invalid FMSTRM01 end tag $(string(end_tag; base = 16))")
+        reserved = _stream_read_exact(stdin, UInt32, "end sentinel reserved")
+        reserved == UInt32(0) || error("assess: non-zero FMSTRM01 end reserved field ($reserved)")
+        total_sent = _stream_read_exact(stdin, UInt64, "end sentinel total_trials_sent")
+        total_sent == UInt64(N_trials) ||
+            error("assess: FMSTRM01 total_trials_sent ($total_sent) != N_trials ($N_trials)")
+    else
+        for t0 in 1:max_chunk:N_trials
+            t1 = min(t0 + max_chunk - 1, N_trials)
+            for (kf, dset) in inter_dsets
+                chunk_raw[kf] = dset[t0:t1, :]
+            end
+            process_chunk!(t0, t1 - t0 + 1, chunk_raw)
+        end
     end
 
     # === 4. Post-loop DSL non-finite checks & Top-K finalize ===
@@ -1258,7 +1482,7 @@ catch
     end
     rethrow()
 finally
-    close(inter_h5)
+    inter_h5 !== nothing && close(inter_h5)
     close(db_h5)
 end
 

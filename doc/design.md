@@ -2,7 +2,7 @@
 
 ## Overview
 
-Julia 数据接入 + 预处理（Layer 0 共享预处理 + 算子 reductions），HDF5 数据交换，C++ OpenMP/CUDA forward。XCorr、signed lag、PSR 和归一化极性的单迭代全管道已贯通，目标值按 channel → station → trial 逐级求和。Search 预算约束初始采样规划已接入 preprocess；待开发多迭代区域裁剪。
+Julia 数据接入 + 预处理（去重无 STF 裁窗）、不可变分阶段 HDF5 数据交换、C++ OpenMP/CUDA forward 在线 STF 卷积与流式 `FMSTRM01` 二进制管道、流式分块 `assess.jl` 与 Top-K 分级持久化。XCorr、signed lag、PSR 和归一化极性的单迭代全管道已贯通，目标值按 channel → station → trial 逐级求和。Search 预算约束初始采样规划已接入 preprocess；待开发多迭代区域裁剪。
 
 ## Project Layout
 
@@ -24,39 +24,42 @@ config_sample.jl   Template pipeline configuration
 ## Pipeline
 
 ```
-input.jl (once) → loop: [preprocess → forward → assess → [repeat]] → output → report
+input.jl (once) → loop: [preprocess → (forward | assess [stream]) | (forward → assess [cached])] → output → report
 ```
 
 | Stage | Role | Status |
-|---------------------------|-----------------------------------------------------------------------------|------------------------------|
-| `input.jl` | 数据接入 → `database.h5`；初始 strategy → `status_0.h5` | 已完成 |
-| `preprocess.jl` | 从 strategy 生成 trials（全参数 paraspace 索引化）→ `status_{N}.h5:/trials` | 已完成 |
-| forward (C++ OpenMP/CUDA) | kernel 重计算，产出**中间产物** → `status_{N}.h5:/intermediates/` | 已实现 |
-| `assess.jl` | extractor + composer → `/misfits/`；分层求和；收敛决策 | 已完成 |
-| `output.jl` | 编译最终结果 → `output.h5` | 已完成（多轮结果汇总待完善） |
+|---|---|---|
+| `input.jl` | 数据接入 → `database.h5`；初始 strategy → `status/strategy_0.h5` | 已完成 |
+| `preprocess.jl` | 从 strategy 生成紧凑虚拟 `/plan` → `<RUN_DIR>/status/plan_{N}.h5` | 已完成 |
+| forward (C++ OpenMP/CUDA) | 在线 STF `±3σ` 卷积与 kernel 计算，`--stream-stdout`（`FMSTRM01`）或写入 `intermediates_{N}.h5` | 已完成 |
+| `assess.jl` | 流式分块 DSL 求值 + 分层求和；默认 `compact`（`total` + Top-K），可选 `--save-level full` → `assess_{N}.h5` | 已完成 |
+| `output.jl` | 读取 `plan_{N}.h5` + `assess_{N}.h5:/top_k/*`，在线 STF 卷积估计 `M0`/`Mw` → `output.h5` | 已完成 |
 | `report.jl` | 读取 `result.toml` → 人工可读 `report.md` | 已完成 |
-| 编排层 (`driver.sh`) | 状态检测、阶段调用、循环控制 | 已实现（单迭代闭环） |
+| 编排层 (`driver.sh`) | 支持 `--mode stream\|cached`（默认 `stream`）、`--skip-input`、`--run-dir`、`--save-level`、`--top-k` | 已完成 |
 
 ## Data Files
 
 | File | Lifetime | Contents |
-|-----------------|---------------|---------------------------------------------------------------------------------------------------------------------------|
-| `database.h5` | Static | 预处理波形、格林函数各深度变体、模块预处理结果、**`/paraspace`**（展开的参数空间浮点数组）、`/config`（算法参数，无索引） |
-| `status_{N}.h5` | Per-iteration | `/strategy`（整数索引指向 `/paraspace`）、trials、`/intermediates`（kernel 中间产物）、`/misfits`（最终 misfit 值） |
-| `output.h5` | Final | 最佳拟合参数、不确定性、逐阶段/台站分解 |
-| `result.toml` | Final | 供程序消费的紧凑文本结果 |
-| `report.md` | Final | 由 `result.toml` 生成的人工可读报告 |
+|---|---|---|
+| `<DATA_DIR>/database.h5` | Static | 原始/重采样波形与格林函数、去重 `/{intermediate_key}/` 观测与带填充无 STF 格林函数、`/paraspace`、`/config` |
+| `<DATA_DIR>/status/strategy_0.h5` | Static | 初始 `/strategy`（8 轴整数索引指向 `/paraspace`） |
+| `<RUN_DIR>/status/plan_{N}.h5` | Immutable per run | 紧凑虚拟 `/plan`（8 轴 `Int32` 向量 + `Int64 N_trials` + `Int32 iteration`） |
+| `<RUN_DIR>/status/intermediates_{N}.h5` | Optional (`--mode cached`) | 紧凑 kernel 中间产物（`cc_max::Float32`、自适应 `best_lag::Int8/16/32`、按需 `syn_energy`/`amp_scale`/`sign_scale`） |
+| `<RUN_DIR>/status/assess_{N}.h5` | Immutable per run | 1D `/aggregate/total`、`/top_k/*`（默认 `compact`）及可选流式全量矩阵（`--save-level full`） |
+| `<RUN_DIR>/output.h5` | Final | 最佳拟合参数、不确定性、逐阶段/台站分解 |
+| `<RUN_DIR>/result.toml` | Final | 供程序消费的紧凑文本结果 |
+| `<RUN_DIR>/report.md` | Final | 由 `result.toml` 生成的人工可读报告 |
 | `config.jl` | Bootstrap | 失配模块列表、频带、深度、初始网格参数、数据接口实现 |
 
 ## HDF5 三层分离：值 / 索引 / 参数
 
 | 文件 | 组 | 职责 | 示例 |
-|-----------------|--------------|------------------------------------------------------------------|--------------------------------------------------------------------------|
+|---|---|---|---|
 | `database.h5` | `/paraspace` | **存值**：展开的浮点数组 | `strike[72]`, `dip[19]`, `rake[37]`, `iso[2]`, `clvd[2]`, `latitude[4]`, `longitude[4]`, `depth[4]`, `frequency[2]`, `duration[3]` |
-| `database.h5` | `/config` | **参数**：模块设置和算法元数据；可含模块参数引用，不存物理参数值 | `misfit_modules`, `{ModuleName}/trim`, `band_low/high` |
-| `status_{N}.h5` | `/strategy` | **网格定义**：全部 8 轴整数索引指向 `/paraspace` | `strike_indices`, `dip_indices`, `rake_indices`, `iso_indices`, `clvd_indices`, `location_indices`, `freq_indices`, `duration_indices`, `iteration` |
+| `database.h5` | `/config` | **参数**：模块设置和算法元数据；可含模块参数引用，不存物理参数值 | `misfit_modules`, `{ModuleName}/trim`, `band_low/high`, `intermediate_key` |
+| `strategy_0.h5` / `plan_{N}.h5` | `/strategy` / `/plan` | **网格定义**：全部 8 轴整数索引指向 `/paraspace`（虚拟笛卡尔积 O(1) 混合基解码） | `strike_indices`, `dip_indices`, `rake_indices`, `iso_indices`, `clvd_indices`, `location_indices`, `freq_indices`, `duration_indices`, `iteration` |
 
-规则：`/paraspace` 只存物理浮点值；`/strategy` 和 `/trials` 存搜索轴索引；`/config` 存算法参数及模块参数引用。`freq_indices` 保存 `1..n_search_bands`（固定单频带模块锁定本地频带 `1`，候选频带搜索模块随 `freq_idx` 切换 `1..K`），各模块经 `/config/{ModuleName}/{band_low,band_high}` 指向 `/paraspace/frequency`；`forward` 按 `/config/{ModuleName}/intermediate_key` 为不同波形/maxlag 签名独立建组并写入 `/intermediates/{intermediate_key}`，`assess.jl` 支持跨震相/跨频带组合及 `--modules` / `FM_ASSESS_MODULES` 选择性重算；`location_indices` 选 3D 震源位置 `(lat, lon, depth)`；`iso_indices`/`clvd_indices` 选 Zhu & Ben-Zion (2013) 非双力偶分量；发震时刻与标量地震矩/矩震级（`M0`/`Mw`）在 `output.jl` 中基于最优试次派生，不做网格搜索。
+规则：`/paraspace` 只存物理浮点值；`/strategy` 与 `/plan` 存搜索轴索引（不物化千万级试次表）；`/config` 存算法参数及模块参数引用。`freq_indices` 保存 `1..n_search_bands`（固定单频带模块锁定本地频带 `1`，候选频带搜索模块随 `freq_idx` 切换 `1..K`），各模块经 `/config/{ModuleName}/{band_low,band_high}` 指向 `/paraspace/frequency`；`input.jl` 按 `intermediate_key` 去重存储预处理组，`forward` 独立建组计算并通过 `FMSTRM01` 二进制管道或 `intermediates_{N}.h5` 交给 `assess.jl`；`location_indices` 选 3D 震源位置 `(lat, lon, depth)`；`iso_indices`/`clvd_indices` 选 Zhu & Ben-Zion (2013) 非双力偶分量；发震时刻与标量地震矩/矩震级（`M0`/`Mw`）在 `output.jl` 中基于最优试次派生，不做网格搜索。
 
 ## Key Design Rules
 
@@ -66,9 +69,9 @@ input.jl (once) → loop: [preprocess → forward → assess → [repeat]] → o
 1. **HDF5 schema 是阶段间接口契约** — schema 变更需协调的阶段更新。
 1. **Flat scripts** — 阶段脚本顶层直列执行，无 `main()` 包装；私有辅助函数扁平化深层嵌套（自包含、从属主流程）。
 1. **`/strategy` 仅含网格定义** — 无迭代状态字段（weights, best-fit, convergence）；状态由各阶段自行管理。
-1. **forward 无状态** — 读数据 + trials，写中间产物到 `/intermediates/`；无权重/聚合/策略/输出变换。
+1. **forward 无状态** — 读 `database.h5` + `plan_{N}.h5`，在线卷积 Gaussian STF 并输出紧凑中间产物到 stdout（`FMSTRM01`）或 `intermediates_{N}.h5`；无权重/聚合/策略/输出变换。
 1. **forward 双后端同公式** — OpenMP 与 CUDA 共用 XCorr 二次型及 waveform-scale work-item；CPU-only 构建不需要 CUDA，CUDA 构建运行时支持 `auto/cpu/cuda`。
-1. **forward 事务输出** — 先完整计算到 host，再以 temporary/backup/final 组原子替换；任何 preflight 或执行失败不提交部分结果。
+1. **不可变原子写入** — 所有阶段 HDF5 文件均写入 `.tmp.<pid>` 后原子 rename，绝不原地 `r+` 修改；多轮重算经 `--skip-input --run-dir` 隔离。
 1. **三层分离** — `/paraspace` 存值，`/config` 存参数，`/strategy` 存索引。
 1. **Misfit 三层分解** — Misfit = Operator × Phase × Output；C++ kernel 产出中间产物，Julia extractor/composer 产出最终 misfit。详见 `doc/misfit-decomposition.md`。
 

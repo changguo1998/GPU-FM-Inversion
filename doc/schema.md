@@ -31,22 +31,28 @@ All array/vector indices throughout the schema are **1-based** (Julia convention
 Values correspond directly to Julia array indexing. Zero is not a valid index.
 
 | Field | Group | Description |
-|--------------------|------------------------|---------------------------------------------------------|
-| `iso_indices` | `/strategy` | ISO indices to search (1..N_isos) |
-| `clvd_indices` | `/strategy` | CLVD indices to search (1..N_clvds) |
-| `location_indices` | `/strategy` | 3D location indices to search (1..N_locations) |
-| `freq_indices` | `/strategy` | Frequency band indices to search (1..N_bands) |
-| `duration_indices` | `/strategy` | STF duration indices to search (1..N_durations) |
+|---|---|---|
+| `strike_indices` | `/strategy`, `/plan` | Strike indices into `/paraspace/strike` |
+| `dip_indices` | `/strategy`, `/plan` | Dip indices into `/paraspace/dip` |
+| `rake_indices` | `/strategy`, `/plan` | Rake indices into `/paraspace/rake` |
+| `iso_indices` | `/strategy`, `/plan` | ISO indices into `/paraspace/iso` |
+| `clvd_indices` | `/strategy`, `/plan` | CLVD indices into `/paraspace/clvd` |
+| `location_indices` | `/strategy`, `/plan` | 3D location indices into `/paraspace/{latitude,longitude,depth}` |
+| `freq_indices` | `/strategy`, `/plan` | Frequency band indices (1..N_bands) |
+| `duration_indices` | `/strategy`, `/plan` | STF duration indices (1..N_durations) |
 | `band_low` | `/config/{ModuleName}` | Low-cut index into `/paraspace/frequency` (per-module) |
 | `band_high` | `/config/{ModuleName}` | High-cut index into `/paraspace/frequency` (per-module) |
-| `station_idx` | `/{ModuleName}` | Station table index (1..N_stations) |
-| `iso_idx` | `/trials` | ISO index per trial (1..N_isos) |
-| `clvd_idx` | `/trials` | CLVD index per trial (1..N_clvds) |
-| `location_idx` | `/trials` | 3D location index per trial (1..N_locations) |
-| `freq_idx` | `/trials` | Frequency band index per trial (1..N_bands) |
-| `duration_idx` | `/trials` | STF duration index per trial (1..N_durations) |
+| `station_idx` | `/{intermediate_key}` | Station table index (1..N_stations) |
+| `trial_idx` | `/top_k` | Global 1-based virtual trial index decoded via `/plan` |
 
-This applies to all HDF5 files (`database.h5`, `status_N.h5`, `output.h5`).
+All stage HDF5 files are immutable after atomic `.tmp.<pid>` → rename write:
+
+- `<DATA_DIR>/database.h5` (static, `input.jl`)
+- `<DATA_DIR>/status/strategy_0.h5` (static, `input.jl`)
+- `<RUN_DIR>/status/plan_{N}.h5` (`preprocess.jl`)
+- `<RUN_DIR>/status/intermediates_{N}.h5` (optional, `forward` in `--mode cached`)
+- `<RUN_DIR>/status/assess_{N}.h5` (`assess.jl`)
+- `<RUN_DIR>/output.h5` (`output.jl`)
 
 ______________________________________________________________________
 
@@ -56,7 +62,7 @@ ______________________________________________________________________
 
 Expanded float arrays for all parameter-space dimensions. Values are the actual
 parameter values (not indices). Downstream stages reference these via integer
-indices stored in `/strategy` and `/trials` in `status_{N}.h5`.
+indices stored in `/strategy` (`strategy_0.h5`) and `/plan` (`plan_{N}.h5`).
 
 | Dataset | Type | Shape | Description |
 |-------------|---------|-----------------|-----------------------------------------------------------------------------------|
@@ -72,12 +78,12 @@ indices stored in `/strategy` and `/trials` in `status_{N}.h5`.
 | `duration` | Float64 | `[N_durations]` | Gaussian STF σ candidates (s) |
 
 Dimension sizes are determined by the initial grid configuration. `/strategy`
-in `status_{N}.h5` provides integer indices into these arrays.
+in `strategy_0.h5` and `/plan` in `plan_{N}.h5` provide integer indices into these arrays.
 
 ### `/config`
 
 Algorithm metadata and module-specific parameters. Physical parameter values live in
-`/paraspace`; search-axis indices live in `/strategy` and `/trials`. Module metadata
+`/paraspace`; search-axis indices live in `/strategy` and `/plan`. Module metadata
 may contain integer references such as `band_low` and `band_high`.
 
 | Dataset | Type | Shape | Description |
@@ -171,84 +177,64 @@ pair per 3D source location. Stored at the target inversion sampling interval wh
 `Config.sample_rate()` is configured.
 
 Location group names are **1-based indices into `/paraspace/{latitude,longitude,depth}`** (matching
-`/trials/location_idx`), so distinct epicenters sharing the same depth never collide.
+`/plan/location_indices`), so distinct epicenters sharing the same depth never collide.
 
 ```
 /gf/{location_idx}/{station_id}.{channel}    Float64[N_samples_raw × 6]   GF matrix (time × MT components)
 ```
 
-### `/{ModuleName}` — Per-Misfit-Module Data
+### `/{intermediate_key}` — Deduplicated Preprocessed Data
 
-Each active misfit module instance gets its own group, named after the module
-instance as listed in `misfit_modules`. Level 1 XCorr/Lag instances own data
-groups; composed `Expression` objectives only reference their bases and primitive requirements.
-
-The internal structure follows a general schema:
+Preprocessed waveform groups are stored **once** per canonical
+`/config/{ModuleName}/intermediate_key` (e.g. `/XcorrP`, `/XcorrS`). Alias
+modules sharing the same waveform signature (such as `LagP` sharing `XcorrP`) do
+NOT duplicate this group in `database.h5`.
 
 **Per-group metadata (group root):**
 
 | Dataset | Type | Shape | Description |
-|---------------|--------|---------------|----------------------------------------|
+|---|---|---|---|
 | `channel_id` | String | `[N_entries]` | Channel identifier per entry |
 | `station_idx` | Int32 | `[N_entries]` | Index into `/station` tables (1-based) |
 
-**`/{ModuleName}/obs/{band}/`**
+**`/{intermediate_key}/obs/{band}/`**
 
-Observation data per frequency band. `band` is the 1-indexed band number.
-
-| Dataset | Type | Shape | Description |
-|-------------|---------|--------------------------|-----------------------------------------------------------|
-| `obs` | Float64 | `[N_entries, N_samples]` | Preprocessed observed data (XCorr: fixed obs window) |
-| `obs_norm2` | Float64 | `[N_entries]` | Energy of each trace (XCorr modules only) |
-| `obs_psr` | Float64 | `[N_entries]` | `log10(rms_P / rms_S)` amplitude ratio (PSR modules only) |
-
-**`/{ModuleName}/gf/{idx}/{band}/{duration_idx}/`**
-
-Green's function data per depth, frequency band, and STF duration index.
+Observation data per local frequency band (`1..K`).
 
 | Dataset | Type | Shape | Description |
-|----------|---------|-----------------------------|--------------------------------------------------------------------------------------|
-| `gf` | Float64 | `[N_entries, 6, N_samples]` | Preprocessed Green's functions |
-| `amp_P` | Float64 | `[N_entries, 6, 6]` | GFᵀ·GF within P window (PSR only) |
-| `amp_S` | Float64 | `[N_entries, 6, 6]` | GFᵀ·GF within S window (PSR only) |
-| `synamp` | Float64 | `[N_entries, 6, 6]` | Single-window GF auto-correlation — legacy (pre per-lag refactor), no longer written |
+|---|---|---|---|
+| `obs` | Float64 | `[N_entries, N_samples]` | Preprocessed observed data (fixed obs window) |
+| `obs_norm2` | Float64 | `[N_entries]` | Squared energy `‖obs‖²` of each trace |
 
-The exact shape dimensions depend on the module type:
+**`/{intermediate_key}/gf/{location_idx}/{band}/`**
 
-- For XCorr instances: `N_entries = N_phases_{P,S}` (number of phase entries)
-- For Polarity: `N_entries = N_channels` (number of channels)
-- For PSR: `N_entries = N_stations` (one entry per station with both P and S picks)
+Preprocessed Green's function data per location and local frequency band — **no
+`duration_idx` axis**. Each trace keeps symmetric `±stf_pad` boundary samples
+(`stf_pad = round(Int, 3 * max_sigma / dt)`) for online Gaussian STF convolution
+in `forward` and `output.jl`.
 
-Location group names follow `/gf/{location_idx}` (1-based index into
-`/paraspace/{latitude,longitude,depth}`), consistent with `/trials/location_idx`.
+| Dataset | Type | Shape | Description |
+|---|---|---|---|
+| `gf` | Float64 | `[N_entries, 6, N_samples + 2*stf_pad]` | Preprocessed padded Green's functions |
+| `stf_pad` | Int32 | scalar | Symmetric zero-padded boundary half-width (samples) |
 
-XCorr reductions also carry the duration level:
-
-```
-/{ModuleName}/synamp_lag/{location_idx}/{band}/{duration_idx}
-/{ModuleName}/dot_obs_gf_lag/{band}/{duration_idx}
-```
-
-The Layer 0 `/preprocess` and `/gf_preprocessed` debug persistence is not part
-of the current schema.
-
-> Active PSR and polarity are Expression objectives over XCorr data. Legacy
-> standalone `obs_psr`/`amp_P`/`amp_S` and Polarity preprocessing fields are not used.
+Legacy `synamp`, `synamp_lag`, `dot_obs_gf_lag`, `amp_P`, `amp_S`, `obs_psr`, and
+standalone Polarity groups are removed.
 
 ______________________________________________________________________
 
-## `status_{N}.h5` — Per-Iteration Workflow File
+## `strategy_0.h5` — Initial Search Strategy (`<DATA_DIR>/status/strategy_0.h5`)
 
-One file per iteration, built incrementally by pipeline stages.
+Written once by `input.jl`.
 
 ### `/strategy`
 
-Current-iteration search grid definition. All 8 axes are stored uniformly as
-1-based integer index subsets pointing into `/paraspace/{strike,dip,rake,iso,clvd,latitude/longitude/depth,frequency,duration}`,
+All 8 search axes stored uniformly as 1-based `Int32` index vectors pointing into
+`/paraspace/{strike,dip,rake,iso,clvd,latitude/longitude/depth,frequency,duration}`,
 plus the iteration counter.
 
 | Dataset | Type | Shape | Description |
-|--------------------|---------|--------|--------------------------------------------------------|
+|---|---|---|---|
 | `strike_indices` | Int32 | `[n]` | Indices into `/paraspace/strike` |
 | `dip_indices` | Int32 | `[n]` | Indices into `/paraspace/dip` |
 | `rake_indices` | Int32 | `[n]` | Indices into `/paraspace/rake` |
@@ -259,77 +245,111 @@ plus the iteration counter.
 | `duration_indices` | Int32 | `[n]` | Indices into `/paraspace/duration` (1..N_durations) |
 | `iteration` | Int32 | scalar | Iteration number |
 
-`Config.mt_grid()` supplies SDR + `iso` + `clvd` axes (omitted keys fall back
-to the 5° pure-DC defaults matching `IO.DEFAULT_GRID` / `Search.default_grid()`).
-`IO.read_strategy` retains backward-compatible fallback for legacy files using
-`nstrike`/`ndip`/`nrake` (or `strike0/dstrike/nstrike`...) and `depth_indices`.
-Current `assess.jl` converges after the first iteration and does not write
-`status_{N+1}.h5`.
+______________________________________________________________________
 
-### `/trials`
+## `plan_{N}.h5` — Compact Virtual Trial Plan (`<RUN_DIR>/status/plan_{N}.h5`)
+
+Written atomically by `preprocess.jl`. Replaces materialized `/trials` tables:
+any 1-based `trial_idx ∈ 1..N_trials` decodes in O(1) via mixed-radix order
+`location × freq × duration × strike × dip × rake × iso × clvd` (`location`
+outermost, `clvd` innermost).
+
+### `/plan`
 
 | Dataset | Type | Shape | Description |
-|----------------|-------|--------------|------------------------------------------------------|
-| `strike_idx` | Int32 | `[N_trials]` | Strike axis index into `/paraspace/strike` (1-based) |
-| `dip_idx` | Int32 | `[N_trials]` | Dip axis index into `/paraspace/dip` (1-based) |
-| `rake_idx` | Int32 | `[N_trials]` | Rake axis index into `/paraspace/rake` (1-based) |
-| `iso_idx` | Int32 | `[N_trials]` | ISO index into `/paraspace/iso` (1-based) |
-| `clvd_idx` | Int32 | `[N_trials]` | CLVD index into `/paraspace/clvd` (1-based) |
-| `location_idx` | Int32 | `[N_trials]` | 3D location index into `/paraspace/{latitude,longitude,depth}` (1-based) |
-| `freq_idx` | Int32 | `[N_trials]` | Frequency band index |
-| `duration_idx` | Int32 | `[N_trials]` | STF duration index into `/paraspace/duration` |
-| `N_trials` | Int32 | scalar | Trial count |
+|---|---|---|---|
+| `strike_indices` | Int32 | `[n_s]` | Selected strike indices (1-based) |
+| `dip_indices` | Int32 | `[n_d]` | Selected dip indices (1-based) |
+| `rake_indices` | Int32 | `[n_r]` | Selected rake indices (1-based) |
+| `iso_indices` | Int32 | `[n_i]` | Selected ISO indices (1-based) |
+| `clvd_indices` | Int32 | `[n_c]` | Selected CLVD indices (1-based) |
+| `location_indices` | Int32 | `[n_loc]` | Selected 3D location indices (1-based) |
+| `freq_indices` | Int32 | `[n_f]` | Selected frequency band indices (1-based) |
+| `duration_indices` | Int32 | `[n_dur]` | Selected STF duration indices (1-based) |
+| `N_trials` | Int64 | scalar | Cartesian product count |
+| `iteration` | Int32 | scalar | Iteration number |
 
-Trials carry **indices only** — physical values (strike/dip/rake/depth/duration)
-are not stored per trial. They live exclusively in the `/paraspace`
-axis arrays and are resolved on demand (forward MT conversion, `output.jl`
-best-trial/uncertainty).
+______________________________________________________________________
 
-### `/intermediates`
+## `intermediates_{N}.h5` — Optional Cached Intermediates (`--mode cached`)
 
-Raw kernel intermediate products (written by C++ forward, consumed by
-Julia `assess.jl`). Grouped by `/config/{Module}/intermediate_key` (legacy
-default `{Operator}{Phase}[_{channel}]`, e.g. `XcorrP`, `XcorrS`; distinct
-groups are evaluated independently across phases, bands, windows, and maxlags).
-Multiple misfit instances sharing the exact same configuration share one group.
+Written atomically by C++ `forward` only in `--mode cached` (in default `--mode stream`,
+frames flow directly over the `FMSTRM01` binary pipe into `assess.jl` with no
+intermediate disk file).
 
-| Group | Dataset | Type | Shape | Description |
-|--------------|--------------|---------|-------------------------|-------------------------------------------------|
-| `Xcorr{P,S}` | `cc_max` | Float64 | `[N_phases × N_trials]` | signed max normalized CC value |
-| `Xcorr{P,S}` | `best_lag` | Int32 | `[N_phases × N_trials]` | best-lag offset (samples, relative to maxlag) |
-| `Xcorr{P,S}` | `syn_energy` | Float64 | `[N_phases × N_trials]` | center-lag `mᵀGᵀGm`; written when PSR is active |
-| `Xcorr{P,S}` | `amp_scale` | Float64 | `[N_phases × N_trials]` | half peak-to-peak synthetic amplitude |
-| `Xcorr{P,S}` | `sign_scale` | Int8 | `[N_phases × N_trials]` | sign of the earlier min/max extremum |
+### `/meta`
 
-`assess.jl` transforms these into final misfits via Output extractors
-(Level 1) and Composers (Level 2). See `doc/misfit-decomposition.md`.
+| Dataset | Type | Shape | Description |
+|---|---|---|---|
+| `N_trials` | Int64 | scalar | Total trial count |
+| `iteration` | Int32 | scalar | Iteration number |
 
-### `/misfits`
+### `/intermediates/{intermediate_key}`
 
-Raw per-module channel/native-entry misfits (unweighted, unaggregated). One dataset per
-module instance. `/misfit_index/{ModuleName}` records `channel_id`, 1-based
-`station_idx`, and aggregation `level` (`phase` or `channel`) for channel-indexed
-matrices, including composed DSL objectives.
+Grouped by `/config/{Module}/intermediate_key`. Stored C-order
+`[N_phases × N_trials]` (read by `HDF5.jl` as `(N_trials, N_phases)`).
+
+| Dataset | Type | Shape (HDF5) | Description |
+|---|---|---|---|
+| `cc_max` | Float32 | `[N_phases × N_trials]` | Signed max normalized CC value |
+| `best_lag` | Int8/Int16/Int32 | `[N_phases × N_trials]` | Adaptive per group by `max_eff_maxlag` (≤127 / ≤32767 / else) |
+| `syn_energy` | Float64 | `[N_phases × N_trials]` | Center-lag `mᵀGᵀGm`; written when PSR/energy/rms active |
+| `amp_scale` | Float64 | `[N_phases × N_trials]` | Half peak-to-peak synthetic amplitude; written when waveform scale active |
+| `sign_scale` | Int8 | `[N_phases × N_trials]` | Sign of the earlier min/max extremum; written when waveform scale active |
+
+______________________________________________________________________
+
+## `assess_{N}.h5` — Misfit Assessment & Top-K Results (`<RUN_DIR>/status/assess_{N}.h5`)
+
+Written atomically by `scripts/assess.jl`.
+
+### `/meta`
+
+| Dataset | Type | Shape | Description |
+|---|---|---|---|
+| `iteration` | Int32 | scalar | Iteration number |
+| `N_trials` | Int64 | scalar | Total trial count |
+| `save_level` | String | scalar | `"compact"` (default) or `"full"` |
+| `top_k` | Int32 | scalar | Persisted Top-K count (`min(requested, N_trials)`) |
+| `modules` | String | `[N_modules]` | Evaluated module names (sorted) |
+
+### `/misfit_index/{ModuleName}`
+
+| Dataset | Type | Shape | Description |
+|---|---|---|---|
+| `channel_id` | String | `[N_entries]` | Channel identifier per row |
+| `station_idx` | Int32 | `[N_entries]` | 1-based station index per row |
+| `level` | String | scalar | `"phase"` or `"channel"` |
 
 ### `/aggregate`
 
-Aggregation uses sums only. Channel-indexed objective values are aligned by physical
-channel and summed once; channel totals are summed within each station; native
-station-indexed objective values are then added; station totals are summed into the
-final trial misfit. Signed Lag remains raw under `/misfits` but contributes its
-absolute value to aggregation.
+Always persisted:
+
+- `channel/channel_id` (`String[N_channels]`)
+- `channel/station_idx` (`Int32[N_channels]`)
+- `total` (`Float64[N_trials]`): hierarchical sum per trial
+
+Additionally persisted in `--save-level full`:
+
+- `channel/{phase_sum,direct_sum,total}` (`Float64[N_channels × N_trials]`)
+- `station/{channel_sum,direct_sum,total}` (`Float64[N_stations × N_trials]`)
+
+### `/top_k`
+
+Sorted deterministically by `(total, trial_idx)` ascending (always persisted).
 
 | Dataset | Type | Shape | Description |
-|-----------------------|---------|---------------------------|---------------------------------------------|
-| `channel/channel_id` | String | `[N_channels]` | Union of physical channel IDs |
-| `channel/station_idx` | Int32 | `[N_channels]` | Channel row → `/station` row |
-| `channel/phase_sum` | Float64 | `[N_channels x N_trials]` | Sum of phase-indexed objectives per channel |
-| `channel/direct_sum` | Float64 | `[N_channels x N_trials]` | Sum of channel-indexed objectives |
-| `channel/total` | Float64 | `[N_channels x N_trials]` | Phase sum + direct channel sum |
-| `station/channel_sum` | Float64 | `[N_stations x N_trials]` | Sum of channel totals by station |
-| `station/direct_sum` | Float64 | `[N_stations x N_trials]` | Sum of native station objectives |
-| `station/total` | Float64 | `[N_stations x N_trials]` | Channel sum + direct station sum |
-| `total` | Float64 | `[N_trials]` | Sum of all station totals |
+|---|---|---|---|
+| `trial_idx` | Int64 | `[K]` | 1-based virtual trial indices |
+| `total` | Float64 | `[K]` | Aggregate misfit values |
+| `station_total` | Float64 | `[N_stations × K]` | Station-level totals for Top-K trials |
+| `misfits/{ModuleName}` | Float64 | `[N_entries × K]` | Per-module misfit slices for Top-K trials |
+| `intermediates/{key}/cc_max` | Float32 | `[N_phases × K]` | Signed max CC slices for Top-K trials |
+| `intermediates/{key}/best_lag` | Int32 | `[N_phases × K]` | Best-lag slices for Top-K trials |
+
+### `/misfits` (only `--save-level full`)
+
+Streamed per-chunk datasets `/misfits/{ModuleName}` (`Float64[N_entries × N_trials]`).
 
 ______________________________________________________________________
 
@@ -405,5 +425,5 @@ Phase-level misfit breakdown for the best trial.
 | Dataset | Type | Shape | Description |
 |----------------------|--------|--------|------------------------|
 | `total_iterations` | Int32 | scalar | Total iterations |
-| `total_trials` | Int32 | scalar | Total trials evaluated |
+| `total_trials` | Int64 | scalar | Total trials evaluated |
 | `convergence_reason` | String | scalar | Why pipeline stopped |

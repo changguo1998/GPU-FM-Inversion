@@ -46,6 +46,7 @@ include("test_util.jl")
             @test isfile(joinpath(dir, "report.md"))
             @test isfile(plan0)
             @test isfile(assess0)
+            @test !isfile(joinpath(dir, "status", "intermediates_0.h5"))
             @test isfile(joinpath(dir, ".decision.txt"))
             @test isempty(read(joinpath(dir, ".decision.txt"), String))
         end
@@ -108,6 +109,31 @@ include("test_util.jl")
                 smry = f["/summary"]
                 @test read(smry["total_trials"]) == 2_429_568
                 @test read(smry["total_iterations"]) == 1
+            end
+        end
+
+        @testset "cached mode matches stream mode" begin
+            mktempdir() do run2
+                drv_cached = run_cmd(
+                    `bash $(joinpath(PROJECT_ROOT, "driver.sh")) --data-dir $dir --run-dir $run2 --skip-input --mode cached`,
+                )
+                @test drv_cached.ok
+                @test isfile(joinpath(run2, "status", "intermediates_0.h5"))
+                @test isfile(joinpath(run2, "output.h5"))
+                h5open(out_path, "r") do fs
+                    h5open(joinpath(run2, "output.h5"), "r") do fc
+                        for field in (
+                            "misfit",
+                            "moment_tensor",
+                            "location_idx",
+                            "duration_idx",
+                            "origin_time_shift",
+                            "magnitude",
+                        )
+                            @test read(fc["/solution/$field"]) == read(fs["/solution/$field"])
+                        end
+                    end
+                end
             end
         end
     end

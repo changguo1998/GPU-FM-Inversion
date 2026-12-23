@@ -30,27 +30,30 @@ config_sample.jl   Template pipeline configuration
 `maxCC`/`lagCC`/`energy`/`rms`/`ampScale`/`signScale`。
 
 - 当前所有开发决策以 `examples/synthetic` 为准：改动必须保持 XCorr 全流程在该事例上端到端可跑，best 结果可复现。
-  - **当前验收基线（2026-12-21）**：候选 `locations = [(0,0,5), (0,0,10), (0,0,15), (0.05,0.05,10)]`、`Config.mt_grid()`（5° SDR，`iso = [0.0, 0.2]`，`clvd = [0.0, 0.2]`）、σ = `[0.1, 0.2, 0.3] s`，2,429,568 trials；分层求和 best = **(lat=0.0, lon=0.0, depth=10.0 km, loc_idx=2), iso=0.0, clvd=0.0, σ=0.2 s, origin_time_shift=0.0 s, misfit ≈ 2.06253e-3**（`0.0020625275112775465`，`synthetic_data.jl` 与 `config.jl` 统一 `cos(avg_lat)` 后由 `2.06561e-3` 略降）。moment tensor 与真值 `(30,60,90,0,0)` 完全相同；P/S 全部 best lag = 0。
+  - **当前验收基线（2026-12-23）**：候选 `locations = [(0,0,5), (0,0,10), (0,0,15), (0.05,0.05,10)]`、`Config.mt_grid()`（5° SDR，`iso = [0.0, 0.2]`，`clvd = [0.0, 0.2]`）、σ = `[0.1, 0.2, 0.3] s`，2,429,568 trials；分层求和 best = **(lat=0.0, lon=0.0, depth=10.0 km, loc_idx=2), iso=0.0, clvd=0.0, σ=0.2 s, origin_time_shift=0.0 s, misfit ≈ 3.62316e-3**（`0.0036231623414367305`；由 `forward`/`output.jl` 在线填充边界 Gaussian STF 卷积与 `Float32` `cc_max` 更新自 `2.06253e-3`，有限 20 s 波形上 `detrend!`/`taper!`/`filtfilt` 与 STF 卷积不可交换，已核验在线卷积与全波形后卷积机器精度一致，最大 `PolarityP ≈ 1.13e-3 < 2.0e-3`）。moment tensor 与真值 `(30,60,90,0,0)` 完全相同；P/S 全部 best lag = 0。
   - **历史警告**：2026-08-10 前所有 e2e 的 best #29522 (65,90,85, 0.15518) 均由 XCorr kernel 的 **MT 布局 bug**（kernel 列主读 `mt[trial + c*N]`、main 行主写 `mt[trial*6+c]`）产生，已作废。该 bug 与 trial 规模耦合（n_sub=1 时行列主等价掩盖），在 strike 72 网格（n_sub=50616）暴露为"misfit 错乱"；修复后 71/72 网格结果完全一致。
 - 基线 config 注册 XcorrP/S、LagP/S、Psr、PolarityP。XCorr/Lag 是基础计算目标；其余表达式编译为 `Expression`，从共享中间量通用求值。`forward` 按 `/config/{Module}/intermediate_key` 独立计算各震相/频带组；`assess` 支持跨震相/跨频带组合与 `--modules` 选择性重算，并将目标值按 channel → station → trial 逐级求和（signed Lag 仅在汇总时取绝对值）。
 
 ## 当前阶段
 
-已完成：`input.jl` 数据接入与 Layer 0 预处理、目标函数 DSL、XCorr/lag/PSR/归一化极性、trials 全参数索引化、预算约束初始采样规划及 preprocess 接入、Gaussian STF duration 搜索、`assess.jl` 单轮收敛与分层求和、`output.jl`、`report.jl`、`driver.sh` 全管道、OpenMP/CUDA forward（显存复用、分批、preflight、HDF5 事务提交）。待开发：多迭代区域裁剪。
+已完成：`input.jl` 数据接入与去重无 STF 裁窗预处理、目标函数 DSL、虚拟 `/plan`（8 轴紧凑索引）、预算约束初始采样规划、OpenMP/CUDA `forward`（在线 Gaussian STF `±3σ` 卷积、紧凑 `Float32 cc_max` 与自适应 `Int8/Int16/Int32 best_lag`、显存复用、分批、preflight、`FMSTRM01` 二进制管道输出）、流式分块 `assess.jl`（默认 `compact` Top-K 分级持久化 / 可选 `--save-level full`、`--stream-stdin`）、`output.jl`、`report.jl`、`driver.sh`（默认 `--mode stream`、可选 `--mode cached`、`--skip-input` / `--run-dir` 多轮运行目录隔离）。待开发：多迭代区域裁剪。
 
 ```
-scripts/input.jl  (一次) → database.h5 + status_0.h5
+scripts/input.jl  (一次) → database.h5 + status/strategy_0.h5
 ```
 
-后续阶段（preprocess → forward → assess → output → report）均已实现；接口契约由 `database.h5` 和 `status_N.h5` schema 定义（见 `doc/schema.md`）。
+后续阶段（preprocess → forward [| stream] assess → output → report）均已实现，全部 HDF5 文件均采用 PID 临时文件 + 原子 rename 的不可变写入；接口契约见 `doc/schema.md`。
 
 ## HDF5 files
 
 | File | Lifetime | Contents |
-|-----------------|---------------|----------------------------------------------------------------------------------------------------------|
-| `database.h5` | Static | Greens at all depths, all freq-band variants, per-module preprocessed data, **paraspace**, config, index |
-| `status_{N}.h5` | Per-iteration | Strategy, trials, intermediates, misfits for iteration N |
-| `output.h5` | Final | Best-fit parameters, uncertainties, per-phase/station breakdown |
+|---|---|---|
+| `<DATA_DIR>/database.h5` | Static | Greens at all locations, deduplicated `/{intermediate_key}/` preprocessed obs & padded GF (no STF axis), `/paraspace`, `/config`, `/event`, `/station` |
+| `<DATA_DIR>/status/strategy_0.h5` | Static | Initial 8-axis search strategy (`/strategy`) |
+| `<RUN_DIR>/status/plan_{N}.h5` | Immutable per run | Compact virtual `/plan` (8 `Int32` axis vectors + `Int64 N_trials` + `Int32 iteration`) |
+| `<RUN_DIR>/status/intermediates_{N}.h5` | Optional (`--mode cached`) | Compact intermediates (`cc_max::Float32`, adaptive `best_lag::Int8/16/32`, optional `syn_energy`, `amp_scale`, `sign_scale`) |
+| `<RUN_DIR>/status/assess_{N}.h5` | Immutable per run | 1D `/aggregate/total`, `/top_k/*` (incl. `cc_max`/`best_lag`/misfits/`station_total`), optional streaming full matrices (`--save-level full`) |
+| `<RUN_DIR>/output.h5` | Final | Best-fit parameters, uncertainties, per-phase/station breakdown |
 
 ### `/paraspace`
 

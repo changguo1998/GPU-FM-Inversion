@@ -38,7 +38,7 @@ Optionally resample, filter, trim, and preprocess observed waveforms and Green's
 
 | Module | Operation | Output | Status |
 |----------|---------------------------------------------------------|----------------------------------------------------|---------------------------|
-| XCorr | Layer 0 bandpass + fixed obs window; per-lag reductions | `obs`, `obs_norm2`, `synamp_lag`, `dot_obs_gf_lag` | active |
+| XCorr | Bandpass + fixed obs window + padded GF (`±stf_pad`, no STF axis) | `obs`, `obs_norm2`, `gf`, `stf_pad` | active |
 | Polarity | Reuse XCorr P/S windows | `amp_scale`, `sign_scale` in forward (P and S) | active composed objective |
 | PSR | Reuse XCorr P/S windows and energies | `obs_norm2`, `syn_energy` | active composed objective |
 | AbsShift | Spatial component decomposition | `obs[3×N]`, `gf[3×N×6]` | **deferred** |

@@ -14,9 +14,9 @@ DATA_DIR=<dir> julia scripts/report.jl
 julia scripts/report.jl <dir>
 ```
 
-The input is `<dir>/result.toml`; the output is `<dir>/report.md`. When both a
-positional `<dir>` argument and `DATA_DIR` are provided, the positional
-argument takes precedence; blank `DATA_DIR` values are rejected. `report.jl`
+The input is `<dir>/result.toml`; the output is `<dir>/report.md`. Precedence is
+positional `<dir>` > `ENV["RUN_DIR"]` > `ENV["DATA_DIR"]`; blank values are
+rejected. `report.jl`
 uses only Julia standard libraries (`Printf`, `TOML`) so it can run standalone
 without `--project`. The normal `driver.sh` workflow runs this stage
 automatically after `output.jl`.

@@ -92,15 +92,13 @@ objectives are evaluated by Julia `assess.jl` from the shared XCorr intermediate
 
 ## Launch Strategy (per combo in main.cpp)
 
-Single-pass grouping detects contiguous `(freq_idx, location_idx, duration_idx)`
-ranges in `/trials`. When every combo shares the same MT index sequence, one
-`[n_mt × 6]` buffer is converted once and reused across combos (CUDA skips
-repeated MT H2D for single-batch combos); otherwise MT is built lazily per
-combo. Row-major `[N_phases × n_sub]` outputs match HDF5 C-order directly:
-contiguous runs stream straight into `/intermediates.__tmp__` via
-`Hdf5Dataset2D` hyperslab writes, while shuffled inputs scatter into full host
-arrays. CUDA uses `cudaMemcpy2D` to write multi-batch slices with exact trial
-pitch:
+`main.cpp` converts one shared `[n_mt × 6]` MT table from compact `/plan` axes
+and loops `(location_idx, freq_idx, duration_idx)` combos deterministically.
+`DataCache::load_combo` applies online `±3σ` Gaussian STF convolution on padded
+GF before computing per-lag `cc` and `synamp`. Row-major `[N_phases × n_mt]`
+outputs (`cc_max::Float32`, adaptive `best_lag::Int8/16/32`, optional
+`syn_energy`/`amp_scale`/`sign_scale`) match HDF5 C-order and `FMSTRM01` stream
+frames directly with zero transpose:
 
 ```cpp
 fm::launch_xcorr_openmp(...);

@@ -2,21 +2,23 @@
 
 ## Role
 
-Runs once after the assess loop converges. Reads `/trials`, `/aggregate/total`,
-and best-trial hyperslab slices from `status_N.h5` plus `database.h5` metadata,
-selects the best trial from `/aggregate/total`, resolves it to physical values
-via `/paraspace`, and writes the final `solution` / `uncertainty` / `per_phase` /
-`per_station_summary` / `summary` groups to `output.h5` and a compact
-machine-readable `result.toml` report.
+Runs once after the assess loop converges. Reads virtual `/plan` from `plan_N.h5`,
+`/aggregate/total` and `/top_k/*` slices from `assess_N.h5`, plus `database.h5`
+metadata, selects the best trial, decodes it and its 5% neighborhood via
+`Search.decode_trial`, applies online Gaussian STF convolution on padded GF for
+`M0`/`Mw`, and atomically writes `output.h5` and `result.toml`.
 
 ## Usage
 
 ```bash
-DATA_DIR=<dir> julia scripts/output.jl [--magnitude-method <method>] [--gf-moment <N·m>]
+DATA_DIR=<dir> [RUN_DIR=<run>] julia scripts/output.jl \
+    [--plan <plan_N.h5>] [--assess <assess_N.h5>] \
+    [--magnitude-method <method>] [--gf-moment <N·m>]
 ```
 
-Files located via `ENV["DATA_DIR"]` (exported by driver.sh): `database.h5`,
-`status/status_N.h5` (latest), writes `output.h5` and `result.toml`.
+Files located via `ENV["DATA_DIR"]` (`database.h5`) and `ENV["RUN_DIR"]`
+(defaults to `DATA_DIR`; latest `status/plan_N.h5` and `status/assess_N.h5`,
+writes `output.h5` and `result.toml`).
 
 Magnitude settings precedence: CLI (`--magnitude-method` / `--gf-moment`) >
 environment (`FM_MAGNITUDE_METHOD` / `FM_GF_MOMENT`) > `database.h5:/config` >
@@ -24,13 +26,11 @@ defaults (`"rms_median"`, `1.0` N·m).
 
 ## Best-trial selection
 
-1. Read `/aggregate/total`, produced by assess through channel → station → trial sums.
-1. `best_idx = argmin(total)` (errors if `best_idx` has non-finite aggregate misfit).
-   Physical values are resolved exclusively through `/paraspace` and the trial
-   index vectors.
-1. Read only the best-trial slices via HDF5 hyperslabs on reused read handles:
-   `/misfits/*[:, best_idx]`, `/aggregate/station/total[:, best_idx]`, and
-   `/intermediates/{key}/{cc_max,best_lag}[best_idx, :]`.
+1. Read `/aggregate/total` and `/top_k/*` from `assess_N.h5`.
+1. Take the best trial from `/top_k/trial_idx[1]` (matching `argmin(total)`; errors if non-finite).
+   Decode physical values via `Search.decode_trial(plan, idx)` and `/paraspace`.
+1. Read best-trial slices directly from `/top_k/misfits/*`, `/top_k/station_total`,
+   and `/top_k/intermediates/{key}/{cc_max,best_lag}`.
 
 ## Outputs (`output.h5`)
 
@@ -61,25 +61,8 @@ Waveforms, Green's functions, and other large intermediate arrays are omitted.
 
 ## Notes
 
-- HDF5.jl reads the C++ C-order `cc_max` as `[N_trials × N_phases]`; the
-  per-phase cross-correlation column is fetched via hyperslab `[best_idx, :]`
-  without loading the full intermediate or misfit matrices.
-- XCorr base modules (and their canonical intermediate keys) are discovered
-  dynamically from `/misfits` (plus bases referenced by active composed modules)
-  using `/config/{m}/intermediate_key` (legacy fallback `{operator}{phase}[_{channel}]`).
-  When multiple active bands share the same phase, `/per_phase/phase_id` adds
-  `@{intermediate_key}` to disambiguate rows.
-- Neighborhood uncertainty uses `thr = best + 0.05 * abs(best)` over finite
-  trials, returns `0.0` for single-trial neighborhoods, and computes circular
-  `strike_std` across the `0°/360°` wrap relative to `best.strike`.
-- Native station-level objectives (without `/misfit_index/{m}/channel_id`) map
-  onto `/per_phase` rows by `/station/id`. `mean_cross_correlation` skips
-  non-finite phase correlations (`NaN` if a station has phases but none finite).
-- Post-inversion magnitude estimation keeps `moment_tensor` unit-norm
-  (`MT.scalar_moment == 1.0`) and computes lag-aligned phase energies and inner
-  products from `obs` and unit-MT `gf` at the best trial (matching
-  `forward/src/data_cache.cpp` lag sign `obs[t + lag] ↔ syn[t]`). Supported
-  estimators in `MT.estimate_magnitude`: `rms_median`, `rms_mean`, `lsq_median`,
-  `lsq_global`.
-- Logs total runtime as `output: timing ms: total=...`.
-- Baseline (2026-12-21): 2,429,568 trials, best = `(lat=0.0, lon=0.0, depth=10.0 km, loc_idx=2), iso=0.0, clvd=0.0, σ=0.2 s, origin_time_shift=0.0 s`, misfit ≈ `2.06253e-3`；moment tensor 与真值 `(30, 60, 90, 0, 0)` 相同。
+- `assess_N.h5:/top_k/intermediates/{key}/*` stores best-trial `cc_max` (`Float32`)
+  and `best_lag` (`Int32`) slices in `(N_phases, K)` order; `output.jl` reads only
+  column 1 without requiring `intermediates_N.h5`.
+- `summary/total_trials` is stored as `Int64`.
+- Baseline (2026-12-23): 2,429,568 trials, best = `(lat=0.0, lon=0.0, depth=10.0 km, loc_idx=2), iso=0.0, clvd=0.0, σ=0.2 s, origin_time_shift=0.0 s`, misfit ≈ `3.62316e-3`；moment tensor 与真值 `(30, 60, 90, 0, 0)` 相同。

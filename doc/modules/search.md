@@ -21,22 +21,19 @@ iteration number:
 
 ## Output
 
-`generate_trials(strategy)` returns `IO.TrialSet` with 1-based parameter-space
-indices. Trial order is
-`location × freq × duration × strike × dip × rake × iso × clvd` (`location`
+`plan_from_strategy(strategy)` returns a compact virtual `IO.TrialPlan` with
+1-based parameter-space axis vectors and `N_trials::Int64`. Mixed-radix ordering
+is `location × freq × duration × strike × dip × rake × iso × clvd` (`location`
 outermost, `clvd` innermost), keeping each `(location, freq, duration)`
-forward-cache combo contiguous.
+forward-cache combo contiguous without materializing a trial table.
 
-Empty index vectors on any axis default to index `1`.
+Empty index vectors on any axis default to index `1`. `decode_trial(plan, idx)`
+and `decode_freq_idx(plan, idx)` decode any 1-based trial index in O(1).
 
 ## Budget-constrained planning
 
-`budgeted_plan(strategy, budget)` returns a `SearchPlan` without changing the
+`budgeted_plan(strategy, budget)` returns a `TrialPlan` without changing the
 fixed parameter space. It starts from boundary samples on ordered axes and two
 opposite samples on periodic strike, then greedily bisects the axis with the
 largest normalized resolution improvement. A refinement is accepted only when
 the resulting Cartesian product remains within `budget`.
-
-`generate_trials(plan)` materializes the selected global indices. The preprocess
-stage now uses this path; without `FM_TRIAL_BUDGET` it passes the full Cartesian
-product count and therefore retains full-search behavior.

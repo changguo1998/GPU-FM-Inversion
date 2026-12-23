@@ -52,23 +52,25 @@ Dict(
     "station_idx"     => Int32[N_entries],
     "obs" => Dict(
         freq_idx => Dict(
-            "obs"       => Float64[N_entries, nt_win],   # filtered + trimmed obs window
-            "obs_norm2" => Float64[N_entries],           # ‖obs‖² per entry
+            "obs"       => Float64[N_entries, nt_win],       # filtered + trimmed obs window
+            "obs_norm2" => Float64[N_entries],               # ‖obs‖² per entry
         ),
     ),
-    "synamp_lag"      => Dict(location_idx => Dict(freq_idx => Float64[N_entries, 6, 6, L])),
-    "dot_obs_gf_lag"  => Dict(freq_idx => Float64[N_entries, 6, L]),
-    "gf" => Dict(                                           # (debug) trimmed GF at lag=0
-        location_idx => Dict(freq_idx => Dict("gf" => Float64[N_entries, 6, nt_win])),
+    "gf" => Dict(
+        location_idx => Dict(
+            freq_idx => Dict(
+                "gf"      => Float64[N_entries, 6, nt_win + 2*stf_pad],  # padded GF, no duration axis
+                "stf_pad" => Int32(stf_pad),
+            ),
+        ),
     ),
 )
 ```
 
-`nt_win` = `pre_n + post_n + 1` — the fixed obs window length (`pre_periods`/`post_periods`
-wavelengths scaled by `1/band_high`). `L = 2 * max_lag_n + 1` is the per-lag count;
-`synamp_lag[l] = gf[win-l]ᵀ·gf[win-l]` (6×6) and `dot_obs_gf_lag[l] = obsᵀ·gf[win-l]`
-(6-vector) are per-lag reductions consumed by the forward kernel at runtime. The
-`gf` trimmed-window key is debug-only (leftover from development, to be removed).
+`nt_win` = `pre_n + post_n + 1` is the fixed obs window length. `stf_pad = round(Int, 3 * max_sigma / dt)`
+keeps symmetric zero-padded boundary samples so `forward` and `output.jl` apply Gaussian STF
+convolution on the fly without precomputing a `duration_idx` axis in `database.h5`.
+Legacy `synamp`, `synamp_lag`, and `dot_obs_gf_lag` reductions are removed.
 
 ### Polarity
 
@@ -120,9 +122,7 @@ Dict(
     "channel_id"  => String[],
     "station_idx" => Int32[],
     "obs" => Dict(freq_idx => Dict("obs" => zeros(0, 0), "obs_norm2" => Float64[])),
-    "synamp_lag"      => Dict(loc => Dict(freq_idx => zeros(Float64, 0, 6, 6, 0)) for loc in location_indices),
-    "dot_obs_gf_lag"  => Dict(freq_idx => zeros(Float64, 0, 6, 0)),
-    "gf"  => Dict(loc => Dict(freq_idx => Dict("gf" => zeros(Float64, 0, 6, 0))) for loc in location_indices),
+    "gf"  => Dict(loc => Dict(freq_idx => Dict("gf" => zeros(Float64, 0, 6, 0), "stf_pad" => Int32(0))) for loc in location_indices),
 )
 ```
 
