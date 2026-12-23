@@ -48,59 +48,14 @@ const _Signal =
 const _IO = Base.require(Base.PkgId(Base.UUID("4a4c5d4c-b010-4bf7-8ff7-4f9ab209ee1d"), "IO"))
 
 """
-    preprocess(gf_full, obs_win, dt, arrival_sample, pre_periods, post_periods,
-               band_high, max_lag_periods) -> (obs_norm2, synamp_lag, dog_lag)
-
-Per-lag reductions; obs_win fixed trimmed window, gf_full full GF [N_full, 6].
-- synamp_lag[l] = gf_full[win-l]'gf_full[win-l]   (6x6)
-- dog_lag[l] = obs_win'gf_full[win-l]              (6-vector)
-- obs_norm2 = obs_win'obs_win
-"""
-function preprocess(
-    gf_full::Matrix{Float64},
-    obs_win::Vector{Float64},
-    dt::Float64,
-    arrival_sample::Int,
-    pre_periods::Float64,
-    post_periods::Float64,
-    band_high::Float64,
-    max_lag_periods::Float64,
-)
-    pre_sec = pre_periods / band_high
-    post_sec = post_periods / band_high
-    pre_n = max(1, round(Int, pre_sec / dt))
-    post_n = max(1, round(Int, post_sec / dt))
-    nt_win = pre_n + post_n + 1
-    max_lag_sec = max_lag_periods / band_high
-    max_lag_n = min(round(Int, max_lag_sec / dt), (nt_win - 1) ÷ 2)
-    L = 2 * max_lag_n + 1
-
-    obs_norm2 = sum(abs2, obs_win)
-    synamp_lag = zeros(Float64, 6, 6, L)
-    dog_lag = zeros(Float64, 6, L)
-
-    # window in full-gf coordinates: [arrival-pre_n, arrival+post_n]
-    w_start = arrival_sample - pre_n
-    for (li, lag) in enumerate((-max_lag_n):max_lag_n)
-        s = w_start - lag                     # syn full window start
-        e = s + nt_win - 1
-        if s < 1 || e > size(gf_full, 1)
-            continue                          # lag out of range, leave zeros
-        end
-        gf_sub = gf_full[s:e, :]
-        synamp_lag[:, :, li] = gf_sub' * gf_sub
-        dog_lag[:, li] = gf_sub' * obs_win
-    end
-    return obs_norm2, synamp_lag, dog_lag
-end
-
-"""
     process(phases_pt, ptype, stations, picks, station_to_idx,
-            prepro_obs, prepro_gf, location_indices, band_high, freq_idx, pf)
+            prepro_obs, prepro_gf, location_indices, band_high, freq_idx, pf;
+            max_sigma = 0.0)
 
 Batch XCorr preprocessing for one phase type / frequency band from Layer 0
-waveforms. Returns a Dict mirroring the HDF5 schema: "channel_id",
-"station_idx", "obs", "synamp_lag", "dot_obs_gf_lag".
+waveforms. Retains `±round(Int, 3*max_sigma/dt)` padding on each side of the
+trimmed GF window (zero-padded outside waveform bounds) so forward/output can
+apply Gaussian STF convolution on the fly without duration duplication.
 """
 function process(
     phases_pt::Vector{Tuple{String, Int}},
@@ -113,29 +68,24 @@ function process(
     location_indices::Vector{Int},
     band_high::Float64,
     freq_idx::Int,
-    pf::Dict{String, Symbol},
+    pf::Dict{String, Symbol};
+    max_sigma::Float64 = 0.0,
 )
     trim_win = trim()
     pre_periods = abs(trim_win[1])
     post_periods = abs(trim_win[2])
-    max_lag_p = max_lag_periods()
+    max_sigma >= 0.0 || error("Xcorr.process: max_sigma must be non-negative, got $max_sigma")
 
-    # Pass 1: collect valid entries, determine L
     obs_win_list = Vector{Vector{Float64}}()
     obs_n2_list = Float64[]
-    dog_lag_list = Vector{Matrix{Float64}}()
-    synamp_lag_lists = Dict{Int, Vector{Array{Float64, 3}}}(
-        loc_idx => Vector{Array{Float64, 3}}() for loc_idx in location_indices
-    )
-
-    # Debug: trimmed GF at lag=0
-    gf_trim_lists = Dict{Int, Vector{Matrix{Float64}}}(
+    gf_pad_lists = Dict{Int, Vector{Matrix{Float64}}}(
         loc_idx => Vector{Matrix{Float64}}() for loc_idx in location_indices
     )
     ch_vec = String[]
     sta_vec = Int32[]
+    common_pad = -1
 
-    for (pid, si) in phases_pt
+    for (_, si) in phases_pt
         s = stations[si]
         dt = s.dt
         pick = picks[station_to_idx[s.id]]
@@ -152,18 +102,18 @@ function process(
             clamp(round(Int, (pick_time - begin_unix) / dt) + 1, 1, n_samples)
         end
 
-        # obs fixed window
+        # Fixed observed window
         pre_n = max(1, round(Int, pre_periods / band_high / dt))
         post_n = max(1, round(Int, post_periods / band_high / dt))
         nt_win = pre_n + post_n + 1
         start_idx = max(1, arrival_sample - pre_n)
         end_idx = min(n_samples, arrival_sample + post_n)
         if end_idx - start_idx + 1 < nt_win
-            continue                      # window clamped, skip entry
+            continue
         end
         obs_win = obs_full[start_idx:end_idx]
 
-        # gf full per location
+        # Ensure all locations have GF for this channel
         gf_per_loc = Dict{Int, Matrix{Float64}}()
         all_gf_ok = true
         for loc_idx in location_indices
@@ -176,100 +126,74 @@ function process(
         end
         !all_gf_ok && continue
 
-        # per-lag reductions at first location (determines L)
-        first_loc = location_indices[1]
-        obs_n2, synamp_lag0, dog_lag0 = preprocess(
-            gf_per_loc[first_loc],
-            obs_win,
-            dt,
-            arrival_sample,
-            pre_periods,
-            post_periods,
-            band_high,
-            max_lag_p,
-        )
+        pad_n = max_sigma > 0.0 ? round(Int, 3.0 * max_sigma / dt) : 0
+        if common_pad < 0
+            common_pad = pad_n
+        elseif common_pad != pad_n
+            error("Xcorr.process: inconsistent stf_pad ($pad_n vs $common_pad) for $ch_id")
+        end
+
+        nt_pad = nt_win + 2 * pad_n
+        src_start = start_idx - pad_n
         push!(obs_win_list, obs_win)
-        push!(obs_n2_list, obs_n2)
-        push!(dog_lag_list, dog_lag0)
-        push!(synamp_lag_lists[first_loc], synamp_lag0)
+        push!(obs_n2_list, sum(abs2, obs_win))
         push!(ch_vec, ch_id)
         push!(sta_vec, Int32(si))
-        gf0 = gf_per_loc[first_loc][start_idx:end_idx, :]
-        push!(gf_trim_lists[first_loc], gf0)
 
-        for loc_idx in location_indices[2:end]
-            _, synamp_lag_l, _ = preprocess(
-                gf_per_loc[loc_idx],
-                obs_win,
-                dt,
-                arrival_sample,
-                pre_periods,
-                post_periods,
-                band_high,
-                max_lag_p,
-            )
-            push!(synamp_lag_lists[loc_idx], synamp_lag_l)
-            gf_l = gf_per_loc[loc_idx][start_idx:end_idx, :]
-            push!(gf_trim_lists[loc_idx], gf_l)
+        for loc_idx in location_indices
+            gf_full = gf_per_loc[loc_idx]
+            n_gf = size(gf_full, 1)
+            gf_pad = zeros(Float64, nt_pad, 6)
+            src_lo = max(1, src_start)
+            src_hi = min(n_gf, src_start + nt_pad - 1)
+            if src_lo <= src_hi
+                dst_lo = src_lo - src_start + 1
+                dst_hi = src_hi - src_start + 1
+                gf_pad[dst_lo:dst_hi, :] .= @view gf_full[src_lo:src_hi, :]
+            end
+            push!(gf_pad_lists[loc_idx], gf_pad)
         end
     end
 
     n_entries = length(ch_vec)
+    pad_out = Int32(max(common_pad, 0))
     if n_entries == 0
         return Dict(
             "channel_id" => String[],
             "station_idx" => Int32[],
+            "stf_pad" => pad_out,
             "obs" =>
                 Dict(freq_idx => Dict("obs" => zeros(Float64, 0, 0), "obs_norm2" => Float64[])),
-            "synamp_lag" => Dict(
-                loc_idx => Dict(freq_idx => zeros(Float64, 0, 6, 6, 0)) for
-                loc_idx in location_indices
-            ),
-            "dot_obs_gf_lag" => Dict(freq_idx => zeros(Float64, 0, 6, 0)),
             "gf" => Dict(
-                loc_idx => Dict(freq_idx => Dict("gf" => zeros(Float64, 0, 6, 0))) for
+                loc_idx => Dict(freq_idx => zeros(Float64, 0, 6, 0)) for
                 loc_idx in location_indices
             ),
         )
     end
 
-    L = size(synamp_lag_lists[location_indices[1]][1], 3)
     nt_win = length(obs_win_list[1])
+    nt_pad = nt_win + 2 * Int(pad_out)
 
-    # Pass 2: pre-allocate and fill
     obs_mat = zeros(Float64, n_entries, nt_win)
     obs_n2_vec = zeros(Float64, n_entries)
-    dog_lag_arr = zeros(Float64, n_entries, 6, L)
-    synamp_lag_arr = Dict{Int, Array{Float64, 4}}()
-    for loc_idx in location_indices
-        synamp_lag_arr[loc_idx] = zeros(Float64, n_entries, 6, 6, L)
-    end
-    gf_trim_arr = Dict{Int, Array{Float64, 3}}()
-    for loc_idx in location_indices
-        gf_trim_arr[loc_idx] = zeros(Float64, n_entries, 6, nt_win)
-    end
+    gf_pad_arr = Dict{Int, Array{Float64, 3}}(
+        loc_idx => zeros(Float64, n_entries, 6, nt_pad) for loc_idx in location_indices
+    )
 
     for i in 1:n_entries
         obs_mat[i, :] = obs_win_list[i]
         obs_n2_vec[i] = obs_n2_list[i]
-        dog_lag_arr[i, :, :] = dog_lag_list[i]
         for loc_idx in location_indices
-            synamp_lag_arr[loc_idx][i, :, :, :] = synamp_lag_lists[loc_idx][i]
-            gf_trim_arr[loc_idx][i, :, :] = gf_trim_lists[loc_idx][i]'
+            gf_pad_arr[loc_idx][i, :, :] = gf_pad_lists[loc_idx][i]'
         end
     end
 
     return Dict(
         "channel_id" => ch_vec,
         "station_idx" => sta_vec,
+        "stf_pad" => pad_out,
         "obs" => Dict(freq_idx => Dict("obs" => obs_mat, "obs_norm2" => obs_n2_vec)),
-        "synamp_lag" => Dict(
-            loc_idx => Dict(freq_idx => synamp_lag_arr[loc_idx]) for loc_idx in location_indices
-        ),
-        "dot_obs_gf_lag" => Dict(freq_idx => dog_lag_arr),
-        "gf" => Dict(
-            loc_idx => Dict(freq_idx => Dict("gf" => gf_trim_arr[loc_idx])) for
-            loc_idx in location_indices
-        ),
+        "gf" =>
+            Dict(loc_idx => Dict(freq_idx => gf_pad_arr[loc_idx]) for loc_idx in location_indices),
     )
 end

@@ -24,11 +24,12 @@ include("test_util.jl")
         @testset "stage run" begin
             @test r.ok
             @test isfile(joinpath(dir, "database.h5"))
-            @test isfile(joinpath(dir, "status_0.h5"))
+            @test isfile(joinpath(dir, "status", "strategy_0.h5"))
+            @test !isfile(joinpath(dir, "status_0.h5"))
         end
 
         db = joinpath(dir, "database.h5")
-        status0 = joinpath(dir, "status_0.h5")
+        strategy0 = joinpath(dir, "status", "strategy_0.h5")
 
         @testset "database.h5 schema" begin
             h5open(db, "r") do f
@@ -165,6 +166,7 @@ include("test_util.jl")
                         @test read(x["is_composed"]) == 0
                         @test String(read(x["phase"])) == phase
                         @test String(read(x["channel"])) == ""
+                        @test String(read(x["intermediate_key"])) == "Xcorr" * phase
                     end
                     @test String(read(cf["Psr/operator"])) == "Expression"
                     @test String(read(cf["Psr/output"])) == "value"
@@ -176,15 +178,21 @@ include("test_util.jl")
                     @test read(cf["PolarityP/is_composed"]) == 1
                 end
 
+                # Deduplicated groups: LagP/LagS share /XcorrP and /XcorrS (no duplicate groups).
+                @test !haskey(f, "/LagP")
+                @test !haskey(f, "/LagS")
+
                 for name in ("XcorrP", "XcorrS")
                     @testset "/$name" begin
                         x = f["/$name"]
                         ch_entries = String.(read(x["channel_id"]))
                         sta_idx = read(x["station_idx"])
+                        stf_pad = read(x["stf_pad"])
                         n_entries = length(ch_entries)
 
                         @test n_entries >= 1
                         @test length(sta_idx) == n_entries
+                        @test stf_pad == Int32(90) # round(3 * 0.3 / 0.01)
                         # station_idx points into /station (1-based), all valid
                         n_phys = length(read(f["/station"]["id"]))
                         @test all(1 .<= sta_idx .<= Int32(n_phys))
@@ -201,26 +209,19 @@ include("test_util.jl")
                         @test all(obs_norm2 .> 0.0)
                         @test all(obs_norm2 .≈ vec(sum(abs2, obs; dims = 2)))
 
-                        # per-lag shapes: L = 2*150 + 1 = 301
+                        @test !haskey(x, "synamp_lag")
+                        @test !haskey(x, "dot_obs_gf_lag")
                         for loc in ("1", "2", "3", "4")
-                            for duration_idx in ("1", "2", "3")
-                                sl = read(x["synamp_lag"][loc]["1"][duration_idx])
-                                @test size(sl) == (n_entries, 6, 6, 301)
-                                gf_arr = read(x["gf"][loc]["1"][duration_idx]["gf"])
-                                @test size(gf_arr) == (n_entries, 6, 501)
-                            end
-                        end
-                        for duration_idx in ("1", "2", "3")
-                            dog = read(x["dot_obs_gf_lag"]["1"][duration_idx])
-                            @test size(dog) == (n_entries, 6, 301)
+                            gf_arr = read(x["gf"][loc]["1"]["gf"])
+                            @test size(gf_arr) == (n_entries, 6, 501 + 2 * Int(stf_pad))
                         end
                     end
                 end
             end
         end
 
-        @testset "status_0.h5 schema" begin
-            h5open(status0, "r") do f
+        @testset "strategy_0.h5 schema" begin
+            h5open(strategy0, "r") do f
                 st = f["/strategy"]
                 @test read(st["strike_indices"]) == collect(1:72)
                 @test read(st["dip_indices"]) == collect(1:19)
@@ -259,7 +260,7 @@ end
             @test read(ps["clvd"]) == [0.0]
             @test Set(string.(keys(f["/gf"]))) == Set(["1", "2", "3"])
         end
-        h5open(joinpath(dir, "status_0.h5"), "r") do f
+        h5open(joinpath(dir, "status", "strategy_0.h5"), "r") do f
             st = f["/strategy"]
             @test read(st["strike_indices"]) == collect(1:72)
             @test read(st["dip_indices"]) == collect(1:19)
@@ -292,7 +293,7 @@ end
             @test read(ps["iso"]) == [-0.2, 0.2]
             @test read(ps["clvd"]) == [-0.1, 0.1]
         end
-        h5open(joinpath(dir, "status_0.h5"), "r") do f
+        h5open(joinpath(dir, "status", "strategy_0.h5"), "r") do f
             st = f["/strategy"]
             @test read(st["strike_indices"]) == collect(1:24)
             @test read(st["dip_indices"]) == collect(1:3)
@@ -342,8 +343,12 @@ end
             for name in ("XcorrP", "XcorrS")
                 obs = read(f["/$name/obs/1/obs"])
                 n_entries = length(read(f["/$name/channel_id"]))
+                stf_pad = read(f["/$name/stf_pad"])
                 @test size(obs) == (n_entries, 101)
-                @test size(read(f["/$name/synamp_lag/1/1/1"])) == (n_entries, 6, 6, 61)
+                @test stf_pad == Int32(18) # round(3 * 0.3 / 0.05)
+                @test size(read(f["/$name/gf/1/1/gf"])) == (n_entries, 6, 101 + 2 * 18)
+                @test !haskey(f["/$name"], "synamp_lag")
+                @test !haskey(f["/$name"], "dot_obs_gf_lag")
             end
         end
     end

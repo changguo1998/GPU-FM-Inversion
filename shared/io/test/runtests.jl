@@ -177,28 +177,18 @@ function make_synthetic_database()
     module_data["XcorrP"] = IO.ModuleData(
         obs = Dict("1" => rand(1, 80)),
         obs_norm2 = Dict("1" => [1.0]),
-        gf = Dict(
-            loc => Dict("1" => Dict(string(du) => rand(1, 6, 80) for du in 1:3)) for loc in 1:4
-        ),
-        synamp = Dict(
-            loc => Dict("1" => Dict(string(du) => rand(6, 6, 1) for du in 1:3)) for loc in 1:4
-        ),
+        gf = Dict(loc => Dict("1" => rand(1, 6, 92)) for loc in 1:4),
+        stf_pad = Int32(6),
     )
     module_data["XcorrS"] = IO.ModuleData(
         obs = Dict("1" => rand(1, 60)),
         obs_norm2 = Dict("1" => [1.0]),
-        gf = Dict(
-            loc => Dict("1" => Dict(string(du) => rand(1, 6, 60) for du in 1:3)) for loc in 1:4
-        ),
-        synamp = Dict(
-            loc => Dict("1" => Dict(string(du) => rand(6, 6, 1) for du in 1:3)) for loc in 1:4
-        ),
+        gf = Dict(loc => Dict("1" => rand(1, 6, 72)) for loc in 1:4),
+        stf_pad = Int32(6),
     )
     module_data["Polarity"] = IO.ModuleData(
         obs = Dict("1" => reshape(Float64[1.0, -1.0], 2, 1)),
-        gf = Dict(
-            loc => Dict("1" => Dict(string(du) => rand(2, 6, 50) for du in 1:3)) for loc in 1:4
-        ),
+        gf = Dict(loc => Dict("1" => rand(2, 6, 50)) for loc in 1:4),
     )
     IO.write_database(
         fn,
@@ -428,8 +418,11 @@ end
         @test ps["frequency"] ≈ [0.05, 0.1, 0.5, 1.0]
         @test ps["duration"] ≈ [0.1, 0.2, 0.3]
         HDF5.h5open(fn, "r") do f
-            @test size(read(f["/XcorrP/gf/1/1/2/gf"])) == (1, 6, 80)
-            @test size(read(f["/XcorrS/gf/3/1/3/gf"])) == (1, 6, 60)
+            @test read(f["/XcorrP/stf_pad"]) == Int32(6)
+            @test size(read(f["/XcorrP/gf/1/1/gf"])) == (1, 6, 92)
+            @test size(read(f["/XcorrS/gf/3/1/gf"])) == (1, 6, 72)
+            @test !haskey(f["/XcorrP"], "synamp_lag")
+            @test !haskey(f["/XcorrP"], "dot_obs_gf_lag")
             # Duplicate depth 10.0 at distinct epicenters stored separately under /gf/2 and /gf/4.
             @test haskey(f, "/gf/2/$(ex.ch_id)") && haskey(f, "/gf/4/$(ex.ch_id)")
             @test read(f["/gf/2/$(ex.ch_id)"]) != read(f["/gf/4/$(ex.ch_id)"])
@@ -538,13 +531,22 @@ end
         rm(fn; force = true)
     end
 
+    @testset "find_latest_file" begin
+        mktempdir() do d
+            for name in ("strategy_0.h5", "strategy_2.h5", "strategy_10.h5", "plan_1.h5")
+                HDF5.h5open(_ -> nothing, joinpath(d, name), "w")
+            end
+            path, iter = IO.find_latest_file(d, "strategy_")
+            @test basename(path) == "strategy_10.h5"
+            @test iter == 10
+            path_p, iter_p = IO.find_latest_file(d, "plan_")
+            @test basename(path_p) == "plan_1.h5"
+            @test iter_p == 1
+        end
+    end
+
     @testset "write_strategy called twice (replacement)" begin
         fn = tmpfile("test_strategy_twice.h5")
-        HDF5.h5open(fn, "w") do f
-            HDF5.create_group(f, "strategy")
-            HDF5.create_group(f, "trials")
-            HDF5.create_group(f, "misfits")
-        end
         strat = IO.Strategy(
             Int32.(1:5),
             Int32.(2:6),

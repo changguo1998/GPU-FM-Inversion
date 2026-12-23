@@ -31,16 +31,10 @@ struct ModuleData
     # Per-band observation data
     obs::Dict{String, Matrix{Float64}}               # band_key -> obs matrix
     obs_norm2::Dict{String, Vector{Float64}}         # band_key -> norm2 vector
-    # Per-location_idx (1-based), per-band, per-duration GF data
-    gf::Dict{Int, Dict{String, Dict{String, Array{Float64, 3}}}}
-    synamp::Dict{Int, Dict{String, Dict{String, Array{Float64, 3}}}}
-    # Xcorr per-lag reductions (frequency- and duration-dependent)
-    synamp_lag::Dict{Int, Dict{String, Dict{String, Array{Float64, 4}}}}
-    dot_obs_gf_lag::Dict{String, Dict{String, Array{Float64, 3}}}
-    # PSR reductions (freq-dependent)
-    amp_P::Dict{Int, Dict{String, Array{Float64, 3}}}   # location_idx -> band -> [N,6,6]
-    amp_S::Dict{Int, Dict{String, Array{Float64, 3}}}   # location_idx -> band -> [N,6,6]
-    obs_psr::Dict{String, Vector{Float64}}              # band -> [N]
+    # Per-location_idx (1-based), per-band padded GF data (no duration dimension)
+    gf::Dict{Int, Dict{String, Array{Float64, 3}}}
+    # Symmetric padding (samples) retained on each side of trimmed GF window for online STF
+    stf_pad::Int32
     # Phase metadata
     channel_id::Vector{String}
     station_idx::Vector{Int32}
@@ -50,41 +44,12 @@ end
 function ModuleData(;
     obs::Dict{String, Matrix{Float64}},
     obs_norm2::Dict{String, Vector{Float64}} = Dict{String, Vector{Float64}}(),
-    gf::Dict{Int, Dict{String, Dict{String, Array{Float64, 3}}}} = Dict{
-        Int,
-        Dict{String, Dict{String, Array{Float64, 3}}},
-    }(),
-    synamp::Dict{Int, Dict{String, Dict{String, Array{Float64, 3}}}} = Dict{
-        Int,
-        Dict{String, Dict{String, Array{Float64, 3}}},
-    }(),
-    synamp_lag::Dict{Int, Dict{String, Dict{String, Array{Float64, 4}}}} = Dict{
-        Int,
-        Dict{String, Dict{String, Array{Float64, 4}}},
-    }(),
-    dot_obs_gf_lag::Dict{String, Dict{String, Array{Float64, 3}}} = Dict{
-        String,
-        Dict{String, Array{Float64, 3}},
-    }(),
-    amp_P::Dict{Int, Dict{String, Array{Float64, 3}}} = Dict{Int, Dict{String, Array{Float64, 3}}}(),
-    amp_S::Dict{Int, Dict{String, Array{Float64, 3}}} = Dict{Int, Dict{String, Array{Float64, 3}}}(),
-    obs_psr::Dict{String, Vector{Float64}} = Dict{String, Vector{Float64}}(),
+    gf::Dict{Int, Dict{String, Array{Float64, 3}}} = Dict{Int, Dict{String, Array{Float64, 3}}}(),
+    stf_pad::Integer = Int32(0),
     channel_id::Vector{String} = String[],
     station_idx::Vector{Int32} = Int32[],
 )
-    return ModuleData(
-        obs,
-        obs_norm2,
-        gf,
-        synamp,
-        synamp_lag,
-        dot_obs_gf_lag,
-        amp_P,
-        amp_S,
-        obs_psr,
-        channel_id,
-        station_idx,
-    )
+    return ModuleData(obs, obs_norm2, gf, Int32(stf_pad), channel_id, station_idx)
 end
 
 struct PhasePick
@@ -155,7 +120,22 @@ export write_paraspace, read_paraspace
 export _read_group_recursive, _write_group_recursive
 export parse_time_iso, haversine_distance, compute_azimuth
 export extract_station, extract_phase_type
-export find_latest_status
+export find_latest_status, find_latest_file, atomic_h5write
+
+"""Write an HDF5 file atomically via a PID-suffixed temp file and rename."""
+function atomic_h5write(f::Function, path::AbstractString)
+    abs_path = abspath(path)
+    mkpath(dirname(abs_path))
+    tmp_path = abs_path * ".tmp." * string(getpid())
+    try
+        h5open(f, tmp_path, "w")
+        mv(tmp_path, abs_path; force = true)
+    catch
+        isfile(tmp_path) && rm(tmp_path; force = true)
+        rethrow()
+    end
+    return abs_path
+end
 
 # Helpers
 
@@ -448,7 +428,7 @@ function write_database(
         error("write_database: gf_data requires /paraspace/depth for index-based group naming")
     end
 
-    h5open(h5file, "w") do f
+    atomic_h5write(h5file) do f
         # /paraspace - expanded parameter-space float arrays
         if paraspace !== nothing
             psgr = HDF5.create_group(f, "paraspace")
@@ -488,26 +468,25 @@ function write_database(
             end
         end
 
-        # /{ModuleName}/ - iterate over all misfit module instances
-        for mod_name in sort(collect(keys(module_data)))
-            md = module_data[mod_name]
-            m_gr = HDF5.create_group(f, mod_name)
-            # Write phase metadata
+        # /{group_key}/ - deduplicated preprocessed data keyed by intermediate_key
+        for group_key in sort(collect(keys(module_data)))
+            md = module_data[group_key]
+            m_gr = HDF5.create_group(f, group_key)
             if !isempty(md.channel_id)
                 write(m_gr, "channel_id", md.channel_id)
                 write(m_gr, "station_idx", md.station_idx)
             end
-            # Write per-band observation data
+            write(m_gr, "stf_pad", md.stf_pad)
+            # Per-band observation data
             obs_gr = HDF5.create_group(m_gr, "obs")
             for band_key in sort(collect(keys(md.obs)))
-                obs_mat = md.obs[band_key]
                 b_gr = HDF5.create_group(obs_gr, band_key)
-                write(b_gr, "obs", obs_mat)
+                write(b_gr, "obs", md.obs[band_key])
                 if haskey(md.obs_norm2, band_key)
                     write(b_gr, "obs_norm2", md.obs_norm2[band_key])
                 end
             end
-            # Write per-location, per-band, per-duration GF data
+            # Per-location, per-band padded GF data (no duration dimension)
             gf_gr = HDF5.create_group(m_gr, "gf")
             for loc_idx in sort(collect(keys(md.gf)))
                 bands = md.gf[loc_idx]
@@ -515,74 +494,7 @@ function write_database(
                     HDF5.create_group(gf_gr, string(_validate_location_index(loc_idx, n_locations)))
                 for band_key in sort(collect(keys(bands)))
                     b_gr = HDF5.create_group(d_gr, band_key)
-                    for duration_key in sort(collect(keys(bands[band_key])))
-                        du_gr = HDF5.create_group(b_gr, duration_key)
-                        write(du_gr, "gf", bands[band_key][duration_key])
-                        if haskey(md.synamp, loc_idx) &&
-                           haskey(md.synamp[loc_idx], band_key) &&
-                           haskey(md.synamp[loc_idx][band_key], duration_key)
-                            write(du_gr, "synamp", md.synamp[loc_idx][band_key][duration_key])
-                        end
-                    end
-                end
-            end
-            # Xcorr per-lag reductions
-            if !isempty(md.synamp_lag)
-                sl_gr = HDF5.create_group(m_gr, "synamp_lag")
-                for loc_idx in sort(collect(keys(md.synamp_lag)))
-                    bands = md.synamp_lag[loc_idx]
-                    d_gr = HDF5.create_group(
-                        sl_gr,
-                        string(_validate_location_index(loc_idx, n_locations)),
-                    )
-                    for band_key in sort(collect(keys(bands)))
-                        b_gr = HDF5.create_group(d_gr, band_key)
-                        for duration_key in sort(collect(keys(bands[band_key])))
-                            b_gr[duration_key] = bands[band_key][duration_key]
-                        end
-                    end
-                end
-            end
-            if !isempty(md.dot_obs_gf_lag)
-                dog_gr = HDF5.create_group(m_gr, "dot_obs_gf_lag")
-                for band_key in sort(collect(keys(md.dot_obs_gf_lag)))
-                    b_gr = HDF5.create_group(dog_gr, band_key)
-                    for duration_key in sort(collect(keys(md.dot_obs_gf_lag[band_key])))
-                        b_gr[duration_key] = md.dot_obs_gf_lag[band_key][duration_key]
-                    end
-                end
-            end
-            # PSR reductions
-            if !isempty(md.amp_P)
-                ap_gr = HDF5.create_group(m_gr, "amp_P")
-                for loc_idx in sort(collect(keys(md.amp_P)))
-                    bands = md.amp_P[loc_idx]
-                    d_gr = HDF5.create_group(
-                        ap_gr,
-                        string(_validate_location_index(loc_idx, n_locations)),
-                    )
-                    for band_key in sort(collect(keys(bands)))
-                        d_gr[band_key] = bands[band_key]
-                    end
-                end
-            end
-            if !isempty(md.amp_S)
-                as_gr = HDF5.create_group(m_gr, "amp_S")
-                for loc_idx in sort(collect(keys(md.amp_S)))
-                    bands = md.amp_S[loc_idx]
-                    d_gr = HDF5.create_group(
-                        as_gr,
-                        string(_validate_location_index(loc_idx, n_locations)),
-                    )
-                    for band_key in sort(collect(keys(bands)))
-                        d_gr[band_key] = bands[band_key]
-                    end
-                end
-            end
-            if !isempty(md.obs_psr)
-                opsr_gr = HDF5.create_group(m_gr, "obs_psr")
-                for band_key in sort(collect(keys(md.obs_psr)))
-                    opsr_gr[band_key] = md.obs_psr[band_key]
+                    write(b_gr, "gf", bands[band_key])
                 end
             end
         end
@@ -629,13 +541,10 @@ end
 """
     write_strategy(h5file, strategy::Strategy)
 
-Write `/strategy` group, replacing any existing. Stages write complete datasets — no append mode.
+Atomically write a standalone immutable strategy HDF5 file containing `/strategy`.
 """
 function write_strategy(h5file, strategy::Strategy)
-    h5open(h5file, "r+") do f
-        if haskey(f, "strategy")
-            HDF5.delete_object(f["strategy"])
-        end
+    atomic_h5write(h5file) do f
         gr = HDF5.create_group(f, "strategy")
         write(gr, "strike_indices", strategy.strike_indices)
         write(gr, "dip_indices", strategy.dip_indices)
@@ -651,7 +560,7 @@ end
 
 """Write the final solution, uncertainty, phase, station, and summary groups."""
 function write_output(h5file, solution, uncertainty, per_phase, per_station_summary, summary)
-    h5open(h5file, "w") do f
+    atomic_h5write(h5file) do f
         # /solution
         solgr = HDF5.create_group(f, "solution")
         for (k, v) in solution
@@ -745,15 +654,16 @@ function extract_phase_type(phase_id::String)::String
 end
 
 """
-    find_latest_status(status_dir::String) -> (filepath::String, iteration::Int)
+    find_latest_file(dir::String, prefix::String) -> (filepath::String, iteration::Int)
 
-Find the highest-numbered `status_N.h5` in a dir; returns `(full_path, N)` or errors.
+Find the highest-numbered `<prefix><N>.h5` in `dir`; returns `(full_path, N)` or errors.
 """
-function find_latest_status(status_dir::String)::Tuple{String, Int}
-    pattern = r"^status_(\d+)\.h5$"
+function find_latest_file(dir::String, prefix::String)::Tuple{String, Int}
+    isdir(dir) || error("directory not found: $dir")
+    pattern = Regex("^\\Q" * prefix * "\\E(\\d+)\\.h5\$")
     max_n = -1
     latest = ""
-    for entry in readdir(status_dir; join = true)
+    for entry in readdir(dir; join = true)
         m = match(pattern, basename(entry))
         if m !== nothing
             n = parse(Int, m.captures[1])
@@ -763,10 +673,17 @@ function find_latest_status(status_dir::String)::Tuple{String, Int}
             end
         end
     end
-    if max_n == -1
-        error("no status files found in $status_dir")
-    end
+    max_n == -1 && error("no $(prefix)*.h5 files found in $dir")
     return (latest, max_n)
+end
+
+"""
+    find_latest_status(status_dir::String) -> (filepath::String, iteration::Int)
+
+Find the highest-numbered `status_N.h5` in a dir; returns `(full_path, N)` or errors.
+"""
+function find_latest_status(status_dir::String)::Tuple{String, Int}
+    return find_latest_file(status_dir, "status_")
 end
 
 # ── Paraspace ────────────────────────────────────────────────────────────

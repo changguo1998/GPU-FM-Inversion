@@ -290,38 +290,35 @@ for (_, mod) in module_instances
 end
 
 prepro_obs = Dict{Tuple{Float64, Float64, Int}, Dict{String, Vector{Float64}}}()       # (lo,hi,order) -> ch_id -> wf
-prepro_gf = Dict{Tuple{Float64, Float64, Int, Int}, Dict{Int, Dict{String, Matrix{Float64}}}}()  # (lo,hi,order,duration_idx) -> loc_idx -> ch_id -> gf
+prepro_gf = Dict{Tuple{Float64, Float64, Int}, Dict{Int, Dict{String, Matrix{Float64}}}}()  # (lo,hi,order) -> loc_idx -> ch_id -> gf
 for (lo, hi, fo) in all_bands
     po = Dict{String, Vector{Float64}}()
     for (ch_id, wf_raw) in channel_data
         po[ch_id] = Signal.preprocess_waveform!(copy(wf_raw), ch_dt[ch_id], lo, hi; order = fo)
     end
     prepro_obs[(lo, hi, fo)] = po
-    for (duration_idx, duration) in enumerate(durations)
-        pg = Dict{Int, Dict{String, Matrix{Float64}}}()
-        for loc_idx in 1:n_locations
-            pd = Dict{String, Matrix{Float64}}()
-            if haskey(gf_data, loc_idx)
-                for (ch_id, gf_raw) in gf_data[loc_idx]
-                    g = copy(gf_raw)
-                    for c in 1:size(g, 2)
-                        g[:, c] = Signal.convolve_gaussian_stf(g[:, c], duration, ch_dt[ch_id])
-                        g[:, c] =
-                            Signal.preprocess_waveform!(g[:, c], ch_dt[ch_id], lo, hi; order = fo)
-                    end
-                    pd[ch_id] = g
+    pg = Dict{Int, Dict{String, Matrix{Float64}}}()
+    for loc_idx in 1:n_locations
+        pd = Dict{String, Matrix{Float64}}()
+        if haskey(gf_data, loc_idx)
+            for (ch_id, gf_raw) in gf_data[loc_idx]
+                g = copy(gf_raw)
+                for c in 1:size(g, 2)
+                    g[:, c] = Signal.preprocess_waveform!(g[:, c], ch_dt[ch_id], lo, hi; order = fo)
                 end
+                pd[ch_id] = g
             end
-            pg[loc_idx] = pd
         end
-        prepro_gf[(lo, hi, fo, duration_idx)] = pg
+        pg[loc_idx] = pd
     end
+    prepro_gf[(lo, hi, fo)] = pg
 end
 
 # Polarity and PSR expressions reuse XCorr's preprocessed windows and reductions.
-@info "  Layer 0 complete: $(length(prepro_obs)) (band,order) variants x $n_durations durations x $n_locations locations x $(length(channel_data)) channels"
+# STF Gaussian convolution is applied on the fly during forward/output using stf_pad.
+@info "  Layer 0 complete: $(length(prepro_obs)) (band,order) variants x $n_locations locations x $(length(channel_data)) channels (no STF duplication)"
 
-# Shared preprocessing context (NamedTuple keeps helper signatures compact).
+max_sigma = maximum(durations)
 ctx = (
     stations = eff_stations,
     picks = picks,
@@ -331,23 +328,23 @@ ctx = (
     pf = pf,
     prepro_obs = prepro_obs,
     prepro_gf = prepro_gf,
-    durations = durations,
+    max_sigma = max_sigma,
 )
 
-"""Merge one frequency/duration result into the accumulated module result."""
-function merge_duration_result(prev, r, duration_idx)
+"""Merge one frequency band result into the accumulated group result."""
+function merge_band_result(prev, r)
     if prev === nothing
         prev = Dict{String, Any}(
             "channel_id" => r["channel_id"],
             "station_idx" => r["station_idx"],
+            "stf_pad" => r["stf_pad"],
             "obs" => Dict{Int, Any}(),
             "gf" => Dict{Int, Any}(),
-            "synamp_lag" => Dict{Int, Any}(),
-            "dot_obs_gf_lag" => Dict{Int, Any}(),
         )
     else
         @assert prev["channel_id"] == r["channel_id"]
         @assert prev["station_idx"] == r["station_idx"]
+        @assert prev["stf_pad"] == r["stf_pad"]
     end
     for (band_key, band_data) in r["obs"]
         get!(prev["obs"], band_key, band_data)
@@ -355,20 +352,8 @@ function merge_duration_result(prev, r, duration_idx)
     for (loc_idx, bands) in r["gf"]
         loc_out = get!(prev["gf"], loc_idx, Dict{Int, Any}())
         for (band_key, band_data) in bands
-            band_out = get!(loc_out, band_key, Dict{Int, Any}())
-            band_out[duration_idx] = band_data
+            loc_out[band_key] = band_data
         end
-    end
-    for (loc_idx, bands) in r["synamp_lag"]
-        loc_out = get!(prev["synamp_lag"], loc_idx, Dict{Int, Any}())
-        for (band_key, band_data) in bands
-            band_out = get!(loc_out, band_key, Dict{Int, Any}())
-            band_out[duration_idx] = band_data
-        end
-    end
-    for (band_key, band_data) in r["dot_obs_gf_lag"]
-        band_out = get!(prev["dot_obs_gf_lag"], band_key, Dict{Int, Any}())
-        band_out[duration_idx] = band_data
     end
     return prev
 end
@@ -436,23 +421,22 @@ function preprocess_module(mod, phases_pt, ptype, ctx, prev, channel_filter = no
         for local_idx in 1:length(band_low)
             lo = ctx.freq_vals[band_low[local_idx]]
             hi = ctx.freq_vals[band_high[local_idx]]
-            for duration_idx in eachindex(ctx.durations)
-                r = mod.process(
-                    phases_pt,
-                    ptype,
-                    ctx.stations,
-                    ctx.picks,
-                    ctx.station_to_idx,
-                    ctx.prepro_obs[(lo, hi, fo)],
-                    ctx.prepro_gf[(lo, hi, fo, duration_idx)],
-                    ctx.location_indices,
-                    hi,
-                    local_idx,
-                    ctx.pf,
-                )
-                isempty(r["channel_id"]) && continue
-                result = merge_duration_result(result, r, duration_idx)
-            end
+            r = mod.process(
+                phases_pt,
+                ptype,
+                ctx.stations,
+                ctx.picks,
+                ctx.station_to_idx,
+                ctx.prepro_obs[(lo, hi, fo)],
+                ctx.prepro_gf[(lo, hi, fo)],
+                ctx.location_indices,
+                hi,
+                local_idx,
+                ctx.pf;
+                max_sigma = ctx.max_sigma,
+            )
+            isempty(r["channel_id"]) && continue
+            result = merge_band_result(result, r)
         end
         return result
     else
@@ -460,23 +444,25 @@ function preprocess_module(mod, phases_pt, ptype, ctx, prev, channel_filter = no
     end
 end
 
-# Hold preprocessing results before assembling ModuleData.
+# Deduplicate preprocessing and database storage by canonical intermediate_key.
+inter_keys = Config.intermediate_key_map(misfit_modules)
 module_data = Dict{String, IO.ModuleData}()
-module_results = Dict{String, Dict}()
+group_results = Dict{String, Dict}()
 
-for ptype in phase_types
+for m_name in misfit_modules
+    haskey(module_instances, m_name) || continue
+    key = inter_keys[m_name]
+    haskey(group_results, key) && continue
+    mod = module_instances[m_name]
+    ptype = Config.phase_type(Symbol(m_name))
     phases_pt = [(pid, si) for (pid, pt, si) in phase_list if pt == ptype]
     isempty(phases_pt) && continue
-    for (m_name, mod) in module_instances
-        Config.phase_type(Symbol(m_name)) != ptype && continue
-        prev = get(module_results, m_name, nothing)
-        ch_filter = Config.channel_of(Symbol(m_name))
-        result = preprocess_module(mod, phases_pt, ptype, ctx, prev, ch_filter)
-        result !== nothing && (module_results[m_name] = result)
-    end
+    ch_filter = Config.channel_of(Symbol(m_name))
+    result = preprocess_module(mod, phases_pt, ptype, ctx, nothing, ch_filter)
+    result !== nothing && (group_results[key] = result)
 end
 
-@info "  preprocessing complete ($(length(misfit_modules)) modules, $(length(freq_vals)) discrete frequencies)"
+@info "  preprocessing complete ($(length(group_results)) deduplicated groups from $(length(misfit_modules)) modules, $(length(freq_vals)) discrete frequencies)"
 
 # === 10. Build /event, /paraspace, and /config ===
 # /paraspace stores physical values; /config stores metadata and module references.
@@ -516,7 +502,6 @@ end
 
 # Write /config/{ModuleName}/.
 # Level 1 instances have an inner module and preprocessing parameters.
-inter_keys = Config.intermediate_key_map(misfit_modules)
 for (m_name, mod) in module_instances
     sym = Symbol(m_name)
     cfg_entry = Dict{String, Any}()
@@ -565,7 +550,7 @@ for m_name in misfit_modules
     db_config[m_name] = cfg_entry
 end
 
-# Convert the result dictionary to IO.ModuleData.
+# Convert deduplicated group result dict to IO.ModuleData.
 function result_to_moduledata(result::Dict)::IO.ModuleData
     obs_str = Dict{String, Matrix{Float64}}()
     obs_n2_str = Dict{String, Vector{Float64}}()
@@ -577,68 +562,22 @@ function result_to_moduledata(result::Dict)::IO.ModuleData
             if haskey(bv, "obs_norm2")
                 obs_n2_str[k] = bv["obs_norm2"]
             end
-
         end
     end
 
-    gf_str = Dict{Int, Dict{String, Dict{String, Array{Float64, 3}}}}()
-    syn_str = Dict{Int, Dict{String, Dict{String, Array{Float64, 3}}}}()
+    gf_str = Dict{Int, Dict{String, Array{Float64, 3}}}()
     if haskey(result, "gf")
         for (loc_idx, bands) in result["gf"]
-            gf_str[loc_idx] = Dict{String, Dict{String, Array{Float64, 3}}}()
-            syn_str[loc_idx] = Dict{String, Dict{String, Array{Float64, 3}}}()
-            for (bk, duration_data) in bands
-                k = string(bk)
-                gf_str[loc_idx][k] = Dict{String, Array{Float64, 3}}()
-                syn_str[loc_idx][k] = Dict{String, Array{Float64, 3}}()
-                for (duration_idx, bv) in duration_data
-                    duration_key = string(duration_idx)
-                    gf_str[loc_idx][k][duration_key] = bv["gf"]
-                    if haskey(bv, "synamp")
-                        syn_str[loc_idx][k][duration_key] = bv["synamp"]
-                    end
-                end
-            end
+            gf_str[loc_idx] =
+                Dict{String, Array{Float64, 3}}(string(bk) => gf_arr for (bk, gf_arr) in bands)
         end
     end
-
-    # Xcorr per-lag reductions
-    synamp_lag_str = Dict{Int, Dict{String, Dict{String, Array{Float64, 4}}}}()
-    if haskey(result, "synamp_lag")
-        for (loc_idx, bands) in result["synamp_lag"]
-            synamp_lag_str[loc_idx] = Dict{String, Dict{String, Array{Float64, 4}}}()
-            for (bk, duration_data) in bands
-                band_key = string(bk)
-                synamp_lag_str[loc_idx][band_key] = Dict{String, Array{Float64, 4}}()
-                for (duration_idx, bv) in duration_data
-                    synamp_lag_str[loc_idx][band_key][string(duration_idx)] = bv
-                end
-            end
-        end
-    end
-    dog_lag_str = Dict{String, Dict{String, Array{Float64, 3}}}()
-    if haskey(result, "dot_obs_gf_lag")
-        for (bk, duration_data) in result["dot_obs_gf_lag"]
-            band_key = string(bk)
-            dog_lag_str[band_key] = Dict{String, Array{Float64, 3}}()
-            for (duration_idx, bv) in duration_data
-                dog_lag_str[band_key][string(duration_idx)] = bv
-            end
-        end
-    end
-
 
     return IO.ModuleData(
         obs = obs_str,
         obs_norm2 = obs_n2_str,
         gf = gf_str,
-        synamp = syn_str,
-        synamp_lag = synamp_lag_str,
-        dot_obs_gf_lag = dog_lag_str,
-        # Legacy standalone PSR fields remain empty; active PSR is an expression over XCorr data.
-        amp_P = Dict{Int, Dict{String, Array{Float64, 3}}}(),
-        amp_S = Dict{Int, Dict{String, Array{Float64, 3}}}(),
-        obs_psr = Dict{String, Vector{Float64}}(),
+        stf_pad = Int32(get(result, "stf_pad", 0)),
         channel_id = result["channel_id"],
         station_idx = full_to_phys[result["station_idx"]],
     )
@@ -646,9 +585,8 @@ end
 # === 11. Write database.h5 ===
 @info "Writing database.h5 ..."
 db_path = joinpath(data_dir, "database.h5")
-# Assemble ModuleData -> /{ModuleName}/obs + /gf.
-for (m_name, result) in module_results
-    module_data[m_name] = result_to_moduledata(result)
+for (key, result) in group_results
+    module_data[key] = result_to_moduledata(result)
 end
 
 IO.write_database(
@@ -663,17 +601,14 @@ IO.write_database(
 )
 
 mod_summary = join(
-    [
-        "$(length(module_results[mn]["channel_id"])) $mn" for
-        mn in sort(collect(keys(module_results)))
-    ],
+    ["$(length(group_results[k]["channel_id"])) $k" for k in sort(collect(keys(group_results)))],
     ", ",
 )
 @info "  phase metadata written ($mod_summary)"
 
-# === 12. Write status_0.h5 (initial strategy) ===
+# === 12. Write status/strategy_0.h5 (initial strategy) ===
 # /strategy: full index ranges into /paraspace for all 8 axes, iteration 0.
-@info "Writing status_0.h5 ..."
+@info "Writing status/strategy_0.h5 ..."
 
 # Determine search-axis band count: fixed-band modules have length 1; multi-band
 # candidate-search modules must share the same length > 1.
@@ -700,11 +635,9 @@ strategy = IO.Strategy(
     Int32(0),
 )
 
-status0_path = joinpath(data_dir, "status_0.h5")
-h5open(status0_path, "w") do f
-end
-IO.write_strategy(status0_path, strategy)
-@info "  $status0_path written"
+strategy0_path = joinpath(data_dir, "status", "strategy_0.h5")
+IO.write_strategy(strategy0_path, strategy)
+@info "  $strategy0_path written"
 
 # === 13. Print summary ===
 @info ""
@@ -713,9 +646,9 @@ IO.write_strategy(status0_path, strategy)
 @info "  $(basename(db_path)) : /channel ($(length(channel_data)) channels)"
 @info "  $(basename(db_path)) : /gf ($(length(gf_data)) locations)"
 mod_names_str = join(sort(collect(keys(module_data))), ", ")
-@info "  $(basename(db_path)) : /$mod_names_str (modules)"
+@info "  $(basename(db_path)) : /$mod_names_str (deduplicated groups)"
 @info "  $(basename(db_path)) : /config, /event"
-@info "  $(basename(status0_path)) : /strategy (initial grid, no trials)"
+@info "  status/$(basename(strategy0_path)) : /strategy (initial grid)"
 @info "  Phys stations: $n_phys_stations | Channels: $n_stations | Phases: $n_phases | Strike: $n_strikes | Dip: $n_dips | Rake: $n_rakes | ISOs: $n_isos | CLVDs: $n_clvds | Locations: $n_locations | Freq vals: $(length(freq_vals)) | Durations: $n_durations"
 @info ""
 @info "="^70

@@ -227,25 +227,46 @@ end
     @test isdefined(Misfit.Xcorr, :max_lag_periods)
 end
 
-@testset "Xcorr per-lag reductions" begin
-    dt = 0.1
-    arrival = 50
-    pre_p = 2.0
-    post_p = 5.0
-    band_high = 0.5
-    max_lag_p = 3.0
-    nt_win = round(Int, pre_p / band_high / dt) + round(Int, post_p / band_high / dt) + 1
-    obs_win = randn(nt_win)
-    gf_full = randn(200, 6)
-    obs_n2, synamp_lag, dog_lag =
-        Misfit.Xcorr.preprocess(gf_full, obs_win, dt, arrival, pre_p, post_p, band_high, max_lag_p)
-    L = size(synamp_lag, 3)
-    @test L == 2 * round(Int, max_lag_p / band_high / dt) + 1
-    @test size(synamp_lag) == (6, 6, L)
-    @test size(dog_lag) == (6, L)
-    @test obs_n2 ≈ sum(abs2, obs_win)
-    center = (L + 1) ÷ 2
-    @test synamp_lag[:, :, center] ≈ synamp_lag[:, :, center]'   # lag=0 symmetric
+@testset "Xcorr process padded GF without duration duplication" begin
+    dt = 0.05
+    nt = 400
+    t_begin = "2024-01-01T00:00:00"
+    t_pick = "2024-01-01T00:00:10"
+    st = Misfit.Xcorr._IO.StationInfo("NET.ST1", "NET", "ST1", "Z", 0.0, 0.0, 0.0, dt, t_begin)
+    pk = Misfit.Xcorr._IO.PhasePick("NET.ST1", t_pick, t_pick, Int8(0))
+    obs = Dict("NET.ST1.Z" => randn(nt))
+    gf = Dict(1 => Dict("NET.ST1.Z" => randn(nt, 6)))
+    mod_name = :_TestXcorrPadded
+    mod = Module(mod_name)
+    Base.include(mod, joinpath(@__DIR__, "..", "src", "Xcorr.jl"))
+    @eval mod trim() = [-2.0, 8.0]
+    @eval mod max_lag_periods() = 3.0
+    @eval mod filter_order() = 4
+    @eval mod band_low() = Int32[1]
+    @eval mod band_high() = Int32[2]
+
+    res = mod.process(
+        [("NET.ST1.Z.P", 1)],
+        "P",
+        [st],
+        [pk],
+        Dict("NET.ST1" => 1),
+        obs,
+        gf,
+        [1],
+        2.0,
+        1,
+        Dict("P" => :P_time);
+        max_sigma = 0.3,
+    )
+    pad = round(Int, 3.0 * 0.3 / dt)
+    @test res["stf_pad"] == Int32(pad)
+    @test !haskey(res, "synamp_lag")
+    @test !haskey(res, "dot_obs_gf_lag")
+    obs_mat = res["obs"][1]["obs"]
+    @test size(obs_mat) == (1, 101)
+    @test res["obs"][1]["obs_norm2"] ≈ [sum(abs2, obs_mat)]
+    @test size(res["gf"][1][1]) == (1, 6, 101 + 2 * pad)
 end
 
 @testset "Polarity outputs" begin
