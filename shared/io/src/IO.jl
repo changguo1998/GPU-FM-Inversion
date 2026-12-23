@@ -59,27 +59,17 @@ struct PhasePick
     P_polarity::Int8
 end
 
-struct TrialSet
-    strike_idx::Vector{Int32}
-    dip_idx::Vector{Int32}
-    rake_idx::Vector{Int32}
-    iso_idx::Vector{Int32}
-    clvd_idx::Vector{Int32}
-    location_idx::Vector{Int32}
-    freq_idx::Vector{Int32}
-    duration_idx::Vector{Int32}
+struct Strategy
+    strike_indices::Vector{Int32}
+    dip_indices::Vector{Int32}
+    rake_indices::Vector{Int32}
+    iso_indices::Vector{Int32}
+    clvd_indices::Vector{Int32}
+    location_indices::Vector{Int32}
+    freq_indices::Vector{Int32}
+    duration_indices::Vector{Int32}
+    iteration::Int32
 end
-
-TrialSet(strike_idx, dip_idx, rake_idx, location_idx, freq_idx, duration_idx) = TrialSet(
-    strike_idx,
-    dip_idx,
-    rake_idx,
-    fill(Int32(1), length(strike_idx)),
-    fill(Int32(1), length(strike_idx)),
-    location_idx,
-    freq_idx,
-    duration_idx,
-)
 
 # Default full-space 5° grid; strike wraps the full circle (0:5:355 = 72 pts).
 const DEFAULT_GRID = (
@@ -94,7 +84,7 @@ const DEFAULT_GRID = (
     nrake = Int32(37),
 )
 
-struct Strategy
+struct Plan
     strike_indices::Vector{Int32}
     dip_indices::Vector{Int32}
     rake_indices::Vector{Int32}
@@ -106,21 +96,20 @@ struct Strategy
     iteration::Int32
 end
 
-
 # Exports
 
-export EventInfo, StationInfo, PhasePick, TrialSet, Strategy, ModuleData
+export EventInfo, StationInfo, PhasePick, Strategy, Plan, ModuleData
 export h5create_group, h5exists
 export DEFAULT_GRID
 export read_config, read_event, read_phase_picks, read_stations
-export read_waveform, read_trials, read_strategy, read_misfits
+export read_waveform, read_strategy, read_plan
 export read_greens
-export write_database, write_trials, write_misfits, write_strategy, write_output
+export write_database, write_strategy, write_plan, write_output
 export write_paraspace, read_paraspace
 export _read_group_recursive, _write_group_recursive
 export parse_time_iso, haversine_distance, compute_azimuth
 export extract_station, extract_phase_type
-export find_latest_status, find_latest_file, atomic_h5write
+export find_latest_file, atomic_h5write
 
 """Write an HDF5 file atomically via a PID-suffixed temp file and rename."""
 function atomic_h5write(f::Function, path::AbstractString)
@@ -277,83 +266,76 @@ function read_waveform(h5file, phase_id)::Vector{Float64}
     h5open(f -> read(f["waveforms/$(phase_id)"]), h5file, "r")
 end
 
-"""Read trial index vectors from a status HDF5 `/trials` group."""
-function read_trials(h5file)::TrialSet
+# Compute checked Int64 product of non-empty positive-index plan axes.
+function _plan_axes_product(axes::NTuple{8, Vector{Int32}}, context::String)::Int64
+    n_trials = Int64(1)
+    for (name, ax) in zip(
+        (
+            "strike_indices",
+            "dip_indices",
+            "rake_indices",
+            "iso_indices",
+            "clvd_indices",
+            "location_indices",
+            "freq_indices",
+            "duration_indices",
+        ),
+        axes,
+    )
+        isempty(ax) && error("$context: $name must not be empty")
+        all(>=(Int32(1)), ax) || error("$context: $name indices must be >= 1")
+        n_trials = Base.Checked.checked_mul(n_trials, Int64(length(ax)))
+    end
+    return n_trials
+end
+
+"""Read the compact virtual trial plan from a `plan_N.h5` `/plan` group."""
+function read_plan(h5file)::Plan
     h5open(
         f -> begin
-            gr = f["trials"]
-            strike_idx = read(gr["strike_idx"])
-            n = length(strike_idx)
-            loc_idx =
-                haskey(gr, "location_idx") ? read(gr["location_idx"]) : read(gr["depth_idx"])
-            TrialSet(
-                strike_idx,
-                read(gr["dip_idx"]),
-                read(gr["rake_idx"]),
-                haskey(gr, "iso_idx") ? read(gr["iso_idx"]) : fill(Int32(1), n),
-                haskey(gr, "clvd_idx") ? read(gr["clvd_idx"]) : fill(Int32(1), n),
-                loc_idx,
-                read(gr["freq_idx"]),
-                haskey(gr, "duration_idx") ? read(gr["duration_idx"]) : fill(Int32(1), n),
+            gr = f["plan"]
+            axes = (
+                Int32.(read(gr["strike_indices"])),
+                Int32.(read(gr["dip_indices"])),
+                Int32.(read(gr["rake_indices"])),
+                Int32.(read(gr["iso_indices"])),
+                Int32.(read(gr["clvd_indices"])),
+                Int32.(read(gr["location_indices"])),
+                Int32.(read(gr["freq_indices"])),
+                Int32.(read(gr["duration_indices"])),
+            )
+            expected = _plan_axes_product(axes, "read_plan")
+            stored = Int64(read(gr["N_trials"]))
+            stored == expected ||
+                error("read_plan: /plan/N_trials ($stored) != axis product ($expected)")
+            it = Int32(read(gr["iteration"]))
+            return Plan(axes..., it)
+        end,
+        h5file,
+        "r",
+    )
+end
+
+"""Read the search strategy from a strategy HDF5 `/strategy` group."""
+function read_strategy(h5file)::Strategy
+    h5open(
+        f -> begin
+            gr = f["strategy"]
+            return Strategy(
+                Int32.(read(gr["strike_indices"])),
+                Int32.(read(gr["dip_indices"])),
+                Int32.(read(gr["rake_indices"])),
+                Int32.(read(gr["iso_indices"])),
+                Int32.(read(gr["clvd_indices"])),
+                Int32.(read(gr["location_indices"])),
+                Int32.(read(gr["freq_indices"])),
+                Int32.(read(gr["duration_indices"])),
+                Int32(read(gr["iteration"])),
             )
         end,
         h5file,
         "r",
     )
-end
-
-"""Read the search strategy from a status HDF5 `/strategy` group."""
-function read_strategy(h5file)::Strategy
-    h5open(
-        f -> begin
-            gr = f["strategy"]
-            si = if haskey(gr, "strike_indices")
-                Int32.(read(gr["strike_indices"]))
-            elseif haskey(gr, "nstrike")
-                Int32.(1:max(Int(read(gr["nstrike"])), 1))
-            else
-                Int32.(1:DEFAULT_GRID.nstrike)
-            end
-            di = if haskey(gr, "dip_indices")
-                Int32.(read(gr["dip_indices"]))
-            elseif haskey(gr, "ndip")
-                Int32.(1:max(Int(read(gr["ndip"])), 1))
-            else
-                Int32.(1:DEFAULT_GRID.ndip)
-            end
-            ri = if haskey(gr, "rake_indices")
-                Int32.(read(gr["rake_indices"]))
-            elseif haskey(gr, "nrake")
-                Int32.(1:max(Int(read(gr["nrake"])), 1))
-            else
-                Int32.(1:DEFAULT_GRID.nrake)
-            end
-            li =
-                haskey(gr, "location_indices") ? Int32.(read(gr["location_indices"])) :
-                Int32.(read(gr["depth_indices"]))
-            ii = haskey(gr, "iso_indices") ? Int32.(read(gr["iso_indices"])) : Int32[1]
-            ci = haskey(gr, "clvd_indices") ? Int32.(read(gr["clvd_indices"])) : Int32[1]
-            fi = haskey(gr, "freq_indices") ? Int32.(read(gr["freq_indices"])) : Int32[]
-            dui =
-                haskey(gr, "duration_indices") ? Int32.(read(gr["duration_indices"])) : Int32[1]
-            it = Int32(read(gr["iteration"]))
-            return Strategy(si, di, ri, ii, ci, li, fi, dui, it)
-        end,
-        h5file,
-        "r",
-    )
-end
-
-"""Read all per-objective misfit matrices from a status HDF5 `/misfits` group."""
-function read_misfits(h5file)::Dict{Symbol, Matrix{Float64}}
-    mis = Dict{Symbol, Matrix{Float64}}()
-    h5open(f -> begin
-        gr = f["misfits"]
-        for name in keys(gr)
-            mis[Symbol(name)] = read(gr[name])
-        end
-    end, h5file, "r")
-    return mis
 end
 
 """Read raw Green's functions for a phase and 1-based location index."""
@@ -501,40 +483,35 @@ function write_database(
     end
 end
 
-"""Replace the status HDF5 `/trials` group with a complete trial set."""
-function write_trials(h5file, trials::TrialSet)
-    h5open(h5file, "r+") do f
-        if haskey(f, "trials")
-            HDF5.delete_object(f["trials"])
-        end
-        gr = HDF5.create_group(f, "trials")
-        write(gr, "strike_idx", trials.strike_idx)
-        write(gr, "dip_idx", trials.dip_idx)
-        write(gr, "rake_idx", trials.rake_idx)
-        write(gr, "iso_idx", trials.iso_idx)
-        write(gr, "clvd_idx", trials.clvd_idx)
-        write(gr, "location_idx", trials.location_idx)
-        write(gr, "freq_idx", trials.freq_idx)
-        write(gr, "duration_idx", trials.duration_idx)
-        write(gr, "N_trials", Int32(length(trials.strike_idx)))
-    end
-end
-
 """
-    write_misfits(h5file, modname::Symbol, data::AbstractArray)
+    write_plan(h5file, plan::Plan)
 
-Write `modname` misfit matrix into `/misfits/{modname}`, replacing any existing.
+Atomically write a standalone immutable `plan_N.h5` file containing compact `/plan` axes.
 """
-function write_misfits(h5file, modname::Symbol, data::AbstractArray)
-    h5open(h5file, "r+") do f
-        if !haskey(f, "misfits")
-            HDF5.create_group(f, "misfits")
-        end
-        dsname = string(modname)
-        if haskey(f["misfits"], dsname)
-            HDF5.delete_object(f["misfits"][dsname])
-        end
-        write(f["misfits"], dsname, data)
+function write_plan(h5file, plan::Plan)
+    axes = (
+        plan.strike_indices,
+        plan.dip_indices,
+        plan.rake_indices,
+        plan.iso_indices,
+        plan.clvd_indices,
+        plan.location_indices,
+        plan.freq_indices,
+        plan.duration_indices,
+    )
+    n_trials = _plan_axes_product(axes, "write_plan")
+    atomic_h5write(h5file) do f
+        gr = HDF5.create_group(f, "plan")
+        write(gr, "strike_indices", plan.strike_indices)
+        write(gr, "dip_indices", plan.dip_indices)
+        write(gr, "rake_indices", plan.rake_indices)
+        write(gr, "iso_indices", plan.iso_indices)
+        write(gr, "clvd_indices", plan.clvd_indices)
+        write(gr, "location_indices", plan.location_indices)
+        write(gr, "freq_indices", plan.freq_indices)
+        write(gr, "duration_indices", plan.duration_indices)
+        write(gr, "N_trials", n_trials)
+        write(gr, "iteration", plan.iteration)
     end
 end
 
@@ -675,15 +652,6 @@ function find_latest_file(dir::String, prefix::String)::Tuple{String, Int}
     end
     max_n == -1 && error("no $(prefix)*.h5 files found in $dir")
     return (latest, max_n)
-end
-
-"""
-    find_latest_status(status_dir::String) -> (filepath::String, iteration::Int)
-
-Find the highest-numbered `status_N.h5` in a dir; returns `(full_path, N)` or errors.
-"""
-function find_latest_status(status_dir::String)::Tuple{String, Int}
-    return find_latest_file(status_dir, "status_")
 end
 
 # ── Paraspace ────────────────────────────────────────────────────────────

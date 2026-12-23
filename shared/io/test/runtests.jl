@@ -51,9 +51,9 @@ function make_synthetic_waveforms()
 end
 
 function make_synthetic_status()
-    fn = tmpfile("test_status.h5")
+    fn_strat = tmpfile("test_strategy.h5")
+    fn_plan = tmpfile("test_plan.h5")
 
-    # ---- Strategy ----
     strategy = IO.Strategy(
         Int32.(1:72),             # strike_indices
         Int32.(1:19),             # dip_indices
@@ -66,36 +66,22 @@ function make_synthetic_status()
         Int32(3),                 # iteration
     )
 
-    # ---- Trials ----
-    trials = IO.TrialSet(
-        Int32.(1:11),               # strike_idx
-        fill(Int32(2), 11),         # dip_idx
-        Int32.(1:11),               # rake_idx
-        Int32[mod1(i, 2) for i in 1:11],  # iso_idx
-        Int32[mod1(i + 1, 2) for i in 1:11],  # clvd_idx
-        Int32.(1:11),               # location_idx
-        fill(Int32(1), 11),         # freq_idx
-        Int32[mod1(i, 3) for i in 1:11],  # duration_idx
+    plan = IO.Plan(
+        Int32.(1:4),
+        Int32[1, 2],
+        Int32[1, 3, 5],
+        Int32[1, 2],
+        Int32[1, 2],
+        Int32[1, 2, 3],
+        Int32[1],
+        Int32[1, 2, 3],
+        Int32(3),
     )
 
-    # ---- Misfits ----
-    xcorr_misfit = rand(6, 11)
-    polarity_misfit = rand(3, 11) .* 0.5
-    psr_misfit = rand(3, 11) .* 0.3
+    IO.write_strategy(fn_strat, strategy)
+    IO.write_plan(fn_plan, plan)
 
-    # Write everything
-    HDF5.h5open(fn, "w") do f
-        HDF5.create_group(f, "trials")
-        HDF5.create_group(f, "strategy")
-        HDF5.create_group(f, "misfits")
-    end
-    IO.write_strategy(fn, strategy)
-    IO.write_trials(fn, trials)
-    IO.write_misfits(fn, :xcorr, xcorr_misfit)
-    IO.write_misfits(fn, :polarity, polarity_misfit)
-    IO.write_misfits(fn, :psr, psr_misfit)
-
-    return (; strategy, trials, xcorr_misfit, polarity_misfit, psr_misfit)
+    return (; strategy, plan, fn_strat, fn_plan)
 end
 
 function make_synthetic_database()
@@ -302,11 +288,8 @@ end
     end
 
     @testset "strategy round-trip" begin
-        expected = make_synthetic_status()
-        fn = tmpfile("test_status.h5")
-
-        # Read strategy
-        strat = IO.read_strategy(fn)
+        ex = make_synthetic_status()
+        strat = IO.read_strategy(ex.fn_strat)
         @test strat.strike_indices == Int32.(1:72)
         @test strat.dip_indices == Int32.(1:19)
         @test strat.rake_indices == Int32.(1:37)
@@ -317,65 +300,60 @@ end
         @test strat.iteration == 3
     end
 
-    @testset "read_strategy legacy fallback" begin
-        fn = tmpfile("test_legacy_strategy.h5")
-        HDF5.h5open(fn, "w") do f
-            gr = HDF5.create_group(f, "strategy")
-            write(gr, "strike0", 0.0)
-            write(gr, "dstrike", 10.0)
-            write(gr, "nstrike", Int32(4))
-            write(gr, "dip0", 0.0)
-            write(gr, "ddip", 15.0)
-            write(gr, "ndip", Int32(3))
-            write(gr, "rake0", -90.0)
-            write(gr, "drake", 45.0)
-            write(gr, "nrake", Int32(5))
-            write(gr, "depth_indices", Int32[2, 4])
-            write(gr, "freq_indices", Int32[1])
-            write(gr, "iteration", Int32(2))
+    @testset "plan round-trip and validation" begin
+        ex = make_synthetic_status()
+        p = IO.read_plan(ex.fn_plan)
+        @test p.strike_indices == Int32.(1:4)
+        @test p.dip_indices == Int32[1, 2]
+        @test p.rake_indices == Int32[1, 3, 5]
+        @test p.iso_indices == Int32[1, 2]
+        @test p.clvd_indices == Int32[1, 2]
+        @test p.location_indices == Int32[1, 2, 3]
+        @test p.freq_indices == Int32[1]
+        @test p.duration_indices == Int32[1, 2, 3]
+        @test p.iteration == Int32(3)
+        HDF5.h5open(ex.fn_plan, "r") do f
+            n_t = read(f["/plan/N_trials"])
+            @test n_t isa Int64
+            @test n_t == Int64(4 * 2 * 3 * 2 * 2 * 3 * 1 * 3)
+            @test read(f["/plan/iteration"]) === Int32(3)
         end
-        strat = IO.read_strategy(fn)
-        @test strat.strike_indices == Int32[1, 2, 3, 4]
-        @test strat.dip_indices == Int32[1, 2, 3]
-        @test strat.rake_indices == Int32[1, 2, 3, 4, 5]
-        @test strat.iso_indices == Int32[1]
-        @test strat.clvd_indices == Int32[1]
-        @test strat.location_indices == Int32[2, 4]
-        @test strat.freq_indices == Int32[1]
-        @test strat.duration_indices == Int32[1]
-        @test strat.iteration == 2
-        rm(fn; force = true)
-    end
 
-    @testset "trials round-trip" begin
-        fn = tmpfile("test_status.h5")
-        trials = IO.read_trials(fn)
-        @test length(trials.strike_idx) == 11
-        @test trials.strike_idx[1] == 1
-        @test trials.strike_idx[end] == 11
-        @test trials.dip_idx == fill(Int32(2), 11)
-        @test trials.iso_idx == Int32[mod1(i, 2) for i in 1:11]
-        @test trials.clvd_idx == Int32[mod1(i + 1, 2) for i in 1:11]
-        @test trials.location_idx isa Vector{Int32}
-        @test all(trials.freq_idx .== 1)
-        @test trials.duration_idx == Int32[mod1(i, 3) for i in 1:11]
-    end
+        bad_plan_empty = IO.Plan(
+            Int32[],
+            Int32[1],
+            Int32[1],
+            Int32[1],
+            Int32[1],
+            Int32[1],
+            Int32[1],
+            Int32[1],
+            Int32(0),
+        )
+        @test_throws ErrorException IO.write_plan(tmpfile("test_bad_plan.h5"), bad_plan_empty)
 
-    @testset "misfits round-trip" begin
-        fn = tmpfile("test_status.h5")
-        mis = IO.read_misfits(fn)
-        @test haskey(mis, :xcorr)
-        @test haskey(mis, :polarity)
-        @test haskey(mis, :psr)
-        @test size(mis[:xcorr]) == (6, 11)
-        @test size(mis[:polarity]) == (3, 11)
-        @test size(mis[:psr]) == (3, 11)
+        bad_plan_zero = IO.Plan(
+            Int32[0],
+            Int32[1],
+            Int32[1],
+            Int32[1],
+            Int32[1],
+            Int32[1],
+            Int32[1],
+            Int32[1],
+            Int32(0),
+        )
+        @test_throws ErrorException IO.write_plan(tmpfile("test_bad_plan.h5"), bad_plan_zero)
 
-        # Verify data values
-        expected = make_synthetic_status()
-        @test mis[:xcorr] ≈ expected.xcorr_misfit
-        @test mis[:polarity] ≈ expected.polarity_misfit
-        @test mis[:psr] ≈ expected.psr_misfit
+        # Corrupt N_trials must be rejected by read_plan
+        bad_nt = tmpfile("test_bad_nt.h5")
+        cp(ex.fn_plan, bad_nt; force = true)
+        HDF5.h5open(bad_nt, "r+") do f
+            HDF5.delete_object(f, "/plan/N_trials")
+            write(f["/plan"], "N_trials", Int64(1))
+        end
+        @test_throws ErrorException IO.read_plan(bad_nt)
+        rm(bad_nt; force = true)
     end
 
     @testset "database round-trip" begin
@@ -494,18 +472,6 @@ end
         rm(fn)
     end
 
-    @testset "NaN round-trip in matrix" begin
-        fn = tmpfile("test_nan.h5")
-        HDF5.h5open(fn, "w") do f
-            HDF5.create_group(f, "misfits")
-        end
-        data = [NaN 1.0; 2.0 NaN]
-        IO.write_misfits(fn, :nan_test, data)
-        mis = IO.read_misfits(fn)
-        @test size(mis[:nan_test]) == (2, 2)
-        @test isnan(mis[:nan_test][1, 1])
-        @test isnan(mis[:nan_test][2, 2])
-    end
     @testset "recursive config read/write" begin
         # Test _write_group_recursive + read_config independently
         fn = tmpfile("test_deep_config.h5")
@@ -593,24 +559,6 @@ end
         rm(fn; force = true)
     end
 
-    @testset "write_misfits called twice (replacement)" begin
-        fn = tmpfile("test_misfits_twice.h5")
-        HDF5.h5open(fn, "w") do f
-            HDF5.create_group(f, "misfits")
-        end
-        data1 = reshape(Float64[1:6;], 2, 3)
-        IO.write_misfits(fn, :xcorr, data1)
-        # Verify first write
-        mis1 = IO.read_misfits(fn)
-        @test mis1[:xcorr] ≈ data1
-        # Write second time — should replace not duplicate
-        data2 = [7.0 8.0 9.0; 10.0 11.0 12.0]
-        IO.write_misfits(fn, :xcorr, data2)
-        mis2 = IO.read_misfits(fn)
-        @test length(keys(mis2)) == 1  # only :xcorr, not duplicated
-        @test mis2[:xcorr] ≈ data2    # second write values
-        rm(fn; force = true)
-    end
 
 end
 

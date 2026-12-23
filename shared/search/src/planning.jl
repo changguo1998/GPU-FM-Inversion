@@ -140,16 +140,17 @@ function budgeted_plan(
     )
 end
 
-"""Generate the Cartesian product selected by a `SearchPlan`."""
-function generate_trials(plan::SearchPlan)::H5IO.TrialSet
-    return _generate_trials(
-        plan.strike_indices,
-        plan.dip_indices,
-        plan.rake_indices,
-        plan.iso_indices,
-        plan.clvd_indices,
-        plan.location_indices,
-        plan.freq_indices,
-        plan.duration_indices,
+"""Convert a `SearchPlan` into an immutable `IO.Plan` ready for `write_plan`."""
+function to_io_plan(plan::SearchPlan, iteration::Integer = 0)::H5IO.Plan
+    return H5IO.Plan(
+        copy(plan.strike_indices),
+        copy(plan.dip_indices),
+        copy(plan.rake_indices),
+        copy(plan.iso_indices),
+        copy(plan.clvd_indices),
+        copy(plan.location_indices),
+        copy(plan.freq_indices),
+        copy(plan.duration_indices),
+        Int32(iteration),
     )
 end
